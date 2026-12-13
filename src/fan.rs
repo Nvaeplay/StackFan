@@ -882,7 +882,7 @@ impl Fan {
 
 /// The source window's visible frame relative to its window rect, which is
 /// what DWM thumbnails measure their source rectangle against.
-fn source_crop(hwnd: HWND) -> RECT {
+pub(crate) fn source_crop(hwnd: HWND) -> RECT {
     match (win::window_rect(hwnd), win::frame_bounds(hwnd)) {
         (Some(wr), Some(fr)) => fr.offset(-wr.left, -wr.top).to_win(),
         (Some(wr), None) => wr.offset(-wr.left, -wr.top).to_win(),

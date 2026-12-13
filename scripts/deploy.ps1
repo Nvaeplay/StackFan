@@ -19,7 +19,8 @@ if ((Split-Path -Parent $installDir) -ne $programs -or (Split-Path -Leaf $instal
 
 function Get-Installed {
     Get-Process -Name stackfan -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) }
+        # A process that exits mid-check has no path any more.
+        Where-Object { try { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) } catch { $false } }
 }
 
 if ((Get-Installed) -and -not $Restart) {

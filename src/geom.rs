@@ -184,9 +184,60 @@ pub fn fan_layout(aspects: &[f32], anchor: RectF, bounds: RectF, scale: f32) -> 
         .collect()
 }
 
+/// Packs cards of equal height and the given aspect ratios (width / height)
+/// into left-aligned rows inside `area`, like a wall of plugin previews. Picks
+/// the tallest height between `min_h` and `max_h` that fits; at `min_h` the
+/// rows may run past the bottom.
+pub fn flow_layout(aspects: &[f32], area: RectF, gap: f32, min_h: f32, max_h: f32) -> Vec<RectF> {
+    let place = |h: f32| -> (Vec<RectF>, f32) {
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        let mut out = Vec::with_capacity(aspects.len());
+        for &a in aspects {
+            let w = (a * h).min(area.w);
+            if x > 0.0 && x + w > area.w {
+                x = 0.0;
+                y += h + gap;
+            }
+            out.push(RectF { x: area.x + x, y: area.y + y, w, h });
+            x += w + gap;
+        }
+        let bottom = if aspects.is_empty() { 0.0 } else { y + h };
+        (out, bottom)
+    };
+    if place(max_h).1 <= area.h {
+        return place(max_h).0;
+    }
+    let (mut lo, mut hi) = (min_h, max_h);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if place(mid).1 <= area.h { lo = mid } else { hi = mid }
+    }
+    place(lo.floor()).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_fills_rows_left_to_right() {
+        let area = RectF { x: 10.0, y: 20.0, w: 400.0, h: 1000.0 };
+        let cards = flow_layout(&[1.0; 5], area, 10.0, 20.0, 100.0);
+        assert_eq!(cards[0].x, 10.0);
+        assert_eq!(cards[1].x, 120.0);
+        // 100 + 10 per card: three fit in 400, the fourth wraps.
+        assert_eq!(cards[3].x, 10.0);
+        assert_eq!(cards[3].y, 130.0);
+    }
+
+    #[test]
+    fn flow_shrinks_to_fit_height() {
+        let area = RectF { x: 0.0, y: 0.0, w: 500.0, h: 200.0 };
+        let cards = flow_layout(&[1.6; 30], area, 8.0, 10.0, 300.0);
+        let bottom = cards.iter().map(|c| c.bottom()).fold(0.0, f32::max);
+        assert!(bottom <= 200.0 + 0.5, "bottom {bottom}");
+        assert!(cards[0].h > 30.0, "shrunk more than needed: {}", cards[0].h);
+    }
 
     const SCREEN: RectF = RectF { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 };
 

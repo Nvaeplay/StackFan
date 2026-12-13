@@ -11,15 +11,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN,
+    VK_RWIN, VK_SPACE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
 };
 
 use crate::gesture::{CircleDetector, Config, ShakeConfig, ShakeDetector};
-use crate::{WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_LAUNCHER, WM_APP_TOGGLE_FAN, corner, log};
+use crate::{WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_LAUNCHER, WM_APP_LAUNCHER_KEY, WM_APP_TOGGLE_FAN, corner, log};
 
 /// The control window that receives gesture and cancel messages.
 static CONTROL: AtomicUsize = AtomicUsize::new(0);
@@ -41,9 +44,10 @@ thread_local! {
     static VSHAKE: RefCell<ShakeDetector> = RefCell::new(ShakeDetector::new(ShakeConfig::vertical()));
     /// Fan state seen on the previous move, to start each mode with fresh detectors.
     static WAS_OPEN: Cell<bool> = const { Cell::new(false) };
-    static SWALLOW_ESC_UP: Cell<bool> = const { Cell::new(false) };
     static LAST_REJECT_LOG: Cell<u32> = const { Cell::new(0) };
     static LAST_TOGGLE: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
+    static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
 }
 
 pub fn start(control: HWND) {
@@ -163,17 +167,32 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if info.vkCode == VK_ESCAPE as u32 {
-            match wparam as u32 {
-                WM_KEYDOWN | WM_SYSKEYDOWN if overlay_open() => {
-                    post(WM_APP_CANCEL, 0, 0);
-                    SWALLOW_ESC_UP.set(true);
-                    return 1;
-                }
-                WM_KEYUP | WM_SYSKEYUP if SWALLOW_ESC_UP.replace(false) => return 1,
-                _ => {}
-            }
+        let vk = info.vkCode as usize & 0xFF;
+        let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
+            return 1;
+        }
+        // While the launcher is open, typing goes to its search line. Shortcuts
+        // with Ctrl, Alt or Win still reach Windows.
+        if down && LAUNCHER_OPEN.load(Ordering::SeqCst) && launcher_key(vk as u16) && !modifier_down() {
+            post(WM_APP_LAUNCHER_KEY, vk, 0);
+            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            return 1;
+        }
+        if down && info.vkCode == VK_ESCAPE as u32 && FAN_OPEN.load(Ordering::SeqCst) {
+            post(WM_APP_CANCEL, 0, 0);
+            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            return 1;
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Keys the launcher's search uses: letters, digits, space, Backspace, Enter, Esc.
+fn launcher_key(vk: u16) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A) || [VK_SPACE, VK_BACK, VK_RETURN, VK_ESCAPE].contains(&vk)
+}
+
+fn modifier_down() -> bool {
+    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0)
 }

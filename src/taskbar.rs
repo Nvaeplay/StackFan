@@ -53,6 +53,15 @@ pub struct App {
     aumid: Option<String>,
 }
 
+impl App {
+    /// The program's file name without extension ("brave"), for labels.
+    pub fn program(&self) -> Option<String> {
+        let exe = self.exe.as_deref()?;
+        let name = file_name(exe);
+        Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string())
+    }
+}
+
 fn apps_folder(aumid: &str) -> String {
     format!("shell:AppsFolder\\{aumid}")
 }

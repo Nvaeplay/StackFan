@@ -56,6 +56,9 @@ pub const WM_APP_STICKY_NOTE: u32 = WM_APP + 6;
 /// Posted by the hook thread: an up-and-down shake at cursor (wparam, lparam)
 /// pops out the taskbar launcher.
 pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
+/// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
+/// launcher is open.
+pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
@@ -139,6 +142,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_APP_LAUNCHER => launcher::open_at(wparam as isize as i32, lparam as i32),
         WM_APP_WARM => launcher::warm(),
+        WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
         WM_APP_TRAY => tray::on_message(hwnd, lparam),
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => sticky::new_note(),

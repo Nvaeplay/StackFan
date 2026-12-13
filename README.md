@@ -23,13 +23,16 @@ several windows share one zone.
   short drag just snaps the card back. Thresholds are at the top of `src/fan.rs`.
 - **Cancel:** shake the mouse left-right (4 quick, level strokes of 40 px or
   more within about a second), Esc, right-click, or click outside the cards.
-- **Taskbar launcher:** shake the mouse up and down (strokes of 40 px or more)
-  for over half a second. Every app on the taskbar pops out as a grid of big
-  icons around the cursor: pinned apps in taskbar order, then running apps
-  that aren't pinned. A bar under an icon means it's running. Click to switch
-  to it (or start it); Shift+click or middle-click starts a new one. Esc,
-  right-click, a left-right shake or a click outside closes it.
-  `stackfan --probe-taskbar` logs what it would show.
+- **Launcher:** shake the mouse up and down (strokes of 40 px or more) for over
+  half a second. The monitor fills with a wall of everything on the taskbar, in
+  the style of FL Studio's plugin picker: every open window as a live preview
+  on the left (most recent first), the pinned apps as icon cards on the right
+  (a bar marks the running ones). Hover for the name; click to switch (or
+  start a pinned app); Shift+click or middle-click starts a new instance. Just
+  type to search, Enter picks the first match, Esc clears the search and then
+  closes. The bottom bar filters Windows / All / Pinned. Right-click, a
+  left-right shake or a click on empty space also closes it.
+  `stackfan --probe-taskbar` logs the apps it finds.
 - **Task View hot corner:** push the mouse into the top-right corner of the
   primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
   again to close it. Motion in the first 120 ms after arriving is ignored (so
