@@ -1,0 +1,94 @@
+# StackFan
+
+Draw a quick circle with the mouse over a window and the windows stacked beneath
+it fan out as live previews. Click one and it comes to the front, taking the size
+and position of the window you circled. Built for FancyZones layouts, where
+several windows share one zone.
+
+## Using it
+
+- **Open the fan:** move the mouse in one quick clockwise loop (about 0.9 of a
+  turn or more, under a second, roughly 30-1600 px across) over a window. No
+  buttons held. The fan only shows windows beneath the window under the loop's
+  center that overlap it by at least half.
+- **Turn the fan gesture off/on:** draw the same loop counter-clockwise. A short
+  note near the cursor says "Fan gesture off" or "on"; while off, clockwise loops
+  do nothing. Another counter-clockwise loop within a second is ignored, so one
+  long circling motion can't flip it straight back. Also in the tray menu
+  ("Fan gesture"). It starts on each time StackFan starts.
+- **Pick a window:** hover to lift a card and see its title; click it.
+- **Close a window:** grab a card and flick it away (or drag it well off its
+  spot and let go), or click the X badge on the hovered card's top-right
+  corner. The window gets a normal close request, as from its own X button. A
+  short drag just snaps the card back. Thresholds are at the top of `src/fan.rs`.
+- **Cancel:** shake the mouse left-right (4 quick, level strokes of 40 px or
+  more within about a second), Esc, right-click, or click outside the cards.
+- **Taskbar launcher:** shake the mouse up and down (strokes of 40 px or more)
+  for over half a second. Every app on the taskbar pops out as a grid of big
+  icons around the cursor: pinned apps in taskbar order, then running apps
+  that aren't pinned. A bar under an icon means it's running. Click to switch
+  to it (or start it); Shift+click or middle-click starts a new one. Esc,
+  right-click, a left-right shake or a click outside closes it.
+  `stackfan --probe-taskbar` logs what it would show.
+- **Task View hot corner:** push the mouse into the top-right corner of the
+  primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
+  again to close it. Motion in the first 120 ms after arriving is ignored (so
+  flinging up to a close button doesn't trigger it), a click in the corner
+  disarms it, and after triggering the cursor must leave the corner to re-arm.
+  Push strength is measured with raw mouse input (`PRESSURE` in `src/corner.rs`).
+- **Sticky Note hot corner:** push into the bottom-right corner of the primary
+  monitor the same way: a new Windows Sticky Note opens. StackFan brings Sticky
+  Notes forward and presses Ctrl+N once its window is in front (the app has no
+  command for a new note). A click in the corner, such as on Show desktop,
+  disarms it like the top-right one.
+- **Exit:** right-click the tray icon > Exit StackFan.
+- **Starts with Windows:** `deploy.ps1` adds a `StackFan` value under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at the installed
+  exe. Turn it off in Task Manager > Startup apps, or remove it with
+  `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run StackFan`.
+
+## How it works
+
+| Piece | API |
+|---|---|
+| Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan is open |
+| Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
+| Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
+| Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
+| Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
+
+DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards
+would need Windows.Graphics.Capture plus Direct2D rendering.
+
+## Tuning
+
+- Gesture thresholds: `Config::default()` (circle) and `ShakeConfig::default()` (shake) in `src/gesture.rs`.
+- Timing, dimming, hover lift: constants at the top of `src/fan.rs`.
+- Fan shape: `fan_layout` and `FAN_STEP` in `src/geom.rs`.
+- Which windows count as beneath: `MIN_OVERLAP` in `src/stack.rs`.
+
+## Build, test, deploy
+
+```powershell
+cargo test
+cargo run                          # debug build; logs also print to the console
+cargo run -- --probe               # log the stack under the cursor and exit
+.\scripts\deploy.ps1               # release build -> %LOCALAPPDATA%\Programs\StackFan
+```
+
+The toolchain is `stable-x86_64-pc-windows-gnu` (no Visual Studio needed).
+`windows-sys` is pinned to 0.59 because newer versions need `dlltool`, which the
+self-contained GNU toolchain can't run on its own.
+
+Log: `%LOCALAPPDATA%\StackFan\stackfan.log` (tray menu > Open log folder).
+
+Icon: `scripts\make-icon.ps1` draws `assets\stackfan.ico` (add `-Preview` for a
+preview strip in `target\`). The tray icon is built from the embedded `.ico` at
+runtime; `deploy.ps1` stamps the same file into the installed exe with
+`UpdateResource`, since the GNU toolchain has no resource compiler.
+
+## Known limits
+
+- Windows of elevated (admin) apps can be previewed but not moved unless StackFan
+  also runs elevated. While an elevated window has focus, the gesture isn't seen.
+- Minimized windows are skipped.

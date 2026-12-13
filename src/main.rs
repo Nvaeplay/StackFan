@@ -1,0 +1,155 @@
+//! StackFan: mouse-driven desktop tools.
+//!
+//! - Draw a circle over a window to fan out the windows stacked beneath it;
+//!   click one to bring it forward in that window's place. A counter-clockwise
+//!   circle turns this gesture off or back on.
+//! - Push into the primary monitor's top-right corner to toggle Task View, or
+//!   its bottom-right corner for a new Sticky Note.
+//! - Shake the mouse up and down for half a second to pop out every taskbar app
+//!   as a grid of icons.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod corner;
+mod fan;
+mod geom;
+mod gesture;
+mod hooks;
+mod launcher;
+mod log;
+mod osd;
+mod shell;
+mod stack;
+mod sticky;
+mod taskbar;
+mod tray;
+mod win;
+
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW,
+    TranslateMessage, WM_APP, WM_DESTROY, WS_OVERLAPPED,
+};
+
+use win::wide;
+
+/// Posted by the hook thread: a clockwise circle was drawn centered at (wparam, lparam).
+pub const WM_APP_GESTURE: u32 = WM_APP + 1;
+/// Posted by the hook thread: Esc or a left-right shake while the fan is open.
+pub const WM_APP_CANCEL: u32 = WM_APP + 2;
+/// Tray icon callback.
+pub const WM_APP_TRAY: u32 = WM_APP + 3;
+/// Posted by the hook thread: the hot corner was pushed; toggle Task View.
+pub const WM_APP_TASK_VIEW: u32 = WM_APP + 4;
+/// Posted by the hook thread: a counter-clockwise circle at cursor (wparam, lparam)
+/// turns the fan gesture on or off.
+pub const WM_APP_TOGGLE_FAN: u32 = WM_APP + 5;
+/// Posted by the hook thread: the bottom-right hot corner was pushed; open a new Sticky Note.
+pub const WM_APP_STICKY_NOTE: u32 = WM_APP + 6;
+/// Posted by the hook thread: an up-and-down shake at cursor (wparam, lparam)
+/// pops out the taskbar launcher.
+pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
+/// Posted once after startup: load the launcher's icons in advance.
+const WM_APP_WARM: u32 = WM_APP + 8;
+
+thread_local! {
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn main() {
+    log::init();
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    if std::env::args().any(|a| a == "--probe-taskbar") {
+        shell::init();
+        launcher::probe();
+        return;
+    }
+    if std::env::args().any(|a| a == "--probe") {
+        stack::probe();
+        return;
+    }
+
+    unsafe {
+        CreateMutexW(null(), 0, wide("Local\\StackFan.SingleInstance").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            log!("already running, exiting");
+            return;
+        }
+
+        let hinst = GetModuleHandleW(null());
+        let class = win::register_class(hinst, "StackFanControl", Some(control_proc), null_mut());
+        // A hidden top-level window (not message-only) so it hears TaskbarCreated.
+        let control = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("StackFan").as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        TASKBAR_CREATED.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+
+        shell::init();
+        fan::init(hinst);
+        launcher::init(hinst);
+        osd::init(hinst);
+        tray::add(control);
+        hooks::start(control);
+        log!("started");
+        PostMessageW(control, WM_APP_WARM, 0, 0);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        log!("exiting");
+    }
+}
+
+/// Turns the circle-to-fan gesture on or off, with a note at screen point (x, y).
+pub(crate) fn toggle_fan_gesture(control: HWND, x: i32, y: i32) {
+    let on = !hooks::fan_gesture_on();
+    hooks::set_fan_gesture_on(on);
+    log!("fan gesture turned {}", if on { "on" } else { "off" });
+    tray::update(control);
+    osd::show(if on { "Fan gesture on" } else { "Fan gesture off" }, on, x, y);
+}
+
+unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_GESTURE => fan::open_at(wparam as isize as i32, lparam as i32),
+        WM_APP_CANCEL => {
+            fan::cancel();
+            launcher::cancel();
+        }
+        WM_APP_LAUNCHER => launcher::open_at(wparam as isize as i32, lparam as i32),
+        WM_APP_WARM => launcher::warm(),
+        WM_APP_TRAY => tray::on_message(hwnd, lparam),
+        WM_APP_TASK_VIEW => corner::toggle_task_view(),
+        WM_APP_STICKY_NOTE => sticky::new_note(),
+        WM_APP_TOGGLE_FAN => toggle_fan_gesture(hwnd, wparam as isize as i32, lparam as i32),
+        WM_DESTROY => {
+            tray::remove(hwnd);
+            unsafe { PostQuitMessage(0) };
+        }
+        // Explorer restarted: put the tray icon back.
+        m if m != 0 && m == TASKBAR_CREATED.get() => tray::add(hwnd),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+    0
+}
