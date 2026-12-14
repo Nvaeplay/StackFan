@@ -47,16 +47,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetDIBitsToDevice, SetTextColor, SetViewportOrgEx, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, GCLP_HICON, GetClassLongPtrW, GetCursorPos,
     GetForegroundWindow, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICON_BIG, IDC_HAND, IsIconic, KillTimer,
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_GETICON,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_GETICON, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::corner::{key, send_keys};
@@ -427,9 +429,10 @@ pub fn open_at(x: i32, y: i32) {
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
         let subtitle = if minimized { format!("{subtitle} · minimized") } else { subtitle };
         // Live windows fly out from where they really are; minimized ones from the center.
-        let home = frame.map_or(RectF { x: content.x + content.w / 2.0, y: content.y + content.h / 2.0, w: 1.0, h: 1.0 }, |f| {
-            RectF::from(f.offset(-mon.left, -mon.top))
-        });
+        let home = frame
+            .map_or(RectF { x: content.x + content.w / 2.0, y: content.y + content.h / 2.0, w: 1.0, h: 1.0 }, |f| {
+                RectF::from(f.offset(-mon.left, -mon.top))
+            });
         windows.push(WinCard {
             hwnd,
             thumb,
@@ -482,8 +485,12 @@ pub fn open_at(x: i32, y: i32) {
 
     let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
     let half = (radius * 1.08 + icon_base * 1.34 * ICON_HOVER / 2.0 + 14.0 * scale).ceil() as i32;
-    let sphere_box =
-        Rect { left: center.0 as i32 - half, top: center.1 as i32 - half, right: center.0 as i32 + half, bottom: center.1 as i32 + half };
+    let sphere_box = Rect {
+        left: center.0 as i32 - half,
+        top: center.1 as i32 - half,
+        right: center.0 as i32 + half,
+        bottom: center.1 as i32 + half,
+    };
     let surface = unsafe { Surface::new(sphere_box.width(), sphere_box.height()) };
 
     let ui = |px: f32| win::ui_font(px * scale);
@@ -679,7 +686,11 @@ fn choose(pick: Pick, new_instance: bool) {
             }
             Pick::App(i) => {
                 let a = &l.apps[l.icons[i].app];
-                Target::App { name: a.name.clone(), window: a.windows.first().copied(), launch: a.launch.as_ref().map(clone_launch) }
+                Target::App {
+                    name: a.name.clone(),
+                    window: a.windows.first().copied(),
+                    launch: a.launch.as_ref().map(clone_launch),
+                }
             }
         })
     });
@@ -757,8 +768,15 @@ fn inflate(r: Rect, dx: i32, dy: i32) -> Rect {
 fn on_press(x: i32, y: i32) -> bool {
     LAUNCHER.with_borrow_mut(|l| {
         let Some(l) = l.as_mut() else { return false };
-        let on_sphere = l.sphere_visible() && l.hit(x, y).is_none_or(|p| matches!(p, Pick::App(_))) && l.in_sphere(x, y);
-        l.press = Some(Press { start: (x, y), last: (x, y), on_sphere, dragging: false, samples: vec![(x as f32, y as f32, Instant::now())] });
+        let on_sphere =
+            l.sphere_visible() && l.hit(x, y).is_none_or(|p| matches!(p, Pick::App(_))) && l.in_sphere(x, y);
+        l.press = Some(Press {
+            start: (x, y),
+            last: (x, y),
+            on_sphere,
+            dragging: false,
+            samples: vec![(x as f32, y as f32, Instant::now())],
+        });
         true
     })
 }
@@ -910,9 +928,15 @@ impl Launcher {
             let b = RectF::from(self.sphere_box).inflate(GAP * s);
             let (side_w, side_h) = ((content.w - b.w) / 2.0, (content.h - b.h) / 2.0);
             if side_w >= side_h {
-                vec![RectF { w: b.x - content.x, ..content }, RectF { x: b.right(), w: content.right() - b.right(), ..content }]
+                vec![
+                    RectF { w: b.x - content.x, ..content },
+                    RectF { x: b.right(), w: content.right() - b.right(), ..content },
+                ]
             } else {
-                vec![RectF { h: b.y - content.y, ..content }, RectF { y: b.bottom(), h: content.bottom() - b.bottom(), ..content }]
+                vec![
+                    RectF { h: b.y - content.y, ..content },
+                    RectF { y: b.bottom(), h: content.bottom() - b.bottom(), ..content },
+                ]
             }
         };
         let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
@@ -920,7 +944,8 @@ impl Launcher {
             .map(|r| visible.iter().enumerate().filter(|(n, _)| n % regions.len() == r).map(|(_, &i)| i).collect())
             .collect();
         let (gap, min_h, max_h) = (GAP * s, CARD_MIN_H * s, CARD_MAX_H * s);
-        let aspects: Vec<Vec<f32>> = groups.iter().map(|g| g.iter().map(|&i| self.windows[i].aspect).collect()).collect();
+        let aspects: Vec<Vec<f32>> =
+            groups.iter().map(|g| g.iter().map(|&i| self.windows[i].aspect).collect()).collect();
         let card_h = aspects
             .iter()
             .zip(&regions)
@@ -941,7 +966,8 @@ impl Launcher {
                 for k in row_start..row_end {
                     // A little stagger so the rows look scattered rather than gridded.
                     let jitter = ((g[k] as f32 * 1.7).sin()) * gap * 0.35;
-                    self.windows[g[k]].slot = RectF { x: rects[k].x + dx, y: rects[k].y + dy.max(0.0) + jitter, ..rects[k] };
+                    self.windows[g[k]].slot =
+                        RectF { x: rects[k].x + dx, y: rects[k].y + dy.max(0.0) + jitter, ..rects[k] };
                 }
                 row_start = row_end;
             }
@@ -951,7 +977,15 @@ impl Launcher {
         let bar_top = h - self.px(BAR_H) - self.px(10.0);
         let item = |cx: f32, f: Filter| {
             let half_w = self.px(110.0);
-            (f, Rect { left: cx as i32 - half_w, top: bar_top, right: cx as i32 + half_w, bottom: bar_top + self.px(BAR_H) })
+            (
+                f,
+                Rect {
+                    left: cx as i32 - half_w,
+                    top: bar_top,
+                    right: cx as i32 + half_w,
+                    bottom: bar_top + self.px(BAR_H),
+                },
+            )
         };
         self.bar = vec![
             item(content.x + content.w / 4.0, Filter::Windows),
@@ -965,14 +999,16 @@ impl Launcher {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
-        self.fade = crate::geom::ease_out_cubic(crate::geom::clamp01(self.opened.elapsed().as_secs_f32() * 1000.0 / FADE_MS));
+        self.fade =
+            crate::geom::ease_out_cubic(crate::geom::clamp01(self.opened.elapsed().as_secs_f32() * 1000.0 / FADE_MS));
 
         // The sphere: drift toward the idle spin, or stop under the cursor, or
         // turn the search match to the front.
         let dragging = self.press.as_ref().is_some_and(|p| p.dragging);
         if !dragging {
             let hovering_icon = matches!(self.hovered, Some(Pick::App(_)));
-            let target = if hovering_icon || !self.query.is_empty() { (0.0, 0.0) } else { (AUTO_SPIN * self.radius, 0.0) };
+            let target =
+                if hovering_icon || !self.query.is_empty() { (0.0, 0.0) } else { (AUTO_SPIN * self.radius, 0.0) };
             let k = 1.0 - (-dt * SPIN_EASE).exp();
             self.spin = (self.spin.0 + (target.0 - self.spin.0) * k, self.spin.1 + (target.1 - self.spin.1) * k);
             self.rot = sphere::drag(&self.rot, self.spin.0 * dt, self.spin.1 * dt, self.radius);
@@ -985,7 +1021,13 @@ impl Launcher {
         let k = 1.0 - (-dt * 8.0).exp();
         let radius = self.radius * (0.6 + 0.4 * self.fade);
         for ic in &mut self.icons {
-            let goal = if show_sphere && (ic.matched || self.query.is_empty()) { 1.0 } else if show_sphere { 0.12 } else { 0.0 };
+            let goal = if show_sphere && (ic.matched || self.query.is_empty()) {
+                1.0
+            } else if show_sphere {
+                0.12
+            } else {
+                0.0
+            };
             ic.shown += (goal - ic.shown) * k;
             let p = sphere::apply(&self.rot, ic.home);
             let (ox, oy, f) = sphere::project(p, radius);
@@ -996,7 +1038,12 @@ impl Launcher {
         let k = 1.0 - (-dt * GLIDE).exp();
         for c in &mut self.windows {
             let s = c.slot;
-            c.pos = RectF { x: c.pos.x + (s.x - c.pos.x) * k, y: c.pos.y + (s.y - c.pos.y) * k, w: c.pos.w + (s.w - c.pos.w) * k, h: c.pos.h + (s.h - c.pos.h) * k };
+            c.pos = RectF {
+                x: c.pos.x + (s.x - c.pos.x) * k,
+                y: c.pos.y + (s.y - c.pos.y) * k,
+                w: c.pos.w + (s.w - c.pos.w) * k,
+                h: c.pos.h + (s.h - c.pos.h) * k,
+            };
         }
 
         // Hover follows whatever is under the cursor now, since things move.
@@ -1097,7 +1144,12 @@ impl Launcher {
         }
         let chrome = self.selected().map(|p| {
             let anchor = self.anchor(p);
-            Rect { left: anchor.left - self.px(30.0), top: anchor.top - self.px(110.0), right: anchor.right.max(anchor.left + self.px(470.0)) + self.px(30.0), bottom: anchor.bottom + self.px(110.0) }
+            Rect {
+                left: anchor.left - self.px(30.0),
+                top: anchor.top - self.px(110.0),
+                right: anchor.right.max(anchor.left + self.px(470.0)) + self.px(30.0),
+                bottom: anchor.bottom + self.px(110.0),
+            }
         });
         if chrome != self.painted_chrome {
             for r in self.painted_chrome.iter().chain(chrome.iter()) {
@@ -1123,10 +1175,16 @@ impl Launcher {
                     self.paint_tile(hdc, i, self.drawn(i));
                 }
             }
-            let nothing = !self.windows.iter().any(|c| c.visible) && !(self.sphere_visible() && self.icons.iter().any(|i| i.matched));
+            let nothing = !self.windows.iter().any(|c| c.visible)
+                && !(self.sphere_visible() && self.icons.iter().any(|i| i.matched));
             if nothing {
                 let (w, h) = self.size;
-                let r = Rect { left: w / 2 - self.px(120.0), top: h / 2 - self.px(20.0), right: w / 2 + self.px(120.0), bottom: h / 2 + self.px(20.0) };
+                let r = Rect {
+                    left: w / 2 - self.px(120.0),
+                    top: h / 2 - self.px(20.0),
+                    right: w / 2 + self.px(120.0),
+                    bottom: h / 2 + self.px(20.0),
+                };
                 round_fill(hdc, r, self.px(8.0), SEARCH_BG);
                 text(hdc, self.fonts.search, TEXT_DIM, "No matches", r, DT_CENTER);
             }
@@ -1287,7 +1345,13 @@ unsafe fn text(hdc: HDC, font: HFONT, color: COLORREF, s: &str, r: Rect, align: 
         SetBkMode(hdc, TRANSPARENT as _);
         SetTextColor(hdc, color);
         let mut rc = r.to_win();
-        DrawTextW(hdc, wide(s).as_ptr(), -1, &mut rc, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(
+            hdc,
+            wide(s).as_ptr(),
+            -1,
+            &mut rc,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
         SelectObject(hdc, old);
     }
 }
@@ -1305,7 +1369,20 @@ unsafe fn blit(hdc: HDC, x: i32, y: i32, w: i32, h: i32, px: &[u8]) {
         ..unsafe { zeroed() }
     };
     unsafe {
-        SetDIBitsToDevice(hdc, x, y, w as u32, h as u32, 0, 0, 0, h as u32, px.as_ptr() as *const c_void, &bmi, DIB_RGB_COLORS)
+        SetDIBitsToDevice(
+            hdc,
+            x,
+            y,
+            w as u32,
+            h as u32,
+            0,
+            0,
+            0,
+            h as u32,
+            px.as_ptr() as *const c_void,
+            &bmi,
+            DIB_RGB_COLORS,
+        )
     };
 }
 
@@ -1468,4 +1545,3 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
-

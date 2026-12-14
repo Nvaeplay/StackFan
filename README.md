@@ -38,6 +38,20 @@ several windows share one zone.
   left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
   out.bmp` renders the glass tiles to an image.
+- **Your own gestures:** tray icon > Record a gesture… The screen dims and a
+  box opens in the middle; only movement inside the box is recorded. Draw the
+  gesture three times (quickly, no buttons, then hold still), then pick what it
+  does: ready-made actions for desktops (next/previous, new, close, Task View),
+  windows (snap, maximize, minimize, close, move between monitors, show
+  desktop, last app), system (Start, search, settings, Explorer, Run,
+  clipboard, emoji, screenshot, notifications, quick settings, Task Manager,
+  lock), media, browsing and editing, StackFan's own features, or any key
+  combination you press. Afterwards the gesture works anywhere: a quick
+  stroke that matches the recording runs the action and shows its name by the
+  cursor. Direction matters (a left swoop and a right swoop are different),
+  nearly straight gestures get a warning since ordinary moves look like them,
+  and the log notes near misses. Remove gestures from the tray menu's
+  Recorded gestures list. They're saved in `%LOCALAPPDATA%\StackFan\gestures.txt`.
 - **Task View hot corner:** push the mouse into the top-right corner of the
   primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
   again to close it. Motion in the first 120 ms after arriving is ignored (so

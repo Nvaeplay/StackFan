@@ -5,6 +5,8 @@
 //!   circle turns this gesture off or back on.
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
 //!   its bottom-right corner for a new Sticky Note.
+//! - Record your own mouse gestures (tray menu) and give them an action, such
+//!   as switching virtual desktops.
 //! - Shake the mouse up and down for half a second to pop out every taskbar app
 //!   as a grid of icons.
 
@@ -13,12 +15,15 @@
 mod corner;
 mod fan;
 mod geom;
+mod gestures;
 mod glass;
 mod gesture;
 mod hooks;
 mod launcher;
 mod log;
 mod osd;
+mod recognizer;
+mod recorder;
 mod shell;
 mod sphere;
 mod stack;
@@ -61,6 +66,13 @@ pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
 /// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
 /// launcher is open.
 pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
+/// Posted by the hook thread: recorded gesture `wparam` matched; it ended at
+/// the point packed in `lparam`.
+pub const WM_APP_RUN_GESTURE: u32 = WM_APP + 10;
+/// Posted by the hook thread: a stroke was drawn in the recorder's box.
+pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
+/// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
+pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
@@ -116,6 +128,8 @@ fn main() {
         shell::init();
         fan::init(hinst);
         launcher::init(hinst);
+        recorder::init(hinst);
+        gestures::load();
         osd::init(hinst);
         tray::add(control);
         hooks::start(control);
@@ -150,6 +164,15 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_LAUNCHER => launcher::open_at(wparam as isize as i32, lparam as i32),
         WM_APP_WARM => launcher::warm(),
         WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
+        WM_APP_RUN_GESTURE => {
+            let (x, y) = win::point_from_lparam(lparam);
+            if let Some(g) = gestures::active().get(wparam) {
+                osd::show(&g.action.label(), true, x, y);
+                g.action.run(hwnd, x, y);
+            }
+        }
+        WM_APP_RECORD_STROKE => recorder::on_stroke(),
+        WM_APP_RECORD_KEY => recorder::on_key(wparam as u16, lparam as u8),
         WM_APP_TRAY => tray::on_message(hwnd, lparam),
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => sticky::new_note(),

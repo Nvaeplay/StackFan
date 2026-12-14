@@ -220,7 +220,17 @@ impl Mips {
 /// Draws `mips` as a `size` x `size` square at (x, y) onto a premultiplied
 /// BGRA canvas, with bilinear filtering, at `opacity` and with its color
 /// scaled by `brightness`.
-pub fn draw(canvas: &mut [u8], cw: usize, ch: usize, mips: &Mips, x: f32, y: f32, size: f32, opacity: f32, brightness: f32) {
+pub fn draw(
+    canvas: &mut [u8],
+    cw: usize,
+    ch: usize,
+    mips: &Mips,
+    x: f32,
+    y: f32,
+    size: f32,
+    opacity: f32,
+    brightness: f32,
+) {
     let src = mips.level(size);
     let k = src.w as f32 / size;
     let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
