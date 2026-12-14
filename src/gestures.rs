@@ -162,6 +162,74 @@ impl Action {
 pub struct Gesture {
     pub action: Action,
     pub samples: Vec<Sample>,
+    /// Switched off gestures are kept but never match.
+    pub enabled: bool,
+    /// Scales this gesture's match distance: above 1 matches more loosely.
+    pub sensitivity: f32,
+}
+
+pub const SENSITIVITY_RANGE: (f32, f32) = (0.5, 1.8);
+
+impl Gesture {
+    pub fn new(action: Action, samples: Vec<Sample>) -> Gesture {
+        Gesture { action, samples, enabled: true, sensitivity: 1.0 }
+    }
+}
+
+/// Gestures started with a button are deliberate, so they may be drawn a bit
+/// more loosely than the recorded examples.
+const DRAWN_SLACK: f32 = 1.35;
+
+/// Turns a match distance into a 0-100 score (100 is a perfect copy).
+pub fn score(distance: f32) -> f32 {
+    ((1.0 - distance / 0.5) * 100.0).clamp(0.0, 100.0)
+}
+
+/// The score a gesture needs, given the global tolerance and its sensitivity.
+pub fn required_score(tolerance: f32, sensitivity: f32) -> f32 {
+    score(crate::recognizer::MATCH_DISTANCE * DRAWN_SLACK * tolerance * sensitivity)
+}
+
+/// How one gesture compares with a drawn path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Candidate {
+    pub index: usize,
+    pub distance: f32,
+    /// The largest distance that still matches, after tolerance and sensitivity.
+    pub threshold: f32,
+}
+
+impl Candidate {
+    pub fn matched(&self) -> bool {
+        self.distance <= self.threshold
+    }
+
+    pub fn score(&self) -> f32 {
+        score(self.distance)
+    }
+
+    /// The score needed to match.
+    pub fn required(&self) -> f32 {
+        score(self.threshold)
+    }
+}
+
+/// Every enabled gesture of about the right size, best first (by how far
+/// inside its own threshold the path lands).
+pub fn rank(path: &[(f32, f32)], gestures: &[Gesture], tolerance: f32) -> Vec<Candidate> {
+    let Some(stroke) = Sample::from_path(path) else { return Vec::new() };
+    let mut out: Vec<Candidate> = gestures
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.enabled)
+        .filter_map(|(i, g)| {
+            let (_, distance) = crate::recognizer::nearest(&stroke, std::iter::once(g.samples.as_slice()))?;
+            let threshold = crate::recognizer::MATCH_DISTANCE * DRAWN_SLACK * tolerance * g.sensitivity;
+            Some(Candidate { index: i, distance, threshold })
+        })
+        .collect();
+    out.sort_by(|a, b| (a.distance / a.threshold).total_cmp(&(b.distance / b.threshold)));
+    out
 }
 
 /// The gestures the hook thread matches against. Replaced whole on change.
@@ -178,7 +246,7 @@ fn set_active(gestures: Vec<Gesture>) {
     }
 }
 
-fn path() -> std::path::PathBuf {
+pub fn path() -> std::path::PathBuf {
     crate::log::data_dir().join("gestures.txt")
 }
 
@@ -207,6 +275,15 @@ pub fn remove(index: usize) {
     }
 }
 
+/// Changes gesture `index` with `f` and saves.
+pub fn update(index: usize, f: impl FnOnce(&mut Gesture)) {
+    let mut all = (*active()).clone();
+    if let Some(g) = all.get_mut(index) {
+        f(g);
+        save(all);
+    }
+}
+
 fn save(all: Vec<Gesture>) {
     if let Err(e) = std::fs::write(path(), format(&all)) {
         log!("could not save gestures: {e}");
@@ -215,9 +292,15 @@ fn save(all: Vec<Gesture>) {
 }
 
 fn format(all: &[Gesture]) -> String {
-    let mut out = String::from("# StackFan recorded gestures. Record new ones from the tray menu.\n");
+    let mut out = String::from("# StackFan recorded gestures. Manage them in the tray menu > Gesture Studio.\n");
     for g in all {
-        out.push_str(&format!("\n[gesture]\n# {}\naction = {}\n", g.action.label(), g.action.id()));
+        out.push_str(&format!(
+            "\n[gesture]\n# {}\naction = {}\nenabled = {}\nsensitivity = {:.2}\n",
+            g.action.label(),
+            g.action.id(),
+            g.enabled,
+            g.sensitivity
+        ));
         for s in &g.samples {
             let pts: Vec<String> = s.points.iter().map(|(x, y)| format!("{x:.4},{y:.4}")).collect();
             out.push_str(&format!("sample = {:.1} | {}\n", s.size, pts.join(" ")));
@@ -228,35 +311,47 @@ fn format(all: &[Gesture]) -> String {
 
 fn parse(text: &str) -> Vec<Gesture> {
     let mut all: Vec<Gesture> = Vec::new();
-    let mut action: Option<Action> = None;
-    let mut samples: Vec<Sample> = Vec::new();
-    let mut flush = |action: &mut Option<Action>, samples: &mut Vec<Sample>| {
-        if let Some(a) = action.take()
-            && !samples.is_empty()
+    let mut current: Option<Gesture> = None;
+    let flush = |current: &mut Option<Gesture>, all: &mut Vec<Gesture>| {
+        if let Some(g) = current.take()
+            && !g.samples.is_empty()
+            && g.action != (Action::Keys { vk: 0, mods: 0 })
         {
-            all.push(Gesture { action: a, samples: std::mem::take(samples) });
+            all.push(g);
         }
-        samples.clear();
     };
     for line in text.lines().map(str::trim) {
         if line == "[gesture]" {
-            flush(&mut action, &mut samples);
-        } else if let Some(v) = line.strip_prefix("action =") {
-            action = Action::parse(v);
-        } else if let Some(v) = line.strip_prefix("sample =") {
-            let Some((size, pts)) = v.split_once('|') else { continue };
-            let points: Vec<(f32, f32)> = pts
-                .split_whitespace()
-                .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))))
-                .collect();
-            if let Ok(size) = size.trim().parse()
-                && points.len() == crate::recognizer::POINTS
-            {
-                samples.push(Sample { points, size });
+            flush(&mut current, &mut all);
+            // A placeholder action until the `action` line; dropped if it never comes.
+            current = Some(Gesture::new(Action::Keys { vk: 0, mods: 0 }, Vec::new()));
+            continue;
+        }
+        let Some(g) = current.as_mut() else { continue };
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "action" => g.action = Action::parse(v).unwrap_or(Action::Keys { vk: 0, mods: 0 }),
+            "enabled" => g.enabled = v != "false",
+            "sensitivity" => {
+                g.sensitivity = v.parse().unwrap_or(1.0f32).clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1)
             }
+            "sample" => {
+                let Some((size, pts)) = v.split_once('|') else { continue };
+                let points: Vec<(f32, f32)> = pts
+                    .split_whitespace()
+                    .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))))
+                    .collect();
+                if let Ok(size) = size.trim().parse()
+                    && points.len() == crate::recognizer::POINTS
+                {
+                    g.samples.push(Sample { points, size });
+                }
+            }
+            _ => {}
         }
     }
-    flush(&mut action, &mut samples);
+    flush(&mut current, &mut all);
     all
 }
 
@@ -321,11 +416,8 @@ mod tests {
     fn saved_gestures_read_back_the_same() {
         let pts: Vec<(f32, f32)> = (0..crate::recognizer::POINTS).map(|i| (i as f32 / 100.0, -0.25)).collect();
         let all = vec![
-            Gesture { action: Action::StickyNote, samples: vec![Sample { points: pts.clone(), size: 412.5 }] },
-            Gesture {
-                action: Action::Keys { vk: 0x41, mods: MOD_CTRL | MOD_SHIFT },
-                samples: vec![Sample { points: pts, size: 90.0 }],
-            },
+            Gesture { enabled: false, sensitivity: 1.4, ..Gesture::new(Action::StickyNote, vec![Sample { points: pts.clone(), size: 412.5 }]) },
+            Gesture::new(Action::Keys { vk: 0x41, mods: MOD_CTRL | MOD_SHIFT }, vec![Sample { points: pts, size: 90.0 }]),
         ];
         assert_eq!(parse(&format(&all)), all);
     }

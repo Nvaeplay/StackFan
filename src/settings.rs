@@ -1,0 +1,171 @@
+//! Gesture settings, shared by the UI and the input-hook thread, saved in
+//! `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+
+use std::sync::Mutex;
+
+use crate::log;
+
+/// The mouse button that starts a gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Button4,
+    Button5,
+    Middle,
+}
+
+/// How the trigger button is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Click it, draw, pause.
+    Click,
+    /// Hold it while drawing; letting go ends the gesture.
+    Hold,
+    /// Either.
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub trigger: Trigger,
+    pub mode: Mode,
+    /// Scales every gesture's match distance: below 1 is stricter, above looser.
+    pub tolerance: f32,
+    /// A clicked gesture ends when the cursor rests this long.
+    pub pause_ms: u32,
+    /// A gesture can't fire again this soon.
+    pub cooldown_ms: u32,
+    /// Show the trail and match panel while drawing.
+    pub hud: bool,
+}
+
+pub const TOLERANCE_RANGE: (f32, f32) = (0.6, 1.8);
+pub const PAUSE_RANGE: (u32, u32) = (80, 500);
+pub const COOLDOWN_RANGE: (u32, u32) = (0, 1500);
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { trigger: Trigger::Button4, mode: Mode::Both, tolerance: 1.0, pause_ms: 160, cooldown_ms: 400, hud: true }
+    }
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 3] = [Trigger::Button4, Trigger::Button5, Trigger::Middle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Trigger::Button4 => "Button 4",
+            Trigger::Button5 => "Button 5",
+            Trigger::Middle => "Middle button",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Trigger::Button4 => "button4",
+            Trigger::Button5 => "button5",
+            Trigger::Middle => "middle",
+        }
+    }
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Click, Mode::Hold, Mode::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Click => "Click, then draw",
+            Mode::Hold => "Hold while drawing",
+            Mode::Both => "Either",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Mode::Click => "click",
+            Mode::Hold => "hold",
+            Mode::Both => "both",
+        }
+    }
+}
+
+static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
+
+/// The current settings (cheap; callable from any thread).
+pub fn get() -> Settings {
+    CURRENT.lock().ok().and_then(|s| *s).unwrap_or_default()
+}
+
+/// Replaces the settings and saves them.
+pub fn set(s: Settings) {
+    if let Ok(mut c) = CURRENT.lock() {
+        *c = Some(s);
+    }
+    if let Err(e) = std::fs::write(path(), format(&s)) {
+        log!("could not save settings: {e}");
+    }
+}
+
+/// Loads the saved settings. Call once at startup.
+pub fn load() {
+    let s = std::fs::read_to_string(path()).map(|t| parse(&t)).unwrap_or_default();
+    if let Ok(mut c) = CURRENT.lock() {
+        *c = Some(s);
+    }
+}
+
+pub fn path() -> std::path::PathBuf {
+    crate::log::data_dir().join("settings.txt")
+}
+
+fn format(s: &Settings) -> String {
+    format!(
+        "# StackFan settings. Change them in the tray menu > Gesture Studio.\n\
+         gesture.trigger = {}\ngesture.mode = {}\ngesture.tolerance = {:.2}\n\
+         gesture.pause_ms = {}\ngesture.cooldown_ms = {}\ngesture.hud = {}\n",
+        s.trigger.id(),
+        s.mode.id(),
+        s.tolerance,
+        s.pause_ms,
+        s.cooldown_ms,
+        s.hud
+    )
+}
+
+fn parse(text: &str) -> Settings {
+    let mut s = Settings::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "gesture.trigger" => s.trigger = Trigger::ALL.into_iter().find(|t| t.id() == v).unwrap_or(s.trigger),
+            "gesture.mode" => s.mode = Mode::ALL.into_iter().find(|m| m.id() == v).unwrap_or(s.mode),
+            "gesture.tolerance" => {
+                s.tolerance = v.parse().unwrap_or(s.tolerance).clamp(TOLERANCE_RANGE.0, TOLERANCE_RANGE.1)
+            }
+            "gesture.pause_ms" => s.pause_ms = v.parse().unwrap_or(s.pause_ms).clamp(PAUSE_RANGE.0, PAUSE_RANGE.1),
+            "gesture.cooldown_ms" => {
+                s.cooldown_ms = v.parse().unwrap_or(s.cooldown_ms).clamp(COOLDOWN_RANGE.0, COOLDOWN_RANGE.1)
+            }
+            "gesture.hud" => s.hud = v != "false",
+            _ => {}
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_read_back_the_same() {
+        let s = Settings { trigger: Trigger::Middle, mode: Mode::Hold, tolerance: 1.25, pause_ms: 220, cooldown_ms: 0, hud: false };
+        assert_eq!(parse(&format(&s)), s);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\n");
+        assert_eq!((s.tolerance, s.pause_ms), (TOLERANCE_RANGE.1, PAUSE_RANGE.0));
+    }
+}

@@ -19,14 +19,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
     SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+    XBUTTON2,
 };
 
 use crate::gesture::{CircleDetector, Config, ShakeConfig, ShakeDetector};
-use crate::recognizer::{self, P, Sample, SegmentConfig, Segmenter};
+use crate::recognizer::{self, P, SegmentConfig, Segmenter};
+use crate::settings::{Mode, Trigger};
 use crate::{
     WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_LAUNCHER, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE,
-    WM_APP_GESTURE_ARMED, WM_APP_GESTURE_MISS, WM_APP_RUN_GESTURE, WM_APP_TOGGLE_FAN, corner, log,
+    WM_APP_GESTURE_ARMED, WM_APP_GESTURE_DONE, WM_APP_TOGGLE_FAN, corner, log,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -61,20 +63,14 @@ struct Armed {
 /// Counter-clockwise loops this soon after a toggle are ignored, so circling a
 /// second time doesn't flip it straight back.
 const TOGGLE_LOCKOUT_MS: u32 = 1000;
-/// A recorded gesture can't fire again this soon.
-const GESTURE_COOLDOWN_MS: u32 = 400;
-/// After button 4: a clicked gesture ends when the cursor rests this long.
-const ARMED_PAUSE_MS: u32 = 160;
-/// Movement while holding button 4 that makes its release end the gesture
+/// Movement while holding the trigger that makes its release end the gesture
 /// (less, and the press counts as a click).
 const HOLD_MIN_MOVE: f32 = 30.0;
-/// Give up on a gesture not drawn this soon after a click on button 4, or
+/// Give up on a gesture not drawn this soon after a click on the trigger, or
 /// still held this long.
 const ARMED_TIMEOUT_MS: u32 = 2500;
 const ARMED_HOLD_TIMEOUT_MS: u32 = 6000;
-/// Gestures started with button 4 are deliberate, so they may be drawn a bit
-/// more loosely than the recorded examples.
-const ARMED_MATCH_DISTANCE: f32 = recognizer::MATCH_DISTANCE * 1.35;
+
 /// How often a resting cursor is checked for the end of a stroke.
 const STROKE_TICK_MS: u32 = 25;
 
@@ -186,56 +182,146 @@ fn on_recorded(path: Vec<P>) {
     post(WM_APP_RECORD_STROKE, 0, 0);
 }
 
-/// A gesture drawn after pressing button 4: run the recorded gesture it
-/// matches, or say that nothing did.
-fn on_gesture(path: Vec<P>, t: u32) {
-    let &(x, y) = path.last().unwrap_or(&(0.0, 0.0));
-    let point = ((y as i32 as u16 as u32) << 16 | x as i32 as u16 as u32) as LPARAM;
-    let gestures = crate::gestures::active();
-    let nearest = Sample::from_path(&path)
-        .and_then(|s| recognizer::nearest(&s, gestures.iter().map(|g| g.samples.as_slice())));
-    match nearest {
-        Some((i, d)) if d <= ARMED_MATCH_DISTANCE => {
-            if t.wrapping_sub(LAST_FIRE.get()) < GESTURE_COOLDOWN_MS {
-                return;
-            }
-            LAST_FIRE.set(t);
-            log!("gesture: {} ({d:.3})", gestures[i].action.label());
-            post(WM_APP_RUN_GESTURE, i, point);
-        }
-        Some((i, d)) => {
-            log!("gesture not recognized: closest is \"{}\" ({d:.3})", gestures[i].action.label());
-            post(WM_APP_GESTURE_MISS, 0, point);
-        }
-        None => post(WM_APP_GESTURE_MISS, 0, point),
+/// What came of a gesture drawn after pressing the trigger button.
+#[derive(Clone, Debug)]
+pub struct GestureResult {
+    /// The path as drawn, in screen coordinates.
+    pub path: Vec<(i32, i32)>,
+    /// Every enabled gesture compared with it, best first.
+    pub ranking: Vec<crate::gestures::Candidate>,
+    /// The gesture that ran, if any.
+    pub fired: Option<usize>,
+    /// It matched, but too soon after the last one.
+    pub cooling_down: bool,
+    /// Given up: the trigger was pressed but nothing was drawn.
+    pub cancelled: bool,
+    pub duration_ms: u32,
+}
+
+/// The path being drawn while armed (screen coordinates), for the HUD.
+static ARMED_PATH: Mutex<Option<Vec<(i32, i32)>>> = Mutex::new(None);
+/// The last gesture's result, waiting for the UI thread.
+static RESULT: Mutex<Option<GestureResult>> = Mutex::new(None);
+/// While the Gesture Studio waits for a key combination.
+static CAPTURE_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// The path of the gesture being drawn, if one is.
+pub fn armed_path() -> Option<Vec<(i32, i32)>> {
+    ARMED_PATH.lock().ok()?.clone()
+}
+
+/// The last gesture's result.
+pub fn take_result() -> Option<GestureResult> {
+    RESULT.lock().ok()?.take()
+}
+
+/// While on, the next key combination goes to the Gesture Studio.
+pub fn set_capture_keys(on: bool) {
+    CAPTURE_KEYS.store(on, Ordering::SeqCst);
+}
+
+fn set_armed_path(path: Option<Vec<(i32, i32)>>) {
+    if let Ok(mut p) = ARMED_PATH.lock() {
+        *p = path;
     }
 }
 
-/// Button 4 went down: start a gesture.
+fn finish_gesture(result: GestureResult) {
+    set_armed_path(None);
+    let &(x, y) = result.path.last().unwrap_or(&(0, 0));
+    if let Ok(mut r) = RESULT.lock() {
+        *r = Some(result);
+    }
+    post(WM_APP_GESTURE_DONE, 0, ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM);
+}
+
+/// A gesture drawn after the trigger: rank every gesture against it and run
+/// the best one that matches.
+fn on_gesture(path: Vec<P>, since: u32, t: u32) {
+    let settings = crate::settings::get();
+    let gestures = crate::gestures::active();
+    let ranking = crate::gestures::rank(&path, &gestures, settings.tolerance);
+    let mut fired = ranking.first().filter(|c| c.matched()).map(|c| c.index);
+    let cooling_down = fired.is_some() && t.wrapping_sub(LAST_FIRE.get()) < settings.cooldown_ms;
+    match (fired, ranking.first()) {
+        (Some(i), Some(c)) if !cooling_down => {
+            LAST_FIRE.set(t);
+            log!("gesture: {} (score {:.0}, needs {:.0})", gestures[i].action.label(), c.score(), c.required());
+        }
+        (Some(_), _) => {
+            fired = None;
+            log!("gesture: matched during the cooldown, ignored");
+        }
+        (None, Some(c)) => log!(
+            "gesture not recognized: closest is \"{}\" (score {:.0}, needs {:.0})",
+            gestures[c.index].action.label(),
+            c.score(),
+            c.required()
+        ),
+        (None, None) => log!("gesture not recognized: no enabled gestures of that size"),
+    }
+    finish_gesture(GestureResult {
+        path: path.iter().map(|&(x, y)| (x as i32, y as i32)).collect(),
+        ranking,
+        fired,
+        cooling_down,
+        cancelled: false,
+        duration_ms: t.wrapping_sub(since),
+    });
+}
+
+fn cancel_gesture(path: Vec<P>, since: u32, t: u32, why: &str) {
+    log!("gesture: {why}");
+    finish_gesture(GestureResult {
+        path: path.iter().map(|&(x, y)| (x as i32, y as i32)).collect(),
+        ranking: Vec::new(),
+        fired: None,
+        cooling_down: false,
+        cancelled: true,
+        duration_ms: t.wrapping_sub(since),
+    });
+}
+
+/// The trigger went down: start a gesture.
 fn arm(x: i32, y: i32, t: u32) {
     ARMED.with_borrow_mut(|a| {
         *a = Some(Armed { since: t, held: true, path: vec![(x as f32, y as f32)], moved: 0.0, last_move: t })
     });
+    set_armed_path(Some(vec![(x, y)]));
     reset_detectors();
     post(WM_APP_GESTURE_ARMED, 0, ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM);
 }
 
-/// Button 4 came up. After drawing while holding it, that ends the gesture;
-/// after a plain click, the gesture ends when the cursor rests.
+/// The trigger came up. In hold mode (or either mode, after drawing) that
+/// ends the gesture; after a plain click it ends when the cursor rests.
 fn release_arm(t: u32) {
-    let done = ARMED.with_borrow_mut(|a| {
-        let armed = a.as_mut()?;
+    let mode = crate::settings::get().mode;
+    enum Then {
+        Nothing,
+        Done(Vec<P>, u32),
+        Cancel(Vec<P>, u32),
+    }
+    let then = ARMED.with_borrow_mut(|a| {
+        let Some(armed) = a.as_mut() else { return Then::Nothing };
         armed.held = false;
-        if armed.moved >= HOLD_MIN_MOVE { a.take().map(|a| a.path) } else { None }
+        let drew = armed.moved >= HOLD_MIN_MOVE;
+        match mode {
+            Mode::Click => Then::Nothing,
+            Mode::Hold if !drew => a.take().map_or(Then::Nothing, |a| Then::Cancel(a.path, a.since)),
+            Mode::Hold | Mode::Both if drew => a.take().map_or(Then::Nothing, |a| Then::Done(a.path, a.since)),
+            _ => Then::Nothing,
+        }
     });
-    if let Some(path) = done {
-        on_gesture(path, t);
+    match then {
+        Then::Done(path, since) => on_gesture(path, since, t),
+        Then::Cancel(path, since) => cancel_gesture(path, since, t, "trigger released without drawing"),
+        Then::Nothing => {}
     }
 }
 
 /// While armed, every move is part of the gesture.
 fn track_armed(x: i32, y: i32, t: u32) -> bool {
-    ARMED.with_borrow_mut(|a| {
+    let tracked = ARMED.with_borrow_mut(|a| {
         let Some(armed) = a.as_mut() else { return false };
         let p = (x as f32, y as f32);
         if let Some(&last) = armed.path.last() {
@@ -244,33 +330,38 @@ fn track_armed(x: i32, y: i32, t: u32) -> bool {
         armed.path.push(p);
         armed.last_move = t;
         true
-    })
+    });
+    if tracked && let Ok(mut path) = ARMED_PATH.lock() && let Some(path) = path.as_mut() {
+        path.push((x, y));
+    }
+    tracked
 }
 
 /// Ends a clicked (not held) gesture once the cursor rests, and gives up on
 /// one that never got drawn.
 fn check_armed(now: u32) {
+    let settings = crate::settings::get();
     enum Then {
         Nothing,
-        Done(Vec<P>),
-        GiveUp,
+        Done(Vec<P>, u32),
+        GiveUp(Vec<P>, u32),
     }
     let then = ARMED.with_borrow_mut(|a| {
         let Some(armed) = a.as_ref() else { return Then::Nothing };
-        let resting = now.wrapping_sub(armed.last_move) >= ARMED_PAUSE_MS;
-        if !armed.held && armed.moved >= recognizer::SegmentConfig::default().min_length && resting {
-            return Then::Done(a.take().map(|a| a.path).unwrap_or_default());
+        let resting = now.wrapping_sub(armed.last_move) >= settings.pause_ms;
+        let ends_on_pause = !armed.held && settings.mode != Mode::Hold;
+        if ends_on_pause && armed.moved >= recognizer::SegmentConfig::default().min_length && resting {
+            return a.take().map_or(Then::Nothing, |a| Then::Done(a.path, a.since));
         }
         let limit = if armed.held { ARMED_HOLD_TIMEOUT_MS } else { ARMED_TIMEOUT_MS };
         if now.wrapping_sub(armed.since) > limit && (armed.moved < HOLD_MIN_MOVE || resting) {
-            *a = None;
-            return Then::GiveUp;
+            return a.take().map_or(Then::Nothing, |a| Then::GiveUp(a.path, a.since));
         }
         Then::Nothing
     });
     match then {
-        Then::Done(path) => on_gesture(path, now),
-        Then::GiveUp => log!("gesture: nothing drawn after button 4"),
+        Then::Done(path, since) => on_gesture(path, since, now),
+        Then::GiveUp(path, since) => cancel_gesture(path, since, now, "nothing drawn after the trigger"),
         Then::Nothing => {}
     }
 }
@@ -301,11 +392,17 @@ fn track_recording(x: i32, y: i32, t: u32) {
     }
 }
 
-fn xbutton1(info: &MSLLHOOKSTRUCT) -> bool {
-    (info.mouseData >> 16) as u16 == XBUTTON1
+/// Whether a button message is the gesture trigger (from settings).
+fn is_trigger(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
+    let x = (info.mouseData >> 16) as u16;
+    match crate::settings::get().trigger {
+        Trigger::Button4 => matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) && x == XBUTTON1,
+        Trigger::Button5 => matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) && x == XBUTTON2,
+        Trigger::Middle => matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP),
+    }
 }
 
-/// Button 4 is only taken over while there are recorded gestures to draw.
+/// The trigger is only taken over while there are recorded gestures to draw.
 fn gestures_ready() -> bool {
     !RECORDER_OPEN.load(Ordering::SeqCst) && !overlay_open() && !crate::gestures::active().is_empty()
 }
@@ -337,6 +434,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if wparam as u32 == WM_MOUSEMOVE {
             corner::on_move(info.pt.x, info.pt.y);
+            // A gesture started with the trigger has the mouse to itself.
+            if track_armed(info.pt.x, info.pt.y, info.time) {
+                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+            }
         }
         match wparam as u32 {
             // Ignore movement while dragging. A clockwise circle opens the fan;
@@ -345,10 +446,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 // The recorder has the mouse to itself.
                 if RECORDER_OPEN.load(Ordering::SeqCst) {
                     track_recording(info.pt.x, info.pt.y, info.time);
-                    return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
-                }
-                // A gesture started with button 4 has the mouse to itself.
-                if track_armed(info.pt.x, info.pt.y, info.time) {
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
                 let open = overlay_open();
@@ -389,20 +486,22 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     }
                 }
             }
-            // Button 4 starts a recorded gesture, once there are some. It's
-            // swallowed, so it doesn't also go Back in browsers.
-            WM_XBUTTONDOWN if xbutton1(info) && gestures_ready() => {
+            // The trigger button starts a recorded gesture, once there are
+            // some. It's swallowed, so it doesn't also go Back in browsers.
+            m @ (WM_XBUTTONDOWN | WM_MBUTTONDOWN) if is_trigger(m, info) && gestures_ready() => {
                 arm(info.pt.x, info.pt.y, info.time);
                 return 1;
             }
-            WM_XBUTTONUP if xbutton1(info) && ARMED.with_borrow(|a| a.is_some()) => {
+            m @ (WM_XBUTTONUP | WM_MBUTTONUP) if is_trigger(m, info) && ARMED.with_borrow(|a| a.is_some()) => {
                 release_arm(info.time);
                 return 1;
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 reset_detectors();
                 STROKES.with_borrow_mut(|s| s.reset());
-                ARMED.with_borrow_mut(|a| *a = None);
+                if ARMED.with_borrow_mut(|a| a.take()).is_some() {
+                    set_armed_path(None);
+                }
                 corner::on_button_down();
             }
             _ => {}
@@ -417,6 +516,14 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let vk = info.vkCode as usize & 0xFF;
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
+            return 1;
+        }
+        // The Gesture Studio waiting for a key combination gets the next one.
+        if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
+            let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
+            CAPTURE_KEYS.store(false, Ordering::SeqCst);
+            post(WM_APP_RECORD_KEY, vk, mods as LPARAM);
+            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
             return 1;
         }
         // The recorder takes Esc, and while it waits for a key combination,

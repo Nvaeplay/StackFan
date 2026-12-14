@@ -19,16 +19,19 @@ mod gestures;
 mod glass;
 mod gesture;
 mod hooks;
+mod hud;
 mod launcher;
 mod log;
 mod osd;
 mod quicknote;
 mod recognizer;
 mod recorder;
+mod settings;
 mod shell;
 mod sphere;
 mod stack;
 mod sticky;
+mod studio;
 mod taskbar;
 mod tray;
 mod win;
@@ -67,14 +70,12 @@ pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
 /// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
 /// launcher is open.
 pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
-/// Posted by the hook thread: recorded gesture `wparam` matched; it ended at
+/// Posted by the hook thread: a gesture drawn after the trigger is done (see
+/// hooks::take_result); it ended at the point packed in `lparam`.
+pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
+/// Posted by the hook thread: the trigger was pressed to start a gesture at
 /// the point packed in `lparam`.
-pub const WM_APP_RUN_GESTURE: u32 = WM_APP + 10;
-/// Posted by the hook thread: button 4 was pressed to start a gesture at the
-/// point packed in `lparam`.
 pub const WM_APP_GESTURE_ARMED: u32 = WM_APP + 13;
-/// Posted by the hook thread: a gesture drawn after button 4 matched nothing.
-pub const WM_APP_GESTURE_MISS: u32 = WM_APP + 14;
 /// Posted by the hook thread: a stroke was drawn in the recorder's box.
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
@@ -136,6 +137,9 @@ fn main() {
         launcher::init(hinst);
         recorder::init(hinst);
         quicknote::init(hinst);
+        hud::init(hinst);
+        studio::init(hinst);
+        settings::load();
         gestures::load();
         osd::init(hinst);
         tray::add(control);
@@ -171,23 +175,36 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_LAUNCHER => launcher::open_at(wparam as isize as i32, lparam as i32),
         WM_APP_WARM => launcher::warm(),
         WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
-        WM_APP_RUN_GESTURE => {
+        WM_APP_GESTURE_DONE => {
             let (x, y) = win::point_from_lparam(lparam);
-            if let Some(g) = gestures::active().get(wparam) {
-                osd::show(&g.action.label(), true, x, y);
-                g.action.run(hwnd, x, y);
+            if let Some(result) = hooks::take_result() {
+                let fired = result.fired.and_then(|i| gestures::active().get(i).cloned());
+                if settings::get().hud {
+                    hud::show_result(result);
+                } else if let Some(g) = &fired {
+                    osd::show(&g.action.label(), true, x, y);
+                } else if !result.cancelled {
+                    osd::show("No gesture matched", false, x, y);
+                }
+                if let Some(g) = fired {
+                    g.action.run(hwnd, x, y);
+                }
             }
         }
         WM_APP_RECORD_STROKE => recorder::on_stroke(),
         WM_APP_GESTURE_ARMED => {
             let (x, y) = win::point_from_lparam(lparam);
-            osd::show("Draw a gesture", true, x, y);
+            if settings::get().hud {
+                hud::start(x, y);
+            } else {
+                osd::show("Draw a gesture", true, x, y);
+            }
         }
-        WM_APP_GESTURE_MISS => {
-            let (x, y) = win::point_from_lparam(lparam);
-            osd::show("No gesture matched", false, x, y);
+        WM_APP_RECORD_KEY => {
+            if !studio::on_key(wparam as u16, lparam as u8) {
+                recorder::on_key(wparam as u16, lparam as u8);
+            }
         }
-        WM_APP_RECORD_KEY => recorder::on_key(wparam as u16, lparam as u8),
         WM_APP_TRAY => tray::on_message(hwnd, lparam),
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => quicknote::open(),

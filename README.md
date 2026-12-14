@@ -38,22 +38,36 @@ several windows share one zone.
   left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
   out.bmp` renders the glass tiles to an image.
-- **Your own gestures:** tray icon > Record a gesture… The screen dims and a
-  box opens in the middle; only movement inside the box is recorded. Draw the
-  gesture three times (quickly, no buttons, then hold still), then pick what it
-  does: ready-made actions for desktops (next/previous, new, close, Task View),
-  windows (snap, maximize, minimize, close, move between monitors, show
-  desktop, last app), system (Start, search, settings, Explorer, Run,
-  clipboard, emoji, screenshot, notifications, quick settings, Task Manager,
-  lock), media, browsing and editing, StackFan's own features, or any key
-  combination you press. To use one anywhere: click mouse button 4, draw the
-  gesture and pause (or hold button 4 while drawing and let go). The action
-  runs and its name shows by the cursor; "No gesture matched" otherwise.
-  While any gestures are recorded, StackFan keeps button 4 for itself (it no
-  longer goes Back in browsers). Direction matters (a left swoop and a right
-  swoop are different), and the log notes the closest gesture when nothing
-  matched. Remove gestures from the tray menu's Recorded gestures list.
-  They're saved in `%LOCALAPPDATA%\StackFan\gestures.txt`.
+- **Your own gestures:** record a mouse gesture and give it an action.
+  - **Record:** tray icon > Record a gesture… The screen dims and a box opens
+    in the middle; only movement inside the box is recorded. Draw the gesture
+    three times, holding still after each, then pick what it does: ready-made
+    actions for desktops (next/previous, new, close, Task View), windows (snap,
+    maximize, minimize, close, move between monitors, show desktop, last app),
+    system (Start, search, settings, Explorer, Run, clipboard, emoji,
+    screenshot, notifications, quick settings, Task Manager, lock), media,
+    browsing and editing, StackFan's own features, or any key combination you
+    press.
+  - **Use:** press the trigger button (mouse button 4 by default), draw the
+    gesture, then pause or let go, depending on the mode. While any gestures
+    exist, StackFan keeps the trigger for itself (button 4 no longer goes Back
+    in browsers).
+  - **Live HUD:** while you draw, your trail shows on screen with a panel of
+    live numbers (points, length, time) and the closest gestures, each with its
+    similarity score, a bar, and a mark at the score it needs. When you finish,
+    it says what ran, or why nothing did (closest match and its score, the
+    cooldown, or nothing drawn).
+  - **Gesture Studio** (tray icon > Gesture Studio…): every gesture with a
+    preview of its shape (dot at the start, arrow at the end), its samples,
+    size and the score it needs; switch it on or off, set its sensitivity,
+    change its action, re-record it, or delete it. Settings: the trigger
+    (button 4, button 5 or the middle button), the mode (click then draw, hold
+    while drawing, or either), match strictness, the pause that ends a clicked
+    gesture, the cooldown between gestures, and whether the HUD shows.
+
+  Direction matters: a left swoop and a right swoop are different gestures.
+  Gestures are saved in `%LOCALAPPDATA%\StackFan\gestures.txt` and settings in
+  `%LOCALAPPDATA%\StackFan\settings.txt`.
 - **Task View hot corner:** push the mouse into the top-right corner of the
   primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
   again to close it. Motion in the first 120 ms after arriving is ignored (so

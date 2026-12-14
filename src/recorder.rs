@@ -71,6 +71,8 @@ enum Button {
 
 struct Recorder {
     stage: Stage,
+    /// Re-recording gesture `n`: its action stays, only the samples change.
+    replace: Option<usize>,
     samples: Vec<(Vec<P>, Sample)>,
     message: Option<(String, bool)>,
     /// Monitor top-left in screen coordinates; rectangles are relative to it.
@@ -136,8 +138,17 @@ pub fn is_open() -> bool {
     RECORDER.with_borrow(|r| r.is_some())
 }
 
-/// Opens the recorder on the monitor under the cursor.
+/// Opens the recorder on the monitor under the cursor, for a new gesture.
 pub fn start() {
+    open(None);
+}
+
+/// Opens the recorder to draw gesture `index` again, keeping its action.
+pub fn start_replace(index: usize) {
+    open(Some(index));
+}
+
+fn open(replace: Option<usize>) {
     let Some((backdrop, layer)) = LAYERS.get() else { return };
     if is_open() {
         return;
@@ -167,6 +178,7 @@ pub fn start() {
         let font = |p: f32| win::ui_font(p * scale);
         let r = Recorder {
             stage: Stage::Drawing,
+            replace,
             samples: Vec::new(),
             message: None,
             origin: (mon.left, mon.top),
@@ -236,6 +248,10 @@ pub fn on_stroke() {
         }
         r.samples.push((path, sample));
         r.message = None;
+        if r.samples.len() == SAMPLES && r.replace.is_some() {
+            r.stage = Stage::Keys; // Done drawing; finished below, outside this borrow.
+            return;
+        }
         if r.samples.len() == SAMPLES {
             r.stage = Stage::Choosing;
             hooks::set_recording(None);
@@ -255,6 +271,21 @@ pub fn on_stroke() {
             };
         }
     });
+    // Re-recording: swap in the new samples and close.
+    let replaced = RECORDER.with_borrow(|r| {
+        r.as_ref().filter(|r| r.stage == Stage::Keys && r.samples.len() == SAMPLES).and_then(|r| {
+            Some((r.replace?, r.samples.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), r.origin, r.area))
+        })
+    });
+    if let Some((index, samples, origin, area)) = replaced {
+        close();
+        gestures::update(index, |g| g.samples = samples);
+        let label = gestures::active().get(index).map(|g| g.action.label()).unwrap_or_default();
+        log!("gesture re-recorded: {label}");
+        osd::show(&format!("Re-recorded \"{label}\""), true, origin.0 + (area.left + area.right) / 2, origin.1 + area.top);
+        crate::studio::refresh();
+        return;
+    }
     redraw();
 }
 
@@ -282,7 +313,8 @@ fn finish(action: Action) {
         r.as_ref().map_or((0, 0), |r| (r.origin.0 + (r.area.left + r.area.right) / 2, r.origin.1 + r.area.top))
     });
     close();
-    gestures::add(Gesture { action, samples });
+    gestures::add(Gesture::new(action, samples));
+    crate::studio::refresh();
     osd::show(&format!("Saved \"{}\": click mouse button 4, then draw it", action.label()), true, x, y);
 }
 
@@ -368,7 +400,10 @@ impl Recorder {
             // Heading above the box.
             let (heading, sub) = match self.stage {
                 Stage::Drawing => (
-                    format!("Record a gesture: {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
+                    match self.replace.and_then(|i| gestures::active().get(i).map(|g| g.action.label())) {
+                        Some(label) => format!("Re-record \"{label}\": {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
+                        None => format!("Record a gesture: {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
+                    },
                     "Draw it inside the box, then hold still. Later, click mouse button 4 and draw it to use it. Esc cancels.".to_string(),
                 ),
                 Stage::Choosing => ("What should it do?".to_string(), "Click an action. Esc cancels.".to_string()),

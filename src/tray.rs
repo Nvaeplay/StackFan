@@ -9,8 +9,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    HICON, IDI_APPLICATION, IDYES, LR_DEFAULTCOLOR, LoadIconW, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MessageBoxW, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
+    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_RBUTTONUP,
 };
 
@@ -22,8 +21,7 @@ const ID_EXIT: usize = 2;
 const ID_FAN_GESTURE: usize = 3;
 const ID_RECORD: usize = 4;
 const ID_QUICK_NOTE: usize = 5;
-/// Menu IDs from here on remove recorded gesture (id - base).
-const ID_GESTURE_BASE: usize = 100;
+const ID_STUDIO: usize = 6;
 const TIP: &str = "StackFan: draw a circle over a window to fan out what's beneath it";
 const TIP_OFF: &str = "StackFan: fan gesture off (circle counter-clockwise to turn it on)";
 
@@ -100,17 +98,9 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING | check, ID_FAN_GESTURE, wide("Fan gesture (circle clockwise)").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_QUICK_NOTE, wide("New quick note").as_ptr());
+        let count = crate::gestures::active().len();
+        AppendMenuW(menu, MF_STRING, ID_STUDIO, wide(&format!("Gesture Studio… ({count})")).as_ptr());
         AppendMenuW(menu, MF_STRING, ID_RECORD, wide("Record a gesture…").as_ptr());
-        // Recorded gestures, each removable.
-        let gestures = crate::gestures::active();
-        let list = CreatePopupMenu();
-        if gestures.is_empty() {
-            AppendMenuW(list, MF_STRING | MF_GRAYED, 0, wide("None yet").as_ptr());
-        }
-        for (i, g) in gestures.iter().enumerate() {
-            AppendMenuW(list, MF_STRING, ID_GESTURE_BASE + i, wide(&format!("Remove “{}”", g.action.label())).as_ptr());
-        }
-        AppendMenuW(menu, MF_POPUP, list as usize, wide(&format!("Recorded gestures ({})", gestures.len())).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LOG, wide("Open log folder").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -125,15 +115,7 @@ fn show_menu(hwnd: HWND) {
             ID_FAN_GESTURE => crate::toggle_fan_gesture(hwnd, pt.x, pt.y),
             ID_RECORD => crate::recorder::start(),
             ID_QUICK_NOTE => crate::quicknote::open(),
-            id if id >= ID_GESTURE_BASE => {
-                let i = id - ID_GESTURE_BASE;
-                if let Some(g) = gestures.get(i) {
-                    let question = wide(&format!("Remove the “{}” gesture?", g.action.label()));
-                    if MessageBoxW(hwnd, question.as_ptr(), wide("StackFan").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
-                        crate::gestures::remove(i);
-                    }
-                }
-            }
+            ID_STUDIO => crate::studio::open(),
             ID_LOG => {
                 let dir = wide(&crate::log::data_dir().to_string_lossy());
                 ShellExecuteW(null_mut(), wide("open").as_ptr(), dir.as_ptr(), null(), null(), SW_SHOWNORMAL);
