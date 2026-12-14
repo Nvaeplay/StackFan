@@ -40,34 +40,46 @@ several windows share one zone.
   out.bmp` renders the glass tiles to an image.
 - **Your own gestures:** record a mouse gesture and give it an action.
   - **Record:** tray icon > Record a gesture… The screen dims and a box opens
-    in the middle; only movement inside the box is recorded. Draw the gesture
-    three times, holding still after each, then pick what it does: ready-made
-    actions for desktops (next/previous, new, close, Task View), windows (snap,
-    maximize, minimize, close, move between monitors, show desktop, last app),
-    system (Start, search, settings, Explorer, Run, clipboard, emoji,
-    screenshot, notifications, quick settings, Task Manager, lock), media,
-    browsing and editing, StackFan's own features, or any key combination you
-    press.
-  - **Use:** press the trigger button (mouse button 4 by default), draw the
-    gesture, then pause or let go, depending on the mode. While any gestures
-    exist, StackFan keeps the trigger for itself (button 4 no longer goes Back
-    in browsers).
-  - **Live HUD:** while you draw, your trail shows on screen with a panel of
-    live numbers (points, length, time) and the closest gestures, each with its
-    similarity score, a bar, and a mark at the score it needs. When you finish,
-    it says what ran, or why nothing did (closest match and its score, the
-    cooldown, or nothing drawn).
+    in the middle. Nothing is recorded yet, so move the cursor to where you
+    want to start, then press mouse button 4 (or the left button inside the
+    box) and draw. A click ends the drawing when you pause or click again;
+    holding the button ends it when you let go. Draw it three times, then pick
+    what it does: ready-made actions for desktops (next/previous, new, close,
+    Task View), windows (snap, maximize, minimize, close, move between
+    monitors, show desktop, last app, swap two windows), system (Start,
+    search, settings, Explorer, Run, clipboard, emoji, screenshot,
+    notifications, quick settings, Task Manager, lock), media, browsing and
+    editing, StackFan's own features, or any key combination you press.
+    Button 4 is only taken over while the recorder is open.
+  - **Use:** just draw it, anywhere, no button: a quick stroke that stops is
+    compared with your recordings, and the closest one runs if it's close
+    enough.
+  - **HUD:** when a stroke runs a gesture, or nearly matches one, its trail
+    shows on screen with a panel: points, length and time, and the closest
+    gestures, each with its similarity score, a bar, and a mark at the score
+    it needs. It says what ran, or why nothing did (closest match and its
+    score, or the cooldown).
   - **Gesture Studio** (tray icon > Gesture Studio…): every gesture with a
     preview of its shape (dot at the start, arrow at the end), its samples,
     size and the score it needs; switch it on or off, set its sensitivity,
-    change its action, re-record it, or delete it. Settings: the trigger
-    (button 4, button 5 or the middle button), the mode (click then draw, hold
-    while drawing, or either), match strictness, the pause that ends a clicked
-    gesture, the cooldown between gestures, and whether the HUD shows.
+    change its action, re-record it, or delete it. Settings: the record button
+    (button 4, button 5 or the middle button), click or hold to record, match
+    strictness, the pause that ends a clicked recording, the cooldown between
+    gestures, and whether the HUD shows.
 
   Direction matters: a left swoop and a right swoop are different gestures.
   Gestures are saved in `%LOCALAPPDATA%\StackFan\gestures.txt` and settings in
   `%LOCALAPPDATA%\StackFan\settings.txt`.
+- **Swap two windows** (a gesture action): the two windows trade exact places
+  and sizes, whatever their sizes (and maximized state). Draw the gesture from
+  one window to the other to pick both; otherwise it swaps the window under
+  the cursor with the one used most recently elsewhere on the same monitor
+  (with FancyZones, the front window of another zone). FancyZones' own record
+  of which zone each window is in (window properties it keeps) is swapped too,
+  so its Win+arrow moves and layout re-apply carry on from the new places.
+  Also from a hotkey tool: `stackfan --swap` (window under the cursor and its
+  partner) or `stackfan --swap x1 y1 x2 y2`; add `--dry-run` to only log the
+  pair.
 - **Task View hot corner:** push the mouse into the top-right corner of the
   primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
   again to close it. Motion in the first 120 ms after arriving is ignored (so

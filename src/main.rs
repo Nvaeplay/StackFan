@@ -6,7 +6,8 @@
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
 //!   its bottom-right corner for a quick note on the current desktop.
 //! - Record your own mouse gestures (tray menu) and give them an action, such
-//!   as switching virtual desktops; click mouse button 4, then draw one.
+//!   as switching virtual desktops or swapping two windows; then draw one
+//!   anywhere, no button needed.
 //! - Shake the mouse up and down for half a second to pop out every taskbar app
 //!   as a grid of icons.
 
@@ -32,6 +33,7 @@ mod sphere;
 mod stack;
 mod sticky;
 mod studio;
+mod swap;
 mod taskbar;
 mod tray;
 mod win;
@@ -70,13 +72,10 @@ pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
 /// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
 /// launcher is open.
 pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
-/// Posted by the hook thread: a gesture drawn after the trigger is done (see
-/// hooks::take_result); it ended at the point packed in `lparam`.
+/// Posted by the hook thread: a stroke matched (or nearly matched) a recorded
+/// gesture (see hooks::take_result); it ended at the point packed in `lparam`.
 pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
-/// Posted by the hook thread: the trigger was pressed to start a gesture at
-/// the point packed in `lparam`.
-pub const WM_APP_GESTURE_ARMED: u32 = WM_APP + 13;
-/// Posted by the hook thread: a stroke was drawn in the recorder's box.
+/// Posted by the hook thread: a drawing was finished in the recorder.
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
 pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
@@ -99,6 +98,23 @@ fn main() {
     if std::env::args().any(|a| a == "--probe-taskbar") {
         shell::init();
         launcher::probe();
+        return;
+    }
+    // `--swap [x1 y1 x2 y2] [--dry-run]`: swap two windows, as the gesture
+    // would if drawn from (x1, y1) to (x2, y2); without points, the window
+    // under the cursor and its partner. Runs alongside the main copy, so a
+    // hotkey tool can use it. `--dry-run` only logs the two windows.
+    if std::env::args().any(|a| a == "--swap") {
+        let n: Vec<i32> = std::env::args().skip_while(|a| a != "--swap").skip(1).map_while(|a| a.parse().ok()).collect();
+        let (from, to) = match n[..] {
+            [x1, y1, x2, y2, ..] => ((x1, y1), (x2, y2)),
+            _ => {
+                let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+                ((pt.x, pt.y), (pt.x, pt.y))
+            }
+        };
+        swap::swap_or_probe(from, to, std::env::args().any(|a| a == "--dry-run"));
         return;
     }
     if std::env::args().any(|a| a == "--probe") {
@@ -219,27 +235,18 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let (x, y) = win::point_from_lparam(lparam);
             if let Some(result) = hooks::take_result() {
                 let fired = result.fired.and_then(|i| gestures::active().get(i).cloned());
+                let from = result.path.first().copied().unwrap_or((x, y));
                 if settings::get().hud {
                     hud::show_result(result);
                 } else if let Some(g) = &fired {
                     osd::show(&g.action.label(), true, x, y);
-                } else if !result.cancelled {
-                    osd::show("No gesture matched", false, x, y);
                 }
                 if let Some(g) = fired {
-                    g.action.run(hwnd, x, y);
+                    g.action.run(hwnd, from, x, y);
                 }
             }
         }
         WM_APP_RECORD_STROKE => recorder::on_stroke(),
-        WM_APP_GESTURE_ARMED => {
-            let (x, y) = win::point_from_lparam(lparam);
-            if settings::get().hud {
-                hud::start(x, y);
-            } else {
-                osd::show("Draw a gesture", true, x, y);
-            }
-        }
         WM_APP_RECORD_KEY => {
             if !studio::on_key(wparam as u16, lparam as u8) {
                 recorder::on_key(wparam as u16, lparam as u8);

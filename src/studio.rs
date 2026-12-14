@@ -1,11 +1,11 @@
 //! Gesture Studio (tray menu > Gesture Studio): one window for everything
 //! about mouse gestures.
 //!
-//! - The header says, in one sentence built from the settings, how to draw a
-//!   gesture right now.
-//! - "Trigger & matching" holds the gesture settings: which button starts a
-//!   gesture, click or hold, how strict matching is, the pause that ends a
-//!   clicked gesture, the cooldown and the live HUD. Changes save at once
+//! - The header says, in one sentence built from the settings, how gestures
+//!   are used and recorded right now.
+//! - "Recording & matching" holds the gesture settings: which button starts a
+//!   drawing in the recorder, click or hold, how strict matching is, the pause
+//!   that ends a clicked drawing, the cooldown and the HUD. Changes save at once
 //!   (sliders when the mouse is let go).
 //! - "Gestures" lists every recorded gesture with a preview of its shape (dot
 //!   at the start, arrow at the end), what it does, an on/off switch, its own
@@ -731,7 +731,8 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn trigger_phrase(t: Trigger) -> &'static str {
+/// The record button in a sentence ("mouse button 4").
+pub fn record_button_phrase(t: Trigger) -> &'static str {
     match t {
         Trigger::Button4 => "mouse button 4",
         Trigger::Button5 => "mouse button 5",
@@ -739,14 +740,15 @@ fn trigger_phrase(t: Trigger) -> &'static str {
     }
 }
 
-/// How to draw a gesture with the current settings, in one or two sentences.
+/// How gestures are used and recorded with the current settings.
 fn explanation(trigger: Trigger, mode: Mode, pause_ms: u32) -> String {
-    let b = trigger_phrase(trigger);
-    match mode {
-        Mode::Click => format!("Click {b}, draw a gesture, then pause for {pause_ms} ms to finish."),
-        Mode::Hold => format!("Hold {b} while drawing a gesture and let go to finish."),
-        Mode::Both => format!("Click {b}, draw a gesture, then pause. Or hold it while drawing and let go to finish."),
-    }
+    let b = record_button_phrase(trigger);
+    let record = match mode {
+        Mode::Click => format!("click {b} in the recorder, draw, then pause for {pause_ms} ms"),
+        Mode::Hold => format!("hold {b} in the recorder while drawing and let go"),
+        Mode::Both => format!("click {b} in the recorder and draw, then pause or let go"),
+    };
+    format!("Draw a gesture anywhere, no button needed. To record one, {record}.")
 }
 
 fn action_detail(a: Action) -> String {
@@ -757,6 +759,7 @@ fn action_detail(a: Action) -> String {
         Action::Launcher => "Opens the launcher at the cursor".into(),
         Action::ToggleFan => "Turns the circle fan gesture on or off".into(),
         Action::Lock => "Locks the PC".into(),
+        Action::SwapWindows => "Swaps the window under the cursor with the last one used in another spot".into(),
     }
 }
 
@@ -967,7 +970,7 @@ impl Studio {
         let enabled = self.gestures.iter().filter(|g| g.enabled).count();
         let title = Rect { bottom: r.top + self.px(30.0), ..r };
         let status = format!(
-            "{} · {} enabled · trigger: {}",
+            "{} · {} enabled · record button: {}",
             plural(self.gestures.len(), "gesture", "gestures"),
             enabled,
             self.settings.trigger.label()
@@ -996,24 +999,21 @@ impl Studio {
                 right: l.settings.right - inner,
                 bottom: l.settings.top + inner + self.px(22.0),
             };
-            text(hdc, f.heading, TEXT, "Trigger & matching", head, DT_LEFT);
+            text(hdc, f.heading, TEXT, "Recording & matching", head, DT_LEFT);
             text(hdc, f.small, TEXT_FAINT, "Saved as you change them", head, DT_RIGHT);
 
             // Trigger.
             let c = l.cells[CELL_TRIGGER];
-            self.cell_head(hdc, c, "Trigger", None, "The mouse button that starts a gesture", false);
+            self.cell_head(hdc, c, "Record button", None, "Starts a drawing in the recorder, from where the cursor is", false);
             let items: Vec<(Hit, &str, bool)> =
                 Trigger::ALL.iter().enumerate().map(|(i, t)| (Hit::Trigger(i), t.label(), *t == s.trigger)).collect();
             self.segments(hdc, &items);
-            let note = match s.trigger {
-                Trigger::Middle => "Middle-click is taken over while gestures exist.",
-                _ => "This button no longer goes Back/Forward in browsers.",
-            };
-            text(hdc, f.small, WARN, note, self.note_rect(c), DT_LEFT);
+            let note = "Only taken over while the recorder is open. The left button in the box works too.";
+            text(hdc, f.small, TEXT_DIM, note, self.note_rect(c), DT_LEFT);
 
             // Mode.
             let c = l.cells[CELL_MODE];
-            self.cell_head(hdc, c, "Mode", None, "How the trigger button is used", false);
+            self.cell_head(hdc, c, "Record mode", None, "How the record button is used", false);
             let items: Vec<(Hit, &str, bool)> =
                 Mode::ALL.iter().enumerate().map(|(i, m)| (Hit::Mode(i), m.label(), *m == s.mode)).collect();
             self.segments(hdc, &items);
@@ -1033,9 +1033,9 @@ impl Studio {
                 self.switch(hdc, r, s.hud, hot, false);
             }
             let label = Rect { left: hud.left + self.px(90.0), ..hud };
-            text(hdc, f.label, TEXT, "Live HUD", label, DT_LEFT);
+            text(hdc, f.label, TEXT, "HUD", label, DT_LEFT);
             let desc = Rect { left: hud.left + self.px(180.0), ..hud };
-            text(hdc, f.small, TEXT_DIM, "Show the trail and match scores while drawing", desc, DT_LEFT);
+            text(hdc, f.small, TEXT_DIM, "Show the trail and match scores when a gesture runs or nearly matches", desc, DT_LEFT);
 
             // Match strictness.
             let c = l.cells[CELL_STRICT];
@@ -1048,7 +1048,7 @@ impl Studio {
             // Pause to finish (only clicked gestures end with a pause).
             let c = l.cells[CELL_PAUSE];
             let unused = s.mode == Mode::Hold;
-            let desc = if unused { "Not used in Hold mode" } else { "Resting this long ends a clicked gesture" };
+            let desc = if unused { "Not used in Hold mode" } else { "Resting this long ends a clicked recording" };
             self.cell_head(hdc, c, "Pause to finish", Some(&format!("{} ms", self.pause_ms())), desc, unused);
             self.slider(hdc, Slider::Pause, unused);
             self.end_labels(hdc, c, &format!("{} ms", PAUSE_RANGE.0), "", &format!("{} ms", PAUSE_RANGE.1), unused);
@@ -1231,7 +1231,7 @@ impl Studio {
                     line(46.0, 20.0),
                     DT_CENTER,
                 );
-                let after = format!("Then use it anywhere. {}", explanation(self.settings.trigger, self.settings.mode, self.pause_ms()));
+                let after = format!("Then: {}", explanation(self.settings.trigger, self.settings.mode, self.pause_ms()));
                 text(hdc, f.body, TEXT_DIM, &after, line(68.0, 20.0), DT_CENTER);
                 self.button(hdc, Hit::RecordFirst, "Record your first gesture", Kind::Primary);
             }

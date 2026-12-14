@@ -59,22 +59,19 @@ pub struct Segmenter {
     recent: Vec<(f32, f32, u32)>,
     stroke: Vec<(f32, f32, u32)>,
     slow_since: Option<u32>,
+    /// How long the last finished stroke took, in ms.
+    last_ms: u32,
 }
 
 impl Segmenter {
     pub fn new(cfg: SegmentConfig) -> Self {
-        Segmenter { cfg, recent: Vec::new(), stroke: Vec::new(), slow_since: None }
+        Segmenter { cfg, recent: Vec::new(), stroke: Vec::new(), slow_since: None, last_ms: 0 }
     }
 
     pub fn reset(&mut self) {
         self.recent.clear();
         self.stroke.clear();
         self.slow_since = None;
-    }
-
-    /// The stroke in progress, if any.
-    pub fn current(&self) -> &[(f32, f32, u32)] {
-        &self.stroke
     }
 
     /// Speed over roughly the last 30 ms of `pts`, in px/ms.
@@ -122,16 +119,15 @@ impl Segmenter {
         (now.wrapping_sub(last) >= self.cfg.pause_ms).then(|| self.finish()).flatten()
     }
 
-    /// Ends the stroke in progress now, if there is one.
-    pub fn flush(&mut self) -> Option<Vec<P>> {
-        if self.stroke.is_empty() {
-            self.recent.clear();
-            return None;
-        }
-        self.finish()
+    /// How long the last finished stroke took, in ms.
+    pub fn last_duration(&self) -> u32 {
+        self.last_ms
     }
 
     fn finish(&mut self) -> Option<Vec<P>> {
+        if let (Some(first), Some(last)) = (self.stroke.first(), self.stroke.last()) {
+            self.last_ms = last.2.wrapping_sub(first.2);
+        }
         let pts: Vec<P> = self.stroke.drain(..).map(|(x, y, _)| (x, y)).collect();
         self.reset();
         (path_length(&pts) >= self.cfg.min_length && pts.len() >= 6).then_some(pts)

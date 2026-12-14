@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use crate::log;
 
-/// The mouse button that starts a gesture.
+/// The mouse button that starts a drawing in the recorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
     Button4,
@@ -13,12 +13,12 @@ pub enum Trigger {
     Middle,
 }
 
-/// How the trigger button is used.
+/// How the record button is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Click it, draw, pause.
+    /// Click it, draw, pause (or click again).
     Click,
-    /// Hold it while drawing; letting go ends the gesture.
+    /// Hold it while drawing; letting go ends the drawing.
     Hold,
     /// Either.
     Both,
@@ -30,11 +30,11 @@ pub struct Settings {
     pub mode: Mode,
     /// Scales every gesture's match distance: below 1 is stricter, above looser.
     pub tolerance: f32,
-    /// A clicked gesture ends when the cursor rests this long.
+    /// A clicked drawing in the recorder ends when the cursor rests this long.
     pub pause_ms: u32,
     /// A gesture can't fire again this soon.
     pub cooldown_ms: u32,
-    /// Show the trail and match panel while drawing.
+    /// Show the trail and match panel when a gesture runs or nearly matches.
     pub hud: bool,
 }
 

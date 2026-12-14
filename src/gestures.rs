@@ -43,6 +43,8 @@ pub enum Action {
     ToggleFan,
     /// Win+L can't be sent as keys, so locking calls LockWorkStation.
     Lock,
+    /// Two windows trade places and sizes (see swap.rs).
+    SwapWindows,
 }
 
 pub struct Preset {
@@ -75,6 +77,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { group: "Windows", label: "Move to right monitor", action: keys(VK_RIGHT, SW) },
     Preset { group: "Windows", label: "Show desktop", action: keys(VK_D, MOD_WIN) },
     Preset { group: "Windows", label: "Switch to last app", action: keys(VK_TAB, MOD_ALT) },
+    Preset { group: "Windows", label: "Swap two windows", action: Action::SwapWindows },
     Preset { group: "System", label: "Start menu", action: keys(VK_LWIN, 0) },
     Preset { group: "System", label: "Search", action: keys(VK_S, MOD_WIN) },
     Preset { group: "System", label: "Settings", action: keys(VK_I, MOD_WIN) },
@@ -129,6 +132,7 @@ impl Action {
             Action::Launcher => "launcher".into(),
             Action::ToggleFan => "toggle-fan".into(),
             Action::Lock => "lock".into(),
+            Action::SwapWindows => "swap-windows".into(),
         }
     }
 
@@ -138,13 +142,14 @@ impl Action {
             let mut it = rest.split_whitespace();
             return Some(Action::Keys { vk: it.next()?.parse().ok()?, mods: it.next()?.parse().ok()? });
         }
-        [Action::StickyNote, Action::QuickNote, Action::Launcher, Action::ToggleFan, Action::Lock]
+        [Action::StickyNote, Action::QuickNote, Action::Launcher, Action::ToggleFan, Action::Lock, Action::SwapWindows]
             .into_iter()
             .find(|a| a.id() == s)
     }
 
-    /// Does it. Called on the UI thread; (x, y) is where the gesture ended.
-    pub fn run(&self, control: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) {
+    /// Does it. Called on the UI thread; the gesture was drawn from screen
+    /// point `from` to (x, y).
+    pub fn run(&self, control: windows_sys::Win32::Foundation::HWND, from: (i32, i32), x: i32, y: i32) {
         match *self {
             Action::Keys { vk, mods } => send_combo(vk, mods),
             Action::StickyNote => sticky::new_note(),
@@ -154,6 +159,7 @@ impl Action {
             Action::Lock => {
                 unsafe { LockWorkStation() };
             }
+            Action::SwapWindows => crate::swap::swap(from, (x, y)),
         }
     }
 }
@@ -176,10 +182,6 @@ impl Gesture {
     }
 }
 
-/// Gestures started with a button are deliberate, so they may be drawn a bit
-/// more loosely than the recorded examples.
-const DRAWN_SLACK: f32 = 1.35;
-
 /// Turns a match distance into a 0-100 score (100 is a perfect copy).
 pub fn score(distance: f32) -> f32 {
     ((1.0 - distance / 0.5) * 100.0).clamp(0.0, 100.0)
@@ -187,7 +189,7 @@ pub fn score(distance: f32) -> f32 {
 
 /// The score a gesture needs, given the global tolerance and its sensitivity.
 pub fn required_score(tolerance: f32, sensitivity: f32) -> f32 {
-    score(crate::recognizer::MATCH_DISTANCE * DRAWN_SLACK * tolerance * sensitivity)
+    score(crate::recognizer::MATCH_DISTANCE * tolerance * sensitivity)
 }
 
 /// How one gesture compares with a drawn path.
@@ -224,7 +226,7 @@ pub fn rank(path: &[(f32, f32)], gestures: &[Gesture], tolerance: f32) -> Vec<Ca
         .filter(|(_, g)| g.enabled)
         .filter_map(|(i, g)| {
             let (_, distance) = crate::recognizer::nearest(&stroke, std::iter::once(g.samples.as_slice()))?;
-            let threshold = crate::recognizer::MATCH_DISTANCE * DRAWN_SLACK * tolerance * g.sensitivity;
+            let threshold = crate::recognizer::MATCH_DISTANCE * tolerance * g.sensitivity;
             Some(Candidate { index: i, distance, threshold })
         })
         .collect();

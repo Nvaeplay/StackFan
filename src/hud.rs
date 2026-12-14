@@ -1,10 +1,9 @@
-//! The live gesture HUD: while a gesture is drawn after the trigger, its trail
-//! shows on screen with a panel of live numbers (points, length, time) and the
+//! The gesture HUD: when a stroke runs a recorded gesture, or nearly does, its
+//! trail shows on screen with a panel of numbers (points, length, time) and the
 //! closest recorded gestures, each with its score, a bar, and a mark at the
-//! score it needs. When the gesture ends, the panel says what ran, or why
-//! nothing did, then fades.
+//! score it needs. The panel says what ran, or why nothing did, then goes.
 //!
-//! One click-through, color-keyed layer over the monitor where the gesture
+//! One click-through, color-keyed layer over the monitor where the stroke
 //! started. Only the area around the trail and panel is repainted.
 
 use std::cell::{Cell, RefCell};
@@ -29,8 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::Rect;
 use crate::gestures::{self, Candidate};
-use crate::hooks::{self, GestureResult};
-use crate::settings::{self, Mode};
+use crate::hooks::GestureResult;
+use crate::settings;
 use crate::win::{self, rgb, wide};
 
 const FRAME_MS: u32 = 16;
@@ -49,18 +48,12 @@ const TEXT_DIM: COLORREF = rgb(140, 146, 158);
 const GOOD: COLORREF = rgb(90, 200, 120);
 const WARN: COLORREF = rgb(240, 180, 80);
 
-enum Phase {
-    Drawing,
-    Result { result: GestureResult, at: Instant },
-}
-
 struct Hud {
-    phase: Phase,
-    origin: (i32, i32),
+    result: GestureResult,
+    shown: Instant,
     size: (i32, i32),
     scale: f32,
     start: (i32, i32),
-    started: Instant,
     /// The trail, in monitor coordinates.
     trail: Vec<(i32, i32)>,
     ranking: Vec<Candidate>,
@@ -68,7 +61,6 @@ struct Hud {
     title: HFONT,
     body: HFONT,
     small: HFONT,
-    accent: COLORREF,
 }
 
 thread_local! {
@@ -86,8 +78,9 @@ pub fn init(hinst: HINSTANCE) {
     }
 }
 
-/// The trigger was pressed at screen point (x, y): show the HUD there.
-pub fn start(x: i32, y: i32) {
+/// A stroke ran a gesture or nearly did: show what came of it.
+pub fn show_result(result: GestureResult) {
+    let Some(&(x, y)) = result.path.first() else { return };
     let hwnd = WINDOW.get();
     if hwnd.is_null() {
         return;
@@ -105,40 +98,24 @@ pub fn start(x: i32, y: i32) {
         let font = |p: f32| win::ui_font(p * scale);
         HUD.with_borrow_mut(|h| {
             *h = Some(Hud {
-                phase: Phase::Drawing,
-                origin: (mon.left, mon.top),
+                trail: result.path.iter().map(|&(x, y)| (x - mon.left, y - mon.top)).collect(),
+                ranking: result.ranking.clone(),
+                result,
+                shown: Instant::now(),
                 size: (mon.width(), mon.height()),
                 scale,
                 start: (x - mon.left, y - mon.top),
-                started: Instant::now(),
-                trail: Vec::new(),
-                ranking: Vec::new(),
                 painted: None,
                 title: font(15.0),
                 body: font(12.5),
                 small: font(11.0),
-                accent: crate::fan::accent_color(),
             })
         });
         SetWindowPos(hwnd, HWND_TOPMOST, mon.left, mon.top, mon.width(), mon.height(), SWP_NOACTIVATE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_ID, FRAME_MS, None);
     }
-    tick();
-}
-
-/// The gesture ended: show what came of it.
-pub fn show_result(result: GestureResult) {
-    let open = HUD.with_borrow_mut(|h| {
-        let Some(h) = h.as_mut() else { return false };
-        h.trail = result.path.iter().map(|&(x, y)| (x - h.origin.0, y - h.origin.1)).collect();
-        h.ranking = result.ranking.clone();
-        h.phase = Phase::Result { result, at: Instant::now() };
-        true
-    });
-    if open {
-        invalidate();
-    }
+    invalidate();
 }
 
 fn hide() {
@@ -154,27 +131,9 @@ fn hide() {
 }
 
 fn tick() {
-    let expired = HUD.with_borrow_mut(|h| {
-        let Some(h) = h.as_mut() else { return false };
-        match &h.phase {
-            Phase::Result { at, .. } => return at.elapsed().as_millis() > RESULT_MS,
-            Phase::Drawing => {
-                if let Some(path) = hooks::armed_path() {
-                    let trail: Vec<(i32, i32)> = path.iter().map(|&(x, y)| (x - h.origin.0, y - h.origin.1)).collect();
-                    if trail != h.trail {
-                        let pts: Vec<(f32, f32)> = path.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
-                        h.ranking = gestures::rank(&pts, &gestures::active(), settings::get().tolerance);
-                        h.trail = trail;
-                    }
-                }
-            }
-        }
-        false
-    });
+    let expired = HUD.with_borrow(|h| h.as_ref().is_some_and(|h| h.shown.elapsed().as_millis() > RESULT_MS));
     if expired {
         hide();
-    } else {
-        invalidate();
     }
 }
 
@@ -224,17 +183,7 @@ impl Hud {
     }
 
     unsafe fn paint(&self, hdc: HDC) {
-        let (trail_color, header, header_color, detail) = match &self.phase {
-            Phase::Drawing => {
-                let finish = match settings::get().mode {
-                    Mode::Hold => "release to finish",
-                    Mode::Click => "pause to finish",
-                    Mode::Both => "pause or release to finish",
-                };
-                (self.accent, "● Recording gesture".to_string(), self.accent, finish.to_string())
-            }
-            Phase::Result { result, .. } => self.verdict(result),
-        };
+        let (trail_color, header, header_color, detail) = self.verdict(&self.result);
         unsafe {
             // The trail, with a dot where it started.
             if self.trail.len() > 1 {
@@ -266,20 +215,13 @@ impl Hud {
 
             // Live numbers about the path.
             let length: f32 = self.trail.windows(2).map(|w| ((w[1].0 - w[0].0) as f32).hypot((w[1].1 - w[0].1) as f32)).sum();
-            let secs = match &self.phase {
-                Phase::Result { result, .. } => result.duration_ms as f32 / 1000.0,
-                Phase::Drawing => self.started.elapsed().as_secs_f32(),
-            };
+            let secs = self.result.duration_ms as f32 / 1000.0;
             let stats = format!("{} pts · {:.0} px · {:.2} s · {}", self.trail.len(), length, secs, detail);
             text(hdc, self.small, TEXT_DIM, &stats, row(p.top + self.px(32.0), self.px(18.0)), DT_LEFT);
 
             // The closest gestures: name, score, and a bar with the needed score marked.
             let all = gestures::active();
             let top = p.top + self.px(60.0);
-            if self.ranking.is_empty() {
-                let msg = if all.iter().any(|g| g.enabled) { "Keep drawing…" } else { "No enabled gestures" };
-                text(hdc, self.body, TEXT_DIM, msg, row(top, self.px(24.0)), DT_LEFT);
-            }
             for (n, c) in self.ranking.iter().take(ROWS).enumerate() {
                 let y = top + n as i32 * self.px(34.0);
                 let label = all.get(c.index).map(|g| g.action.label()).unwrap_or_default();
@@ -305,9 +247,6 @@ impl Hud {
     fn verdict(&self, result: &GestureResult) -> (COLORREF, String, COLORREF, String) {
         let all = gestures::active();
         let name = |i: usize| all.get(i).map(|g| g.action.label()).unwrap_or_default();
-        if result.cancelled {
-            return (TEXT_DIM, "Cancelled".into(), TEXT_DIM, "nothing drawn".into());
-        }
         if let Some(i) = result.fired {
             let c = result.ranking.first();
             let detail = c.map_or(String::new(), |c| format!("score {:.0}, needs {:.0}", c.score(), c.required()));

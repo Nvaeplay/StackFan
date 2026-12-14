@@ -1,10 +1,12 @@
 //! Recording a gesture (tray menu > Record a gesture...).
 //!
-//! The screen dims and a box opens in the middle. Only movement inside the box
-//! is recorded, so ordinary mouse use around it can't get mixed in. The gesture
-//! is drawn three times (each must resemble the first), then an action is
-//! picked: one of the presets, or a key combination pressed on the spot.
-//! Esc or right-click cancels.
+//! The screen dims and a box opens in the middle. Nothing is recorded until
+//! the record button (mouse button 4 by default) is pressed, or the left
+//! button inside the box, so moving the cursor into place first never ends up
+//! in the gesture. Each drawing ends with a pause, or when a held button is
+//! let go. The gesture is drawn three times (each must resemble the first),
+//! then an action is picked: one of the presets, or a key combination pressed
+//! on the spot. Esc or right-click cancels.
 //!
 //! Two windows: a dim backdrop that takes the mouse (for picking an action),
 //! and a click-through, color-keyed layer above it with the box, the trail and
@@ -315,7 +317,7 @@ fn finish(action: Action) {
     close();
     gestures::add(Gesture::new(action, samples));
     crate::studio::refresh();
-    osd::show(&format!("Saved \"{}\": click mouse button 4, then draw it", action.label()), true, x, y);
+    osd::show(&format!("Saved \"{}\": draw it anywhere to use it", action.label()), true, x, y);
 }
 
 fn on_click(x: i32, y: i32) {
@@ -404,7 +406,10 @@ impl Recorder {
                         Some(label) => format!("Re-record \"{label}\": {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
                         None => format!("Record a gesture: {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
                     },
-                    "Draw it inside the box, then hold still. Later, click mouse button 4 and draw it to use it. Esc cancels.".to_string(),
+                    format!(
+                        "Put the cursor where you'll start, press {} (or the left button in the box) and draw. Pause or let go to finish. Esc cancels.",
+                        crate::studio::record_button_phrase(crate::settings::get().trigger)
+                    ),
                 ),
                 Stage::Choosing => ("What should it do?".to_string(), "Click an action. Esc cancels.".to_string()),
                 Stage::Keys => (
