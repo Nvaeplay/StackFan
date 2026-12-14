@@ -13,12 +13,14 @@
 mod corner;
 mod fan;
 mod geom;
+mod glass;
 mod gesture;
 mod hooks;
 mod launcher;
 mod log;
 mod osd;
 mod shell;
+mod sphere;
 mod stack;
 mod sticky;
 mod taskbar;
@@ -70,6 +72,11 @@ fn main() {
     log::init();
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
+    if let Some(path) = std::env::args().skip_while(|a| a != "--preview-tiles").nth(1) {
+        shell::init();
+        launcher::preview_tiles(&path);
+        return;
+    }
     if std::env::args().any(|a| a == "--probe-taskbar") {
         shell::init();
         launcher::probe();

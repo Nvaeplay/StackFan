@@ -7,11 +7,16 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::SIZE;
-use windows_sys::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DIBSECTION,
+    DeleteDC, DeleteObject, GetObjectW, HBITMAP, SelectObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::UI::Shell::{SHCreateItemFromParsingName, SIIGBF_ICONONLY};
 use windows_sys::core::{GUID, HRESULT, PWSTR};
 
+use crate::glass::Pixels;
 use crate::win::wide;
 
 const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
@@ -113,4 +118,56 @@ unsafe fn fix_alpha(bmp: HBITMAP) -> bool {
         }
     }
     true
+}
+
+/// A copy of a 32-bit DIB's pixels, top-down.
+pub fn bitmap_pixels(bmp: HBITMAP) -> Option<Pixels> {
+    unsafe {
+        let mut ds: DIBSECTION = zeroed();
+        if GetObjectW(bmp, size_of::<DIBSECTION>() as i32, &mut ds as *mut DIBSECTION as *mut c_void) == 0
+            || ds.dsBm.bmBits.is_null()
+            || ds.dsBm.bmBitsPixel != 32
+        {
+            return None;
+        }
+        let (w, h, stride) = (ds.dsBm.bmWidth as usize, ds.dsBm.bmHeight.unsigned_abs() as usize, ds.dsBm.bmWidthBytes as usize);
+        let bits = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u8, stride * h);
+        let bottom_up = ds.dsBmih.biHeight > 0;
+        let mut data = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row = if bottom_up { h - 1 - y } else { y };
+            data.extend_from_slice(&bits[row * stride..row * stride + w * 4]);
+        }
+        Some(Pixels { w, h, data })
+    }
+}
+
+/// A window icon drawn at `px` x `px`, premultiplied.
+pub fn icon_pixels(icon: HICON, px: i32) -> Option<Pixels> {
+    unsafe {
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: px,
+            biHeight: -px,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(null_mut());
+        let old = SelectObject(dc, bmp);
+        DrawIconEx(dc, 0, 0, icon, px, px, 0, null_mut(), DI_NORMAL);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        let ok = fix_alpha(bmp);
+        let pixels = if ok { bitmap_pixels(bmp) } else { None };
+        DeleteObject(bmp);
+        pixels
+    }
 }
