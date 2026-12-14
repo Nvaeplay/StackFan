@@ -90,6 +90,11 @@ several windows share one zone.
   Every note is also kept in `%LOCALAPPDATA%\StackFan\notes`. Esc closes and
   keeps the draft for next time. Drag it by its title. A click in the corner,
   such as on Show desktop, disarms the corner like the top-right one.
+- **Reload:** right-click the tray icon > Reload StackFan restarts it, like an
+  AutoHotkey script's Reload: settings and gestures are read again and the
+  input hooks are installed afresh, which also puts them back ahead of other
+  programs' hooks (an AutoHotkey script using the same mouse button can
+  otherwise take it first).
 - **Exit:** right-click the tray icon > Exit StackFan.
 - **Starts with Windows:** `deploy.ps1` adds a `StackFan` value under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at the installed

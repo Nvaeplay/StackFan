@@ -284,6 +284,9 @@ fn cancel_gesture(path: Vec<P>, since: u32, t: u32, why: &str) {
 
 /// The trigger went down: start a gesture.
 fn arm(x: i32, y: i32, t: u32) {
+    // Proof in the log that the trigger reaches StackFan (another program's
+    // hook, such as an AutoHotkey script using the same button, can take it first).
+    log!("gesture: trigger pressed at ({x}, {y})");
     ARMED.with_borrow_mut(|a| {
         *a = Some(Armed { since: t, held: true, path: vec![(x as f32, y as f32)], moved: 0.0, last_move: t })
     });

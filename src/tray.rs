@@ -22,6 +22,7 @@ const ID_FAN_GESTURE: usize = 3;
 const ID_RECORD: usize = 4;
 const ID_QUICK_NOTE: usize = 5;
 const ID_STUDIO: usize = 6;
+const ID_RELOAD: usize = 7;
 const TIP: &str = "StackFan: draw a circle over a window to fan out what's beneath it";
 const TIP_OFF: &str = "StackFan: fan gesture off (circle counter-clockwise to turn it on)";
 
@@ -104,6 +105,7 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LOG, wide("Open log folder").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_RELOAD, wide("Reload StackFan").as_ptr());
         AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit StackFan").as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -116,6 +118,7 @@ fn show_menu(hwnd: HWND) {
             ID_RECORD => crate::recorder::start(),
             ID_QUICK_NOTE => crate::quicknote::open(),
             ID_STUDIO => crate::studio::open(),
+            ID_RELOAD => crate::reload(hwnd),
             ID_LOG => {
                 let dir = wide(&crate::log::data_dir().to_string_lossy());
                 ShellExecuteW(null_mut(), wide("open").as_ptr(), dir.as_ptr(), null(), null(), SW_SHOWNORMAL);

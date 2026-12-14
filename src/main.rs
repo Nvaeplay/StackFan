@@ -39,14 +39,14 @@ mod win;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage,
-    RegisterWindowMessageW,
-    TranslateMessage, WM_APP, WM_DESTROY, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW,
+    PostQuitMessage, RegisterWindowMessageW, SW_SHOWNORMAL, TranslateMessage, WM_APP, WM_DESTROY, WS_OVERLAPPED,
 };
 
 use win::wide;
@@ -107,10 +107,22 @@ fn main() {
     }
 
     unsafe {
-        CreateMutexW(null(), 0, wide("Local\\StackFan.SingleInstance").as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            log!("already running, exiting");
-            return;
+        // Started by Reload: the old copy is still shutting down, so wait for it
+        // (up to 5 s) instead of giving up.
+        let reloading = std::env::args().any(|a| a == "--reload");
+        let mut attempts = if reloading { 50 } else { 1 };
+        loop {
+            let mutex = CreateMutexW(null(), 0, wide("Local\\StackFan.SingleInstance").as_ptr());
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                break;
+            }
+            attempts -= 1;
+            if attempts == 0 {
+                log!("already running, exiting");
+                return;
+            }
+            CloseHandle(mutex);
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
         let hinst = GetModuleHandleW(null());
@@ -153,6 +165,34 @@ fn main() {
             DispatchMessageW(&msg);
         }
         log!("exiting");
+    }
+}
+
+/// Restarts StackFan, like an AutoHotkey script's Reload: starts a new copy and
+/// closes this one. The new copy reloads gestures and settings and installs
+/// its input hooks afresh, which also puts them back ahead of other programs'
+/// hooks.
+pub(crate) fn reload(control: HWND) {
+    let Ok(exe) = std::env::current_exe() else {
+        log!("reload: can't find my own exe");
+        return;
+    };
+    log!("reloading");
+    let ok = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(&exe.to_string_lossy()).as_ptr(),
+            wide("--reload").as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as usize
+            > 32
+    };
+    if ok {
+        unsafe { DestroyWindow(control) };
+    } else {
+        log!("reload: couldn't start a new copy");
     }
 }
 
