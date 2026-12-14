@@ -46,23 +46,36 @@ several windows share one zone.
   desktop, last app), system (Start, search, settings, Explorer, Run,
   clipboard, emoji, screenshot, notifications, quick settings, Task Manager,
   lock), media, browsing and editing, StackFan's own features, or any key
-  combination you press. Afterwards the gesture works anywhere: a quick
-  stroke that matches the recording runs the action and shows its name by the
-  cursor. Direction matters (a left swoop and a right swoop are different),
-  nearly straight gestures get a warning since ordinary moves look like them,
-  and the log notes near misses. Remove gestures from the tray menu's
-  Recorded gestures list. They're saved in `%LOCALAPPDATA%\StackFan\gestures.txt`.
+  combination you press. To use one anywhere: click mouse button 4, draw the
+  gesture and pause (or hold button 4 while drawing and let go). The action
+  runs and its name shows by the cursor; "No gesture matched" otherwise.
+  While any gestures are recorded, StackFan keeps button 4 for itself (it no
+  longer goes Back in browsers). Direction matters (a left swoop and a right
+  swoop are different), and the log notes the closest gesture when nothing
+  matched. Remove gestures from the tray menu's Recorded gestures list.
+  They're saved in `%LOCALAPPDATA%\StackFan\gestures.txt`.
 - **Task View hot corner:** push the mouse into the top-right corner of the
   primary monitor and keep pushing a little: Task View (Win+Tab) opens. Push
   again to close it. Motion in the first 120 ms after arriving is ignored (so
   flinging up to a close button doesn't trigger it), a click in the corner
   disarms it, and after triggering the cursor must leave the corner to re-arm.
   Push strength is measured with raw mouse input (`PRESSURE` in `src/corner.rs`).
-- **Sticky Note hot corner:** push into the bottom-right corner of the primary
-  monitor the same way: a new Windows Sticky Note opens. StackFan brings Sticky
-  Notes forward and presses Ctrl+N once its window is in front (the app has no
-  command for a new note). A click in the corner, such as on Show desktop,
-  disarms it like the top-right one.
+- **Quick note hot corner:** push into the bottom-right corner of the primary
+  monitor the same way (or tray menu > New quick note): a small note window
+  opens on the current desktop, ready to type. Windows Sticky Notes can't do
+  that; it always opens on the desktop it lives on. Send the note with a
+  button:
+  - **Obsidian:** saved as Markdown straight into the open vault's `inbox`
+    folder (or `Quick Notes`), found from Obsidian's own settings. Nothing
+    switches desktops. This is the Ctrl+Enter default.
+  - **Copy:** to the clipboard, to paste anywhere.
+  - **iCloud Notes / Google Keep:** copied, and the web app opened to paste
+    into.
+  - **Just save:** only the local copy.
+
+  Every note is also kept in `%LOCALAPPDATA%\StackFan\notes`. Esc closes and
+  keeps the draft for next time. Drag it by its title. A click in the corner,
+  such as on Show desktop, disarms the corner like the top-right one.
 - **Exit:** right-click the tray icon > Exit StackFan.
 - **Starts with Windows:** `deploy.ps1` adds a `StackFan` value under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at the installed

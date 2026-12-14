@@ -4,9 +4,9 @@
 //!   click one to bring it forward in that window's place. A counter-clockwise
 //!   circle turns this gesture off or back on.
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
-//!   its bottom-right corner for a new Sticky Note.
+//!   its bottom-right corner for a quick note on the current desktop.
 //! - Record your own mouse gestures (tray menu) and give them an action, such
-//!   as switching virtual desktops.
+//!   as switching virtual desktops; click mouse button 4, then draw one.
 //! - Shake the mouse up and down for half a second to pop out every taskbar app
 //!   as a grid of icons.
 
@@ -22,6 +22,7 @@ mod hooks;
 mod launcher;
 mod log;
 mod osd;
+mod quicknote;
 mod recognizer;
 mod recorder;
 mod shell;
@@ -58,7 +59,7 @@ pub const WM_APP_TASK_VIEW: u32 = WM_APP + 4;
 /// Posted by the hook thread: a counter-clockwise circle at cursor (wparam, lparam)
 /// turns the fan gesture on or off.
 pub const WM_APP_TOGGLE_FAN: u32 = WM_APP + 5;
-/// Posted by the hook thread: the bottom-right hot corner was pushed; open a new Sticky Note.
+/// Posted by the hook thread: the bottom-right hot corner was pushed; open a quick note.
 pub const WM_APP_STICKY_NOTE: u32 = WM_APP + 6;
 /// Posted by the hook thread: an up-and-down shake at cursor (wparam, lparam)
 /// pops out the taskbar launcher.
@@ -69,6 +70,11 @@ pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
 /// Posted by the hook thread: recorded gesture `wparam` matched; it ended at
 /// the point packed in `lparam`.
 pub const WM_APP_RUN_GESTURE: u32 = WM_APP + 10;
+/// Posted by the hook thread: button 4 was pressed to start a gesture at the
+/// point packed in `lparam`.
+pub const WM_APP_GESTURE_ARMED: u32 = WM_APP + 13;
+/// Posted by the hook thread: a gesture drawn after button 4 matched nothing.
+pub const WM_APP_GESTURE_MISS: u32 = WM_APP + 14;
 /// Posted by the hook thread: a stroke was drawn in the recorder's box.
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
@@ -129,6 +135,7 @@ fn main() {
         fan::init(hinst);
         launcher::init(hinst);
         recorder::init(hinst);
+        quicknote::init(hinst);
         gestures::load();
         osd::init(hinst);
         tray::add(control);
@@ -172,10 +179,18 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_APP_RECORD_STROKE => recorder::on_stroke(),
+        WM_APP_GESTURE_ARMED => {
+            let (x, y) = win::point_from_lparam(lparam);
+            osd::show("Draw a gesture", true, x, y);
+        }
+        WM_APP_GESTURE_MISS => {
+            let (x, y) = win::point_from_lparam(lparam);
+            osd::show("No gesture matched", false, x, y);
+        }
         WM_APP_RECORD_KEY => recorder::on_key(wparam as u16, lparam as u8),
         WM_APP_TRAY => tray::on_message(hwnd, lparam),
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
-        WM_APP_STICKY_NOTE => sticky::new_note(),
+        WM_APP_STICKY_NOTE => quicknote::open(),
         WM_APP_TOGGLE_FAN => toggle_fan_gesture(hwnd, wparam as isize as i32, lparam as i32),
         WM_DESTROY => {
             tray::remove(hwnd);

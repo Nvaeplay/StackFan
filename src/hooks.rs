@@ -19,14 +19,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
     SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
 };
 
 use crate::gesture::{CircleDetector, Config, ShakeConfig, ShakeDetector};
 use crate::recognizer::{self, P, Sample, SegmentConfig, Segmenter};
 use crate::{
     WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_LAUNCHER, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE,
-    WM_APP_RUN_GESTURE, WM_APP_TOGGLE_FAN, corner, log,
+    WM_APP_GESTURE_ARMED, WM_APP_GESTURE_MISS, WM_APP_RUN_GESTURE, WM_APP_TOGGLE_FAN, corner, log,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -50,11 +50,31 @@ static TRAIL: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
 /// A stroke finished in the recorder's box, waiting for the UI thread.
 static RECORDED: Mutex<Option<Vec<P>>> = Mutex::new(None);
 
+struct Armed {
+    since: u32,
+    held: bool,
+    path: Vec<P>,
+    moved: f32,
+    last_move: u32,
+}
+
 /// Counter-clockwise loops this soon after a toggle are ignored, so circling a
 /// second time doesn't flip it straight back.
 const TOGGLE_LOCKOUT_MS: u32 = 1000;
 /// A recorded gesture can't fire again this soon.
 const GESTURE_COOLDOWN_MS: u32 = 400;
+/// After button 4: a clicked gesture ends when the cursor rests this long.
+const ARMED_PAUSE_MS: u32 = 160;
+/// Movement while holding button 4 that makes its release end the gesture
+/// (less, and the press counts as a click).
+const HOLD_MIN_MOVE: f32 = 30.0;
+/// Give up on a gesture not drawn this soon after a click on button 4, or
+/// still held this long.
+const ARMED_TIMEOUT_MS: u32 = 2500;
+const ARMED_HOLD_TIMEOUT_MS: u32 = 6000;
+/// Gestures started with button 4 are deliberate, so they may be drawn a bit
+/// more loosely than the recorded examples.
+const ARMED_MATCH_DISTANCE: f32 = recognizer::MATCH_DISTANCE * 1.35;
 /// How often a resting cursor is checked for the end of a stroke.
 const STROKE_TICK_MS: u32 = 25;
 
@@ -70,9 +90,18 @@ thread_local! {
     /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
     static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     /// Cuts movement into strokes, for recorded gestures and the recorder.
-    static STROKES: RefCell<Segmenter> = RefCell::new(Segmenter::new(SegmentConfig::default()));
+    /// Cuts the recorder's box movement into strokes. Nothing else can get
+    /// mixed in there, so slow drawing counts too.
+    static STROKES: RefCell<Segmenter> = RefCell::new(Segmenter::new(SegmentConfig {
+        start_speed: 0.3,
+        end_speed: 0.12,
+        pause_ms: 180,
+        max_ms: 5000,
+        min_length: 100.0,
+    }));
     static LAST_FIRE: Cell<u32> = const { Cell::new(0) };
-    static LAST_MISS_LOG: Cell<u32> = const { Cell::new(0) };
+    /// A gesture started with button 4, being drawn.
+    static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
 }
 
 pub fn start(control: HWND) {
@@ -146,75 +175,139 @@ fn record_box() -> Option<RECT> {
     RECORD_BOX.lock().ok().and_then(|b| *b)
 }
 
-/// A stroke ended: hand it to the recorder, or run the recorded gesture it matches.
-fn on_stroke(path: Vec<P>, recording: bool, t: u32) {
-    if !recording && RECORDER_OPEN.load(Ordering::SeqCst) {
-        return;
+/// A stroke drawn in the recorder's box: hand it to the UI thread.
+fn on_recorded(path: Vec<P>) {
+    if let Ok(mut r) = RECORDED.lock() {
+        *r = Some(path);
     }
-    if recording {
-        if let Ok(mut r) = RECORDED.lock() {
-            *r = Some(path);
-        }
-        if let Ok(mut trail) = TRAIL.lock() {
-            trail.clear();
-        }
-        post(WM_APP_RECORD_STROKE, 0, 0);
-        return;
+    if let Ok(mut trail) = TRAIL.lock() {
+        trail.clear();
     }
-    let gestures = crate::gestures::active();
-    let Some(sample) = Sample::from_path(&path) else { return };
-    let Some((i, d)) = recognizer::nearest(&sample, gestures.iter().map(|g| g.samples.as_slice())) else { return };
-    if d > recognizer::MATCH_DISTANCE {
-        // Near misses help tune the threshold; log them at most once a second.
-        if d < recognizer::MATCH_DISTANCE * 1.6 && t.wrapping_sub(LAST_MISS_LOG.get()) > 1000 {
-            LAST_MISS_LOG.set(t);
-            log!("stroke close to \"{}\" but not close enough ({d:.3})", gestures[i].action.label());
-        }
-        return;
-    }
-    if t.wrapping_sub(LAST_FIRE.get()) < GESTURE_COOLDOWN_MS {
-        return;
-    }
-    LAST_FIRE.set(t);
+    post(WM_APP_RECORD_STROKE, 0, 0);
+}
+
+/// A gesture drawn after pressing button 4: run the recorded gesture it
+/// matches, or say that nothing did.
+fn on_gesture(path: Vec<P>, t: u32) {
     let &(x, y) = path.last().unwrap_or(&(0.0, 0.0));
-    log!("gesture: {} ({d:.3})", gestures[i].action.label());
     let point = ((y as i32 as u16 as u32) << 16 | x as i32 as u16 as u32) as LPARAM;
-    post(WM_APP_RUN_GESTURE, i, point);
-}
-
-/// Strokes also end while the cursor rests, when no move events arrive.
-unsafe extern "system" fn stroke_tick(_: HWND, _: u32, _: usize, now: u32) {
-    let recording = record_box().is_some();
-    if let Some(path) = STROKES.with_borrow_mut(|s| s.tick(now)) {
-        on_stroke(path, recording, now);
-    }
-}
-
-/// Feeds a cursor position to the stroke cutter, for recorded gestures or the recorder.
-fn track_stroke(x: i32, y: i32, t: u32) {
-    match record_box() {
-        Some(b) => {
-            let inside = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
-            // Leaving the box ends the stroke there.
-            let done = STROKES.with_borrow_mut(|s| if inside { s.push(x, y, t) } else { s.flush() });
-            let trail: Vec<(i32, i32)> = STROKES.with_borrow(|s| s.current().iter().map(|p| (p.0 as i32, p.1 as i32)).collect());
-            if let Ok(mut tr) = TRAIL.lock() {
-                *tr = trail;
-            }
-            if let Some(path) = done {
-                on_stroke(path, true, t);
-            }
-        }
-        None if RECORDER_OPEN.load(Ordering::SeqCst) => {}
-        None => {
-            if crate::gestures::active().is_empty() {
+    let gestures = crate::gestures::active();
+    let nearest = Sample::from_path(&path)
+        .and_then(|s| recognizer::nearest(&s, gestures.iter().map(|g| g.samples.as_slice())));
+    match nearest {
+        Some((i, d)) if d <= ARMED_MATCH_DISTANCE => {
+            if t.wrapping_sub(LAST_FIRE.get()) < GESTURE_COOLDOWN_MS {
                 return;
             }
-            if let Some(path) = STROKES.with_borrow_mut(|s| s.push(x, y, t)) {
-                on_stroke(path, false, t);
-            }
+            LAST_FIRE.set(t);
+            log!("gesture: {} ({d:.3})", gestures[i].action.label());
+            post(WM_APP_RUN_GESTURE, i, point);
         }
+        Some((i, d)) => {
+            log!("gesture not recognized: closest is \"{}\" ({d:.3})", gestures[i].action.label());
+            post(WM_APP_GESTURE_MISS, 0, point);
+        }
+        None => post(WM_APP_GESTURE_MISS, 0, point),
     }
+}
+
+/// Button 4 went down: start a gesture.
+fn arm(x: i32, y: i32, t: u32) {
+    ARMED.with_borrow_mut(|a| {
+        *a = Some(Armed { since: t, held: true, path: vec![(x as f32, y as f32)], moved: 0.0, last_move: t })
+    });
+    reset_detectors();
+    post(WM_APP_GESTURE_ARMED, 0, ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM);
+}
+
+/// Button 4 came up. After drawing while holding it, that ends the gesture;
+/// after a plain click, the gesture ends when the cursor rests.
+fn release_arm(t: u32) {
+    let done = ARMED.with_borrow_mut(|a| {
+        let armed = a.as_mut()?;
+        armed.held = false;
+        if armed.moved >= HOLD_MIN_MOVE { a.take().map(|a| a.path) } else { None }
+    });
+    if let Some(path) = done {
+        on_gesture(path, t);
+    }
+}
+
+/// While armed, every move is part of the gesture.
+fn track_armed(x: i32, y: i32, t: u32) -> bool {
+    ARMED.with_borrow_mut(|a| {
+        let Some(armed) = a.as_mut() else { return false };
+        let p = (x as f32, y as f32);
+        if let Some(&last) = armed.path.last() {
+            armed.moved += (p.0 - last.0).hypot(p.1 - last.1);
+        }
+        armed.path.push(p);
+        armed.last_move = t;
+        true
+    })
+}
+
+/// Ends a clicked (not held) gesture once the cursor rests, and gives up on
+/// one that never got drawn.
+fn check_armed(now: u32) {
+    enum Then {
+        Nothing,
+        Done(Vec<P>),
+        GiveUp,
+    }
+    let then = ARMED.with_borrow_mut(|a| {
+        let Some(armed) = a.as_ref() else { return Then::Nothing };
+        let resting = now.wrapping_sub(armed.last_move) >= ARMED_PAUSE_MS;
+        if !armed.held && armed.moved >= recognizer::SegmentConfig::default().min_length && resting {
+            return Then::Done(a.take().map(|a| a.path).unwrap_or_default());
+        }
+        let limit = if armed.held { ARMED_HOLD_TIMEOUT_MS } else { ARMED_TIMEOUT_MS };
+        if now.wrapping_sub(armed.since) > limit && (armed.moved < HOLD_MIN_MOVE || resting) {
+            *a = None;
+            return Then::GiveUp;
+        }
+        Then::Nothing
+    });
+    match then {
+        Then::Done(path) => on_gesture(path, now),
+        Then::GiveUp => log!("gesture: nothing drawn after button 4"),
+        Then::Nothing => {}
+    }
+}
+
+/// Recorder strokes also end while the cursor rests, when no move events
+/// arrive; and so do gestures started with button 4.
+unsafe extern "system" fn stroke_tick(_: HWND, _: u32, _: usize, now: u32) {
+    check_armed(now);
+    if record_box().is_some()
+        && let Some(path) = STROKES.with_borrow_mut(|s| s.tick(now))
+    {
+        on_recorded(path);
+    }
+}
+
+/// Feeds a cursor position to the recorder's stroke cutter, inside its box.
+fn track_recording(x: i32, y: i32, t: u32) {
+    let Some(b) = record_box() else { return };
+    let inside = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
+    // Leaving the box ends the stroke there.
+    let done = STROKES.with_borrow_mut(|s| if inside { s.push(x, y, t) } else { s.flush() });
+    let trail: Vec<(i32, i32)> = STROKES.with_borrow(|s| s.current().iter().map(|p| (p.0 as i32, p.1 as i32)).collect());
+    if let Ok(mut tr) = TRAIL.lock() {
+        *tr = trail;
+    }
+    if let Some(path) = done {
+        on_recorded(path);
+    }
+}
+
+fn xbutton1(info: &MSLLHOOKSTRUCT) -> bool {
+    (info.mouseData >> 16) as u16 == XBUTTON1
+}
+
+/// Button 4 is only taken over while there are recorded gestures to draw.
+fn gestures_ready() -> bool {
+    !RECORDER_OPEN.load(Ordering::SeqCst) && !overlay_open() && !crate::gestures::active().is_empty()
 }
 
 pub fn fan_gesture_on() -> bool {
@@ -251,7 +344,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_MOUSEMOVE if !any_button_down() => {
                 // The recorder has the mouse to itself.
                 if RECORDER_OPEN.load(Ordering::SeqCst) {
-                    track_stroke(info.pt.x, info.pt.y, info.time);
+                    track_recording(info.pt.x, info.pt.y, info.time);
+                    return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+                }
+                // A gesture started with button 4 has the mouse to itself.
+                if track_armed(info.pt.x, info.pt.y, info.time) {
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
                 let open = overlay_open();
@@ -265,7 +362,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     }
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
-                track_stroke(info.pt.x, info.pt.y, info.time);
                 if VSHAKE.with_borrow_mut(|d| d.push(info.pt.x, info.pt.y, info.time)) {
                     log!("up-down shake at ({}, {}): opening the launcher", info.pt.x, info.pt.y);
                     DETECTOR.with_borrow_mut(|d| d.reset());
@@ -293,9 +389,20 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     }
                 }
             }
+            // Button 4 starts a recorded gesture, once there are some. It's
+            // swallowed, so it doesn't also go Back in browsers.
+            WM_XBUTTONDOWN if xbutton1(info) && gestures_ready() => {
+                arm(info.pt.x, info.pt.y, info.time);
+                return 1;
+            }
+            WM_XBUTTONUP if xbutton1(info) && ARMED.with_borrow(|a| a.is_some()) => {
+                release_arm(info.time);
+                return 1;
+            }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 reset_detectors();
                 STROKES.with_borrow_mut(|s| s.reset());
+                ARMED.with_borrow_mut(|a| *a = None);
                 corner::on_button_down();
             }
             _ => {}

@@ -38,6 +38,7 @@ pub enum Action {
         mods: u8,
     },
     StickyNote,
+    QuickNote,
     Launcher,
     ToggleFan,
     /// Win+L can't be sent as keys, so locking calls LockWorkStation.
@@ -102,7 +103,8 @@ pub const PRESETS: &[Preset] = &[
     Preset { group: "Browse & edit", label: "Redo", action: keys(VK_Y, MOD_CTRL) },
     Preset { group: "Browse & edit", label: "Copy", action: keys(VK_C, MOD_CTRL) },
     Preset { group: "Browse & edit", label: "Paste", action: keys(VK_V, MOD_CTRL) },
-    Preset { group: "StackFan", label: "New Sticky Note", action: Action::StickyNote },
+    Preset { group: "StackFan", label: "Quick note", action: Action::QuickNote },
+    Preset { group: "StackFan", label: "Windows Sticky Note", action: Action::StickyNote },
     Preset { group: "StackFan", label: "Open the launcher", action: Action::Launcher },
     Preset { group: "StackFan", label: "Fan gesture on/off", action: Action::ToggleFan },
 ];
@@ -123,6 +125,7 @@ impl Action {
         match self {
             Action::Keys { vk, mods } => format!("keys {vk} {mods}"),
             Action::StickyNote => "sticky-note".into(),
+            Action::QuickNote => "quick-note".into(),
             Action::Launcher => "launcher".into(),
             Action::ToggleFan => "toggle-fan".into(),
             Action::Lock => "lock".into(),
@@ -135,7 +138,9 @@ impl Action {
             let mut it = rest.split_whitespace();
             return Some(Action::Keys { vk: it.next()?.parse().ok()?, mods: it.next()?.parse().ok()? });
         }
-        [Action::StickyNote, Action::Launcher, Action::ToggleFan, Action::Lock].into_iter().find(|a| a.id() == s)
+        [Action::StickyNote, Action::QuickNote, Action::Launcher, Action::ToggleFan, Action::Lock]
+            .into_iter()
+            .find(|a| a.id() == s)
     }
 
     /// Does it. Called on the UI thread; (x, y) is where the gesture ended.
@@ -143,6 +148,7 @@ impl Action {
         match *self {
             Action::Keys { vk, mods } => send_combo(vk, mods),
             Action::StickyNote => sticky::new_note(),
+            Action::QuickNote => crate::quicknote::open(),
             Action::Launcher => launcher::open_at(x, y),
             Action::ToggleFan => crate::toggle_fan_gesture(control, x, y),
             Action::Lock => {

@@ -283,7 +283,7 @@ fn finish(action: Action) {
     });
     close();
     gestures::add(Gesture { action, samples });
-    osd::show(&format!("Gesture saved: {}", action.label()), true, x, y);
+    osd::show(&format!("Saved \"{}\": click mouse button 4, then draw it", action.label()), true, x, y);
 }
 
 fn on_click(x: i32, y: i32) {
@@ -369,7 +369,7 @@ impl Recorder {
             let (heading, sub) = match self.stage {
                 Stage::Drawing => (
                     format!("Record a gesture: {} of {SAMPLES}", (self.samples.len() + 1).min(SAMPLES)),
-                    "Draw it inside the box, quickly, then hold still. No buttons needed. Esc cancels.".to_string(),
+                    "Draw it inside the box, then hold still. Later, click mouse button 4 and draw it to use it. Esc cancels.".to_string(),
                 ),
                 Stage::Choosing => ("What should it do?".to_string(), "Click an action. Esc cancels.".to_string()),
                 Stage::Keys => (

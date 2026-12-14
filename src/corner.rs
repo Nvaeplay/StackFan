@@ -1,7 +1,7 @@
 //! Hot corners on the primary monitor:
 //!
 //! - top-right: toggles Task View (the Win+Tab screen);
-//! - bottom-right: opens a new Sticky Note.
+//! - bottom-right: opens a quick note on the current desktop.
 //!
 //! A corner fires when the mouse is pushed into it. The push is measured with
 //! raw mouse input, which keeps reporting motion after the cursor has stopped at
@@ -60,7 +60,7 @@ impl Corner {
     fn name(self) -> &'static str {
         match self {
             Corner::TopRight => "top-right (Task View)",
-            Corner::BottomRight => "bottom-right (Sticky Note)",
+            Corner::BottomRight => "bottom-right (quick note)",
         }
     }
 

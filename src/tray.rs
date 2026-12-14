@@ -21,6 +21,7 @@ const ID_LOG: usize = 1;
 const ID_EXIT: usize = 2;
 const ID_FAN_GESTURE: usize = 3;
 const ID_RECORD: usize = 4;
+const ID_QUICK_NOTE: usize = 5;
 /// Menu IDs from here on remove recorded gesture (id - base).
 const ID_GESTURE_BASE: usize = 100;
 const TIP: &str = "StackFan: draw a circle over a window to fan out what's beneath it";
@@ -98,6 +99,7 @@ fn show_menu(hwnd: HWND) {
         let check = if crate::hooks::fan_gesture_on() { MF_CHECKED } else { 0 };
         AppendMenuW(menu, MF_STRING | check, ID_FAN_GESTURE, wide("Fan gesture (circle clockwise)").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_QUICK_NOTE, wide("New quick note").as_ptr());
         AppendMenuW(menu, MF_STRING, ID_RECORD, wide("Record a gesture…").as_ptr());
         // Recorded gestures, each removable.
         let gestures = crate::gestures::active();
@@ -122,6 +124,7 @@ fn show_menu(hwnd: HWND) {
         match cmd as usize {
             ID_FAN_GESTURE => crate::toggle_fan_gesture(hwnd, pt.x, pt.y),
             ID_RECORD => crate::recorder::start(),
+            ID_QUICK_NOTE => crate::quicknote::open(),
             id if id >= ID_GESTURE_BASE => {
                 let i = id - ID_GESTURE_BASE;
                 if let Some(g) = gestures.get(i) {
