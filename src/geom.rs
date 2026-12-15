@@ -1,5 +1,7 @@
 //! Rectangles, easing, and the fan layout. Pure math, no Win32 calls.
 
+use std::f32::consts::PI;
+
 use windows_sys::Win32::Foundation::RECT;
 
 /// Integer rectangle in screen or client pixels (right/bottom exclusive).
@@ -215,9 +217,420 @@ pub fn flow_layout(aspects: &[f32], area: RectF, gap: f32, min_h: f32, max_h: f3
     place(lo.floor()).0
 }
 
+/// A damped spring for one value. Each step uses the exact solution of the
+/// spring's motion, so it moves the same at any frame rate and can't blow up
+/// after a long stall.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spring {
+    pub pos: f32,
+    pub vel: f32,
+}
+
+impl Spring {
+    pub fn new(pos: f32) -> Spring {
+        Spring { pos, vel: 0.0 }
+    }
+
+    /// Moves toward `target` for `dt` seconds. `freq` is the undamped angular
+    /// frequency (radians per second; higher is snappier); `damping` 1.0 is
+    /// critical (no overshoot), below it overshoots a little. Above 1.0 is
+    /// treated as 1.0.
+    pub fn step(&mut self, target: f32, dt: f32, freq: f32, damping: f32) {
+        if dt <= 0.0 || freq <= 0.0 {
+            return;
+        }
+        let (w, z) = (freq, damping.clamp(0.0, 1.0));
+        let (x0, v0) = (self.pos - target, self.vel);
+        let decay = (-z * w * dt).exp();
+        let (x, v) = if z > 0.999 {
+            let c = v0 + w * x0;
+            ((x0 + c * dt) * decay, (v0 - w * c * dt) * decay)
+        } else {
+            let wd = w * (1.0 - z * z).sqrt();
+            let (s, c) = (wd * dt).sin_cos();
+            (decay * (x0 * c + (v0 + z * w * x0) / wd * s), decay * (v0 * c - (w * w * x0 + z * w * v0) / wd * s))
+        };
+        self.pos = target + x;
+        self.vel = v;
+    }
+
+    /// Snaps to `target` once further motion would be invisible. True when at rest.
+    pub fn settle(&mut self, target: f32, eps: f32) -> bool {
+        if (self.pos - target).abs() < eps && self.vel.abs() < eps * 10.0 {
+            self.pos = target;
+            self.vel = 0.0;
+        }
+        self.pos == target && self.vel == 0.0
+    }
+}
+
+/// Four springs moving a rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpringRect {
+    pub x: Spring,
+    pub y: Spring,
+    pub w: Spring,
+    pub h: Spring,
+}
+
+impl SpringRect {
+    pub fn new(r: RectF) -> SpringRect {
+        SpringRect { x: Spring::new(r.x), y: Spring::new(r.y), w: Spring::new(r.w), h: Spring::new(r.h) }
+    }
+
+    pub fn rect(&self) -> RectF {
+        RectF { x: self.x.pos, y: self.y.pos, w: self.w.pos.max(1.0), h: self.h.pos.max(1.0) }
+    }
+
+    /// Steps all four springs; true when the rectangle has come to rest on `to`.
+    pub fn step(&mut self, to: RectF, dt: f32, freq: f32, damping: f32) -> bool {
+        let mut rest = true;
+        for (s, t) in [(&mut self.x, to.x), (&mut self.y, to.y), (&mut self.w, to.w), (&mut self.h, to.h)] {
+            s.step(t, dt, freq, damping);
+            rest &= s.settle(t, 0.05);
+        }
+        rest
+    }
+}
+
+/// How far a rectangle of half-size (hw, hh) reaches from its center along
+/// the unit direction (ux, uy).
+fn reach(hw: f32, hh: f32, ux: f32, uy: f32) -> f32 {
+    hw * ux.abs() + hh * uy.abs()
+}
+
+/// Whether two rectangles come closer than `gap` to each other.
+fn crowded(a: &RectF, b: &RectF, gap: f32) -> bool {
+    a.x < b.right() + gap && b.x < a.right() + gap && a.y < b.bottom() + gap && b.y < a.bottom() + gap
+}
+
+/// Cards of height `h` and the given aspect ratios on `rings` rings around a
+/// circle of radius `hole` at `center`. Directions spread evenly, then lean
+/// toward the long axis of `bounds`, so a wide monitor gets more cards beside
+/// the circle than above and below it (`tilt` 0 spreads them evenly). Each card's nearest edge sits `gap`
+/// outside the circle (or outside the ring inside it), so the rings hug it.
+#[allow(clippy::too_many_arguments)]
+fn ring_place(
+    aspects: &[f32],
+    center: (f32, f32),
+    hole: f32,
+    bounds: RectF,
+    gap: f32,
+    h: f32,
+    rings: usize,
+    tilt: f32,
+) -> Vec<RectF> {
+    let n = aspects.len();
+    let rings = rings.clamp(1, n.max(1));
+    let avg_w = aspects.iter().sum::<f32>() / n.max(1) as f32 * h;
+    // Cards per ring in proportion to each ring's circumference, inner first.
+    let size = |j: usize| hole + gap + (j as f32 + 0.5) * (avg_w.max(h) + gap);
+    let total: f32 = (0..rings).map(size).sum();
+    let mut counts = Vec::with_capacity(rings);
+    let (mut acc, mut given) = (0.0f32, 0usize);
+    for j in 0..rings {
+        acc += size(j) / total * n as f32;
+        let upto = if j + 1 == rings { n } else { (acc.round() as usize).clamp(given + 1, n - (rings - j - 1)) };
+        counts.push(upto - given);
+        given = upto;
+    }
+    let aspect = (bounds.w / bounds.h.max(1.0)).clamp(0.25, 4.0);
+    let mut out = Vec::with_capacity(n);
+    let mut first = 0;
+    for (j, &count) in counts.iter().enumerate() {
+        // Outer rings lean further toward the long axis, where the room is.
+        let lean = aspect.powf(tilt * (1.0 + 0.5 * j as f32));
+        // Four cards go in the corners rather than straight above and below;
+        // alternate rings are staggered by half a step.
+        let offset = if count % 4 == 0 { 0.5 } else { 0.0 } + 0.5 * (j % 2) as f32;
+        for k in 0..count {
+            let (hw, hh) = (aspects[first + k] * h / 2.0, h / 2.0);
+            // Start on the left and go clockwise (screen y points down).
+            let t = PI + 2.0 * PI * (k as f32 + offset) / count as f32;
+            let (dx, dy) = (t.cos() * lean, t.sin());
+            let len = dx.hypot(dy).max(1e-6);
+            let (ux, uy) = (dx / len, dy / len);
+            let inner = j as f32 * (2.0 * reach(avg_w / 2.0, h / 2.0, ux, uy) + gap);
+            let d = hole + gap + inner + reach(hw, hh, ux, uy);
+            let (cx, cy) = (center.0 + ux * d, center.1 + uy * d);
+            out.push(RectF { x: cx - hw, y: cy - hh, w: 2.0 * hw, h });
+        }
+        first += count;
+    }
+    out
+}
+
+fn ring_fits(cards: &[RectF], bounds: &RectF, gap: f32) -> bool {
+    let inside = |r: &RectF| {
+        r.x >= bounds.x - 0.5
+            && r.y >= bounds.y - 0.5
+            && r.right() <= bounds.right() + 0.5
+            && r.bottom() <= bounds.bottom() + 0.5
+    };
+    cards.iter().all(inside)
+        && (0..cards.len()).all(|i| (i + 1..cards.len()).all(|k| !crowded(&cards[i], &cards[k], gap)))
+}
+
+/// Lays cards (aspect ratios, width / height) out in a compact ring around a
+/// circle of radius `hole` at `center`, inside `bounds`: one ring while they
+/// fit, more rings when there are many. Picks the largest card height between
+/// `min_h` and `max_h` that keeps the cards `gap / 2` apart, off the circle
+/// and on screen. None when even `min_h` doesn't fit.
+pub fn ring_layout(
+    aspects: &[f32],
+    center: (f32, f32),
+    hole: f32,
+    bounds: RectF,
+    gap: f32,
+    min_h: f32,
+    max_h: f32,
+) -> Option<Vec<RectF>> {
+    let n = aspects.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let aspects: Vec<f32> = aspects.iter().map(|a| a.clamp(0.4, 2.6)).collect();
+    let place = |h: f32, rings: usize, tilt: f32| ring_place(&aspects, center, hole, bounds, gap, h, rings, tilt);
+    let mut best: Option<(f32, usize, f32)> = None;
+    // Fewest rings first; on each, lean toward the long axis, then less.
+    let tries = (1..=n.min(4)).flat_map(|rings| [1.0, 0.5, 0.0].map(|tilt| (rings, tilt)));
+    for (rings, tilt) in tries {
+        let fits = |h: f32| ring_fits(&place(h, rings, tilt), &bounds, gap / 2.0);
+        let h = if fits(max_h) {
+            max_h
+        } else if !fits(min_h) {
+            continue;
+        } else {
+            let (mut lo, mut hi) = (min_h, max_h);
+            for _ in 0..16 {
+                let mid = (lo + hi) / 2.0;
+                if fits(mid) { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        // Another ring has to buy clearly bigger cards to be worth it.
+        if best.is_none_or(|(b, r, _)| h > b * if rings > r { 1.08 } else { 1.001 }) {
+            best = Some((h, rings, tilt));
+        }
+        if h >= max_h {
+            break;
+        }
+    }
+    best.map(|(h, rings, tilt)| place(h, rings, tilt))
+}
+
+/// Where a hovered card grows to so it can be read: about `want_h` tall (and
+/// at least `min_grow` times its size), pulled toward `toward` (the sphere) as
+/// far as it can go while still covering its own spot, and kept inside
+/// `bounds`. Because it always covers its spot, a cursor over the card stays
+/// over it the whole time it grows and shrinks.
+pub fn focus_rect(card: RectF, want_h: f32, min_grow: f32, toward: (f32, f32), bounds: RectF) -> RectF {
+    let grow = (want_h / card.h.max(1.0)).max(min_grow);
+    let grow = grow.min(bounds.w / card.w.max(1.0)).min(bounds.h / card.h.max(1.0)).max(1.0);
+    let (w, h) = (card.w * grow, card.h * grow);
+    let (cx, cy) = card.center();
+    // How far the center can move on each axis and still cover the card.
+    let (sx, sy) = ((w - card.w) / 2.0, (h - card.h) / 2.0);
+    let x = cx + (toward.0 - cx).clamp(-sx, sx) - w / 2.0;
+    let y = cy + (toward.1 - cy).clamp(-sy, sy) - h / 2.0;
+    RectF {
+        x: x.clamp(bounds.x, (bounds.right() - w).max(bounds.x)),
+        y: y.clamp(bounds.y, (bounds.bottom() - h).max(bounds.y)),
+        w,
+        h,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Springs.
+
+    fn run(freq: f32, damping: f32, hz: f32, secs: f32) -> Spring {
+        let mut s = Spring::new(0.0);
+        let dt = 1.0 / hz;
+        for _ in 0..(secs * hz).round() as usize {
+            s.step(100.0, dt, freq, damping);
+        }
+        s
+    }
+
+    #[test]
+    fn spring_reaches_its_target() {
+        let s = run(14.0, 0.8, 60.0, 2.0);
+        assert!((s.pos - 100.0).abs() < 0.1, "{s:?}");
+    }
+
+    #[test]
+    fn spring_moves_the_same_at_any_frame_rate() {
+        for secs in [0.1f32, 0.2, 0.5] {
+            let slow = run(14.0, 0.8, 30.0, secs);
+            let fast = run(14.0, 0.8, 120.0, secs);
+            assert!((slow.pos - fast.pos).abs() < 0.01, "{secs}s: {} vs {}", slow.pos, fast.pos);
+        }
+    }
+
+    #[test]
+    fn critically_damped_spring_does_not_overshoot() {
+        let mut s = Spring::new(0.0);
+        for _ in 0..200 {
+            s.step(100.0, 1.0 / 60.0, 20.0, 1.0);
+            assert!(s.pos <= 100.0 + 1e-3, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn spring_survives_a_long_stall() {
+        let mut s = Spring::new(0.0);
+        s.step(100.0, 0.5, 30.0, 0.8);
+        assert!(s.pos.is_finite() && s.pos > 50.0 && s.pos < 130.0, "{s:?}");
+    }
+
+    #[test]
+    fn spring_rect_settles_exactly() {
+        let to = RectF { x: 10.0, y: 20.0, w: 300.0, h: 200.0 };
+        let mut r = SpringRect::new(RectF { x: 500.0, y: 500.0, w: 10.0, h: 10.0 });
+        let mut rest = false;
+        for _ in 0..240 {
+            rest = r.step(to, 1.0 / 60.0, 14.0, 0.85);
+        }
+        assert!(rest);
+        assert_eq!(r.rect(), to);
+    }
+
+    // Ring layout.
+
+    const WIDE: RectF = RectF { x: 40.0, y: 88.0, w: 3360.0, h: 1250.0 };
+    const TALL: RectF = RectF { x: 40.0, y: 88.0, w: 1000.0, h: 1700.0 };
+
+    fn check_ring(cards: &[RectF], center: (f32, f32), hole: f32, bounds: &RectF, gap: f32) {
+        for (i, c) in cards.iter().enumerate() {
+            assert!(inside(c, bounds), "card {i} {c:?} leaves {bounds:?}");
+            // Nearest point of the card to the center stays outside the circle.
+            let nx = center.0.clamp(c.x, c.right());
+            let ny = center.1.clamp(c.y, c.bottom());
+            let d = (nx - center.0).hypot(ny - center.1);
+            assert!(d >= hole + gap * 0.99, "card {i} {c:?} cuts into the sphere: {d}");
+            for (k, o) in cards.iter().enumerate().skip(i + 1) {
+                assert!(!crowded(c, o, gap / 2.0 - 0.01), "cards {i} and {k} touch: {c:?} {o:?}");
+            }
+        }
+    }
+
+    fn ring(n: usize, aspect: f32, bounds: RectF, hole: f32) -> (Vec<RectF>, (f32, f32)) {
+        let center = bounds.center();
+        let cards = ring_layout(&vec![aspect; n], center, hole, bounds, 22.0, 56.0, 230.0)
+            .unwrap_or_else(|| panic!("{n} cards don't fit in {bounds:?}"));
+        check_ring(&cards, center, hole, &bounds, 22.0);
+        (cards, center)
+    }
+
+    #[test]
+    fn ring_of_nothing_is_empty() {
+        assert!(ring_layout(&[], (0.0, 0.0), 100.0, WIDE, 22.0, 56.0, 230.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_card_hugs_the_sphere() {
+        let (cards, center) = ring(1, 1.6, WIDE, 400.0);
+        let c = cards[0];
+        assert_eq!(c.h, 230.0);
+        // On the left, its right edge one gap from the sphere.
+        assert!((center.0 - c.right() - 422.0).abs() < 1.0, "{c:?}");
+        assert!((c.center().1 - center.1).abs() < 1.0);
+    }
+
+    #[test]
+    fn two_cards_sit_left_and_right() {
+        let (cards, center) = ring(2, 1.6, WIDE, 400.0);
+        assert!(cards[0].right() < center.0 && cards[1].x > center.0, "{cards:?}");
+    }
+
+    #[test]
+    fn ring_stays_compact_on_an_ultrawide() {
+        // Five windows on a 3440-wide monitor: close around the sphere, not
+        // pushed out to the far edges.
+        let (cards, center) = ring(5, 1.78, WIDE, 420.0);
+        for c in &cards {
+            let far = (c.center().0 - center.0).abs();
+            assert!(far < 420.0 + 22.0 + 230.0 * 1.78 + 1.0, "{c:?} is {far} px out");
+        }
+    }
+
+    #[test]
+    fn many_cards_shrink_or_add_rings_and_never_overlap() {
+        for n in [3, 8, 16, 24, 40] {
+            ring(n, 1.6, WIDE, 320.0);
+        }
+        for n in [3, 8, 16] {
+            ring(n, 1.6, TALL, 320.0);
+        }
+        // A crowded portrait monitor may not fit a ring; the launcher then
+        // falls back to rows beside the sphere. Whatever comes back is sound.
+        for n in [24, 40] {
+            if let Some(cards) = ring_layout(&vec![1.6; n], TALL.center(), 320.0, TALL, 22.0, 56.0, 230.0) {
+                check_ring(&cards, TALL.center(), 320.0, &TALL, 22.0);
+            }
+        }
+    }
+
+    #[test]
+    fn more_cards_never_get_bigger() {
+        let mut last = f32::MAX;
+        for n in [1, 4, 10, 20, 30] {
+            let (cards, _) = ring(n, 1.6, WIDE, 420.0);
+            assert!(cards[0].h <= last + 0.5, "{n}: {} after {last}", cards[0].h);
+            last = cards[0].h;
+        }
+    }
+
+    #[test]
+    fn mixed_aspects_fit_in_portrait() {
+        let aspects = [0.5, 2.4, 1.0, 1.78, 0.75, 2.0, 1.33];
+        let center = TALL.center();
+        let cards = ring_layout(&aspects, center, 300.0, TALL, 22.0, 56.0, 230.0).expect("fits");
+        check_ring(&cards, center, 300.0, &TALL, 22.0);
+    }
+
+    #[test]
+    fn ring_gives_up_when_nothing_fits() {
+        let tiny = RectF { x: 0.0, y: 0.0, w: 400.0, h: 400.0 };
+        assert!(ring_layout(&[1.6; 12], (200.0, 200.0), 180.0, tiny, 22.0, 56.0, 230.0).is_none());
+    }
+
+    // Focus.
+
+    #[test]
+    fn focus_grows_covers_its_spot_and_leans_toward_the_sphere() {
+        let card = RectF { x: 200.0, y: 500.0, w: 240.0, h: 150.0 };
+        let sphere = (1700.0, 700.0);
+        let f = focus_rect(card, 400.0, 1.4, sphere, WIDE);
+        assert!((f.h - 400.0).abs() < 0.5);
+        assert!((f.w / f.h - card.w / card.h).abs() < 1e-3, "keeps its aspect");
+        assert!(f.x <= card.x && f.y <= card.y && f.right() >= card.right() && f.bottom() >= card.bottom());
+        assert!(f.center().0 > card.center().0, "pulled toward the sphere");
+        // Every step between the two still covers the spot.
+        for k in 0..=10 {
+            let r = RectF::lerp(card, f, k as f32 / 10.0);
+            assert!(r.x <= card.x + 0.01 && r.right() >= card.right() - 0.01);
+        }
+    }
+
+    #[test]
+    fn focus_stays_on_screen_near_an_edge() {
+        let card = RectF { x: 45.0, y: 1100.0, w: 300.0, h: 200.0 };
+        let f = focus_rect(card, 600.0, 1.4, WIDE.center(), WIDE);
+        assert!(inside(&f, &WIDE), "{f:?}");
+        assert!(f.x <= card.x && f.bottom() >= card.bottom() - 0.5);
+    }
+
+    #[test]
+    fn big_card_still_grows_a_little() {
+        let card = RectF { x: 600.0, y: 400.0, w: 400.0, h: 300.0 };
+        let f = focus_rect(card, 200.0, 1.15, (1700.0, 700.0), WIDE);
+        assert!((f.h - 345.0).abs() < 0.5, "{f:?}");
+    }
 
     #[test]
     fn flow_fills_rows_left_to_right() {

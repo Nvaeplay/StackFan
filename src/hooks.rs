@@ -25,9 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
-use crate::settings::{Mode, Trigger};
+use crate::settings::{Builtin, Mode, Trigger};
 use crate::{
-    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_LAUNCHER, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY,
+    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY,
     WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN, corner, log,
 };
 
@@ -73,14 +73,18 @@ struct Armed {
     last_move: u32,
 }
 
+/// Clockwise loops in a row that open the fan, so a single loop (such as a
+/// recorded gesture's) doesn't. They follow the same gap rule as the toggle.
+const OPEN_LOOP_COUNT: u32 = 2;
 /// Counter-clockwise loops in a row that toggle the fan gesture, so a stray
 /// loop while pointing doesn't.
 const TOGGLE_LOOP_COUNT: u32 = 3;
 /// Longest wait between two of those loops before the count starts over.
 const TOGGLE_LOOP_GAP_MS: u32 = 1200;
 /// After a toggle, loops are ignored until the cursor has stopped circling
-/// this long, so circling on doesn't flip it straight back.
-const TOGGLE_COOLDOWN_MS: u32 = 2000;
+/// this long, so circling on doesn't flip it straight back. Short enough that
+/// the natural pause before trying again (about 0.75 s) ends it.
+const TOGGLE_COOLDOWN_MS: u32 = 600;
 /// Movement while holding the button that makes its release end the drawing
 /// (less, and the press counts as a click).
 const HOLD_MIN_MOVE: f32 = 30.0;
@@ -99,11 +103,11 @@ const STROKE_TICK_MS: u32 = 25;
 thread_local! {
     static DETECTOR: RefCell<CircleDetector> = RefCell::new(CircleDetector::new(Config::default()));
     static SHAKE: RefCell<ShakeDetector> = RefCell::new(ShakeDetector::new(ShakeConfig::default()));
-    /// Up-and-down shaking opens the taskbar launcher.
-    static VSHAKE: RefCell<ShakeDetector> = RefCell::new(ShakeDetector::new(ShakeConfig::vertical()));
     /// Fan state seen on the previous move, to start each mode with fresh detectors.
     static WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static LAST_REJECT_LOG: Cell<u32> = const { Cell::new(0) };
+    static OPEN_LOOPS: RefCell<LoopCounter> =
+        RefCell::new(LoopCounter::new(OPEN_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, 0));
     static TOGGLE_LOOPS: RefCell<LoopCounter> =
         RefCell::new(LoopCounter::new(TOGGLE_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, TOGGLE_COOLDOWN_MS));
     /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
@@ -411,7 +415,7 @@ pub(crate) fn post(msg: u32, wparam: WPARAM, lparam: LPARAM) {
 fn reset_detectors() {
     DETECTOR.with_borrow_mut(|d| d.reset());
     SHAKE.with_borrow_mut(|d| d.reset());
-    VSHAKE.with_borrow_mut(|d| d.reset());
+    OPEN_LOOPS.with_borrow_mut(|l| l.reset());
     TOGGLE_LOOPS.with_borrow_mut(|l| l.reset());
 }
 
@@ -431,8 +435,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
         match wparam as u32 {
-            // Ignore movement while dragging. A clockwise circle opens the fan;
-            // while it's open, a left-right shake closes it.
+            // Ignore movement while dragging. The built-in gestures, each one
+            // switched on or off in Gesture Studio: two clockwise loops open
+            // the fan; while it (or the launcher) is open, a left-right shake closes
+            // it; three counter-clockwise loops turn the fan gesture on or off.
             WM_MOUSEMOVE if !any_button_down() => {
                 // The recorder has the mouse to itself.
                 if RECORDER_OPEN.load(Ordering::SeqCst) {
@@ -442,20 +448,21 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if open != WAS_OPEN.replace(open) {
                     reset_detectors();
                 }
+                let builtin = crate::settings::get().builtin;
                 if open {
-                    if SHAKE.with_borrow_mut(|d| d.push(info.pt.x, info.pt.y, info.time)) {
+                    if builtin[Builtin::CloseShake.index()]
+                        && SHAKE.with_borrow_mut(|d| d.push(info.pt.x, info.pt.y, info.time))
+                    {
                         log!("shake at ({}, {}): closing", info.pt.x, info.pt.y);
                         post(WM_APP_CANCEL, 0, 0);
                     }
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
-                if VSHAKE.with_borrow_mut(|d| d.push(info.pt.x, info.pt.y, info.time)) {
-                    log!("up-down shake at ({}, {}): opening the launcher", info.pt.x, info.pt.y);
-                    DETECTOR.with_borrow_mut(|d| d.reset());
-                    post(WM_APP_LAUNCHER, info.pt.x as isize as WPARAM, info.pt.y as isize);
+                track_stroke(x, y, t);
+                let (open_on, toggle_on) = (builtin[Builtin::OpenLoop.index()], builtin[Builtin::ToggleLoops.index()]);
+                if !open_on && !toggle_on {
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
-                track_stroke(x, y, t);
                 let (hit, rejected) = DETECTOR.with_borrow_mut(|d| (d.push(info.pt.x, info.pt.y, info.time), d.take_rejection()));
                 // A rejected loop is re-checked on every move, so log it at most once a second.
                 if let Some(r) = rejected
@@ -469,10 +476,16 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     let (wp, lp) = (info.pt.x as isize as WPARAM, info.pt.y as isize);
                     if c.clockwise {
                         TOGGLE_LOOPS.with_borrow_mut(|l| l.reset());
-                        if fan_gesture_on() {
-                            post(WM_APP_GESTURE, c.cx as isize as WPARAM, c.cy as isize);
+                        if open_on && fan_gesture_on() {
+                            let (fire, count) = OPEN_LOOPS.with_borrow_mut(|l| (l.push(info.time), l.count()));
+                            if fire {
+                                post(WM_APP_GESTURE, c.cx as isize as WPARAM, c.cy as isize);
+                            } else if count > 0 {
+                                log!("open loop {count} of {OPEN_LOOP_COUNT}");
+                            }
                         }
-                    } else {
+                    } else if toggle_on {
+                        OPEN_LOOPS.with_borrow_mut(|l| l.reset());
                         let (fire, count) = TOGGLE_LOOPS.with_borrow_mut(|l| (l.push(info.time), l.count()));
                         if fire {
                             post(WM_APP_TOGGLE_FAN, wp, lp);
@@ -509,7 +522,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 }
                 return 1;
             }
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            m @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) => {
+                if m == WM_LBUTTONDOWN {
+                    crate::snapshots::on_left_down(x, y);
+                }
                 reset_detectors();
                 STROKES.with_borrow_mut(|s| s.reset());
                 if ARMED.with_borrow_mut(|a| a.take()).is_some() {

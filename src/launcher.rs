@@ -1,10 +1,16 @@
-//! The launcher: shaking the mouse up and down fills the monitor with
-//! everything on the taskbar.
+//! The launcher: a recorded gesture (action "Open the launcher") fills the
+//! monitor with everything on the taskbar.
 //!
 //! - Center: the pinned apps as glossy glass icons on a sphere. Drag it to spin
-//!   it; it turns slowly on its own and stops under the cursor.
-//! - Around it: every open window as a live preview, floating gently. They fly
-//!   out from where the windows really are.
+//!   it; it turns slowly on its own and stops under the cursor. It's sized for
+//!   the pinned apps and shrinks a little (springily, never past legible
+//!   icons) to make room when many windows are shown; search and the filters
+//!   resize it as they change what's shown.
+//! - Around it: every open window as a live preview, in a compact ring that
+//!   hugs the sphere (more rings and smaller cards when there are many). They
+//!   spring out from where the windows really are, then hold still. Resting
+//!   the cursor on one grows it toward the sphere, in front of it, big enough
+//!   to read; it shrinks back to its own spot when the cursor leaves.
 //! - Top: a search line. Typing filters everything; Enter picks the first
 //!   match, turning the sphere to bring it forward first.
 //! - Bottom: Windows / All / Pinned filters.
@@ -13,14 +19,23 @@
 //! Shift+click or middle-click starts a new instance. Esc clears the search,
 //! then closes.
 //!
-//! Four topmost windows over the monitor, bottom to top:
+//! Five topmost windows over the monitor, bottom to top:
 //! - backdrop: dims the screen and takes all mouse input;
 //! - windows: color-keyed, hosts the DWM thumbnails, the search line and bar;
-//! - sphere: per-pixel alpha (UpdateLayeredWindow), redrawn every frame;
+//! - sphere: per-pixel alpha (UpdateLayeredWindow), redrawn only when it moves
+//!   or resizes, and not while nothing on it shows;
+//! - focus: color-keyed and otherwise empty, hosts a second DWM thumbnail of
+//!   each grown window so it shows in front of the sphere;
 //! - chrome: color-keyed, the hover ring and tooltip.
 //!
 //! All but the backdrop are click-through, so hit testing happens in one place
-//! no matter what floats or spins where.
+//! no matter what moves or spins where.
+//!
+//! What runs on the GPU: DWM scales and composites every live preview and all
+//! five layers. What runs on the CPU: the sphere's icons are blended in
+//! software into one bitmap (which DWM then composites), and the search line,
+//! bar, tooltip and minimized windows' tiles are GDI. No window's pixels are
+//! ever captured or copied.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +44,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -41,10 +57,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HDC, HFONT, HGDIOBJ,
+    DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
     InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MoveToEx, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
-    SetDIBitsToDevice, SetTextColor, SetViewportOrgEx, TRANSPARENT,
+    SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode, SetTextColor, SetViewportOrgEx, StretchDIBits, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -62,8 +78,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::corner::{key, send_keys};
-use crate::geom::{self, Rect, RectF};
+use crate::geom::{self, Rect, RectF, Spring, SpringRect};
 use crate::glass::{self, Mips, Pixels};
+use crate::snapshots::{self, Snapshot};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
@@ -79,8 +96,24 @@ const SEARCH_H: f32 = 40.0;
 const BAR_H: f32 = 44.0;
 /// Shell icons are loaded at this size (pixels) and scaled down into the tiles.
 const ICON_SOURCE: i32 = 128;
-/// Sphere radius as a fraction of the content area's smaller side.
+/// Largest and smallest sphere radius, as a fraction of the content area's
+/// smaller side. Between them the radius follows the number of pinned apps.
 const SPHERE_RADIUS: f32 = 0.30;
+const SPHERE_MIN: f32 = 0.16;
+/// Front icon size the sphere's radius aims for, at 96 DPI.
+const ICON_WANT: f32 = 76.0;
+/// Shown windows shrink the sphere from its full (pinned apps) size to make
+/// room for them: by up to WINDOW_SHRINK, half of that at WINDOW_HALF windows.
+const WINDOW_SHRINK: f32 = 0.35;
+const WINDOW_HALF: f32 = 8.0;
+/// But never so far that front icons get smaller than this (96 DPI), unless
+/// they're smaller than that at full size.
+const ICON_LEGIBLE: f32 = 56.0;
+/// A hovered window grows to about this height (96 DPI), and by at least
+/// FOCUS_MIN_GROW, once the cursor has rested on it for FOCUS_DELAY seconds.
+const FOCUS_H: f32 = 420.0;
+const FOCUS_MIN_GROW: f32 = 1.25;
+const FOCUS_DELAY: f32 = 0.09;
 /// Hovered icons grow by this factor.
 const ICON_HOVER: f32 = 1.12;
 
@@ -93,11 +126,17 @@ const BACKDROP_ALPHA: f32 = 215.0;
 const AUTO_SPIN: f32 = 0.16;
 /// How quickly the spin settles toward its target speed, per second.
 const SPIN_EASE: f32 = 2.2;
-/// How quickly windows glide to their places, per second.
-const GLIDE: f32 = 9.0;
-/// Floating: amplitude in pixels at 96 DPI.
-const FLOAT_X: f32 = 4.0;
-const FLOAT_Y: f32 = 7.0;
+/// Springs: angular frequency (radians per second) and damping ratio. Cards
+/// overshoot their places a touch; focus grows with a little give.
+const GLIDE_FREQ: f32 = 13.0;
+const GLIDE_DAMP: f32 = 0.78;
+const FOCUS_FREQ: f32 = 17.0;
+const FOCUS_DAMP: f32 = 0.82;
+/// The sphere resizes critically damped, so it never overshoots its full size
+/// (the size its bitmap is made for).
+const RADIUS_FREQ: f32 = 14.0;
+/// The hovered window keeps the hover this far (96 DPI) past its edge.
+const HOVER_KEEP: f32 = 6.0;
 /// Movement before a press becomes a drag instead of a click.
 const DRAG_SLOP: f32 = 5.0;
 
@@ -128,23 +167,30 @@ enum Pick {
     App(usize),
 }
 
-/// An open window, floating around the sphere.
+/// An open window, in the ring around the sphere.
 struct WinCard {
     hwnd: HWND,
-    /// DWM thumbnail; 0 for minimized windows, which get a glass icon tile.
+    /// DWM thumbnail; 0 for minimized windows, which show their last
+    /// snapshot, or a glass icon tile without one.
     thumb: isize,
+    snapshot: Option<Arc<Snapshot>>,
     src: RECT,
     title: String,
     subtitle: String,
     haystack: String,
     icon: Option<Pixels>,
     aspect: f32,
-    /// Where it's heading, and where it is now (before floating).
+    /// Where it's heading, and where it is now (before focus).
     slot: RectF,
-    pos: RectF,
+    motion: SpringRect,
     visible: bool,
-    /// Floating phase, so the cards don't bob in step.
-    phase: f32,
+    /// 0 at its spot, 1 grown in front of the sphere.
+    focus: Spring,
+    /// A second thumbnail, on the focus layer, while it's grown at all.
+    focus_thumb: isize,
+    /// What was last sent to DWM for each thumbnail, to skip repeats.
+    pushed: Option<(Rect, u8, bool)>,
+    focus_pushed: Option<(Rect, u8)>,
 }
 
 /// A pinned app on the sphere.
@@ -197,6 +243,10 @@ struct Launcher {
     icons: Vec<AppIcon>,
     apps: Vec<App>,
     hovered: Option<Pick>,
+    /// What the cursor has been over since when, for the focus delay. Kept
+    /// apart from `hovered`, which typing and filtering clear, so a keystroke
+    /// doesn't make the grown card shrink and grow again.
+    hover_seen: (Option<Pick>, Instant),
     filter: Filter,
     query: String,
     bar: Vec<(Filter, Rect)>,
@@ -212,12 +262,22 @@ struct Launcher {
     last_tick: Instant,
     fade: f32,
     center: (f32, f32),
-    radius: f32,
-    icon_base: f32,
+    /// Sphere size now, springing toward `radius_to`, which follows how many
+    /// windows are shown. The full size (no windows) sets the bitmap and tiles.
+    radius: Spring,
+    radius_to: f32,
+    full_radius: f32,
+    full_icon: f32,
     sphere_box: Rect,
     rot: Mat3,
     /// Spin in pixels per second at the sphere's surface (x, y).
     spin: (f32, f32),
+    /// The card whose focus thumbnail was registered last, so drawn on top.
+    focus_top: Option<usize>,
+    /// What the sphere layer shows now, to skip redrawing a still sphere.
+    sphere_shown: Option<SphereFrame>,
+    /// Backdrop and layer opacity last set, to skip repeats once faded in.
+    alpha_shown: Option<(u8, u8)>,
     press: Option<Press>,
     surface: Option<Surface>,
     /// Regions painted last frame that move: minimized tiles, and the chrome.
@@ -225,9 +285,43 @@ struct Launcher {
     painted_chrome: Option<Rect>,
     /// Opaque glass tiles for minimized windows, by (card, width, height).
     tiles: RefCell<HashMap<(usize, i32, i32), Pixels>>,
-    /// Frames drawn and the time spent drawing them, logged on close.
+    /// Frames drawn and the time spent drawing them, logged on close, with
+    /// how many redrew the sphere and how many thumbnail updates went to DWM.
     frames: u32,
     busy: f32,
+    sphere_frames: u32,
+    thumb_updates: u32,
+}
+
+/// The inputs to one picture of the sphere.
+struct SphereFrame {
+    rot: Mat3,
+    radius: f32,
+    hovered: Option<usize>,
+    shown: Vec<u8>,
+    fade: u8,
+}
+
+impl SphereFrame {
+    /// Nothing on it shows, however it's turned or sized.
+    fn blank(&self) -> bool {
+        self.shown.iter().all(|&s| s == 0)
+    }
+
+    /// The same picture, give or take a turn or resize too small to see (1e-4
+    /// radians and a quarter pixel are well under a pixel at any sphere
+    /// size). Two blank pictures are always the same.
+    fn same(&self, o: &SphereFrame) -> bool {
+        if self.blank() && o.blank() {
+            return true;
+        }
+        let still = self.rot.iter().flatten().zip(o.rot.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
+        still
+            && (self.radius - o.radius).abs() < 0.25
+            && self.hovered == o.hovered
+            && self.shown == o.shown
+            && self.fade == o.fade
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +329,7 @@ struct Layers {
     backdrop: HWND,
     windows: HWND,
     sphere: HWND,
+    focus: HWND,
     chrome: HWND,
 }
 
@@ -255,6 +350,7 @@ pub fn init(hinst: HINSTANCE) {
         let backdrop_class = class("StackFanLauncherBackdrop", backdrop_proc, CreateSolidBrush(BACKDROP));
         let windows_class = class("StackFanLauncherWindows", layer_proc, key_brush);
         let sphere_class = class("StackFanLauncherSphere", layer_proc, null_mut());
+        let focus_class = class("StackFanLauncherFocus", layer_proc, key_brush);
         let chrome_class = class("StackFanLauncherChrome", layer_proc, key_brush);
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let passive = ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
@@ -266,9 +362,12 @@ pub fn init(hinst: HINSTANCE) {
         let windows = create(passive, &windows_class, backdrop);
         SetLayeredWindowAttributes(windows, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
         let sphere = create(passive, &sphere_class, windows);
-        let chrome = create(passive, &chrome_class, sphere);
+        // Each layer is owned by the one below it, which keeps them in order.
+        let focus = create(passive, &focus_class, sphere);
+        SetLayeredWindowAttributes(focus, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
+        let chrome = create(passive, &chrome_class, focus);
         SetLayeredWindowAttributes(chrome, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
-        LAYERS.set(Some(Layers { backdrop, windows, sphere, chrome }));
+        LAYERS.set(Some(Layers { backdrop, windows, sphere, focus, chrome }));
     }
 }
 
@@ -291,12 +390,33 @@ fn content_area(w: i32, h: i32, scale: f32) -> RectF {
     RectF { x: MARGIN * scale, y: top, w: w as f32 - 2.0 * MARGIN * scale, h: bottom - top }
 }
 
-/// Sphere radius and the front icon size for `n` icons.
+/// Sphere radius and the front icon size for `n` icons. The radius grows with
+/// the number of icons so they keep about the same size, within limits set by
+/// the monitor.
 fn sphere_geometry(content: RectF, n: usize, scale: f32) -> (f32, f32) {
-    let radius = SPHERE_RADIUS * content.w.min(content.h);
+    let side = content.w.min(content.h);
+    // The icon size formula below, solved for the radius that gives ICON_WANT.
+    let want = ICON_WANT * scale * 1.33 / 0.52 * (n.max(8) as f32 / (4.0 * PI)).sqrt();
+    let radius = want.clamp(SPHERE_MIN * side, SPHERE_RADIUS * side);
     let spacing = radius * (4.0 * PI / n.max(8) as f32).sqrt();
     let base = (0.52 * spacing / 1.33).clamp(36.0 * scale, 128.0 * scale);
     (radius, base)
+}
+
+/// The sphere's size with `windows` windows shown around it, from its full
+/// size and front icon size: smaller with more windows, approaching
+/// 1 - WINDOW_SHRINK, but never so small that icons drop below ICON_LEGIBLE.
+fn crowded_radius(full_radius: f32, full_icon: f32, windows: usize, scale: f32) -> f32 {
+    let n = windows as f32;
+    let crowd = 1.0 - WINDOW_SHRINK * n / (n + WINDOW_HALF);
+    let legible = (ICON_LEGIBLE * scale / full_icon.max(1.0)).min(1.0);
+    full_radius * crowd.max(legible)
+}
+
+/// Half the side of the square a sphere of `radius` with front icon size
+/// `icon` needs: tilted and hovered icons and the hover ring included.
+fn sphere_half(radius: f32, icon: f32, scale: f32) -> f32 {
+    radius * 1.08 + icon * 1.34 * ICON_HOVER / 2.0 + 14.0 * scale
 }
 
 /// Tile size the sphere needs: the front icon, perspective and hover included.
@@ -417,7 +537,7 @@ pub fn open_at(x: i32, y: i32) {
         .collect();
     order.sort_by_key(|w| w.0);
     let mut windows = Vec::new();
-    for (n, (_, hwnd, ai)) in order.into_iter().enumerate() {
+    for (_, hwnd, ai) in order {
         let app = &apps[ai];
         let minimized = unsafe { IsIconic(hwnd) } != 0;
         let frame = win::frame_bounds(hwnd).filter(|f| !f.is_empty() && !minimized);
@@ -425,6 +545,7 @@ pub fn open_at(x: i32, y: i32) {
         if frame.is_some() && unsafe { DwmRegisterThumbnail(layers.windows, hwnd, &mut thumb) } != 0 {
             thumb = 0;
         }
+        let snapshot = if thumb == 0 { snapshots::get(hwnd) } else { None };
         let title = win::title(hwnd);
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
         let subtitle = if minimized { format!("{subtitle} · minimized") } else { subtitle };
@@ -441,12 +562,25 @@ pub fn open_at(x: i32, y: i32) {
             icon: if thumb == 0 { app_icon(app) } else { None },
             title,
             subtitle,
-            aspect: frame.map_or(1.0, |f| (f.width() as f32 / f.height() as f32).clamp(0.5, 2.6)),
+            aspect: frame
+                .map(|f| (f.width(), f.height()))
+                .or(snapshot.as_ref().map(|s| (s.w, s.h)))
+                .map_or(1.0, |(w, h)| (w as f32 / h as f32).clamp(0.5, 2.6)),
+            snapshot,
             slot: home,
-            pos: home,
+            motion: SpringRect::new(home),
             visible: true,
-            phase: n as f32 * 2.399,
+            focus: Spring::new(0.0),
+            focus_thumb: 0,
+            pushed: None,
+            focus_pushed: None,
         });
+    }
+
+    let minimized = windows.iter().filter(|c| c.thumb == 0).count();
+    if minimized > 0 {
+        let pictured = windows.iter().filter(|c| c.snapshot.is_some()).count();
+        log!("launcher: {minimized} minimized window(s), {pictured} shown from a snapshot");
     }
 
     let pinned: Vec<usize> = (0..apps.len()).filter(|&i| apps[i].pinned).collect();
@@ -484,7 +618,8 @@ pub fn open_at(x: i32, y: i32) {
     log!("launcher: {} window(s), {} pinned app(s)", windows.len(), icons.len());
 
     let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
-    let half = (radius * 1.08 + icon_base * 1.34 * ICON_HOVER / 2.0 + 14.0 * scale).ceil() as i32;
+    // Made for the full size; a crowded sphere only ever draws smaller.
+    let half = sphere_half(radius, icon_base, scale).ceil() as i32;
     let sphere_box = Rect {
         left: center.0 as i32 - half,
         top: center.1 as i32 - half,
@@ -500,6 +635,7 @@ pub fn open_at(x: i32, y: i32) {
         icons,
         apps,
         hovered: None,
+        hover_seen: (None, now),
         filter: Filter::All,
         query: String::new(),
         bar: Vec::new(),
@@ -514,11 +650,16 @@ pub fn open_at(x: i32, y: i32) {
         last_tick: now,
         fade: 0.0,
         center,
-        radius,
-        icon_base,
+        radius: Spring::new(radius),
+        radius_to: radius,
+        full_radius: radius,
+        full_icon: icon_base,
         sphere_box,
         rot: sphere::IDENTITY,
-        spin: (AUTO_SPIN * radius, 0.0),
+        spin: (0.0, 0.0),
+        focus_top: None,
+        sphere_shown: None,
+        alpha_shown: None,
         press: None,
         surface,
         painted_tiles: Vec::new(),
@@ -526,19 +667,24 @@ pub fn open_at(x: i32, y: i32) {
         tiles: RefCell::new(HashMap::new()),
         frames: 0,
         busy: 0.0,
+        sphere_frames: 0,
+        thumb_updates: 0,
     };
     launcher.relayout();
+    // Opens at the size for what's shown; only later changes spring.
+    launcher.radius = Spring::new(launcher.radius_to);
+    launcher.spin = (AUTO_SPIN * launcher.radius_to, 0.0);
     launcher.step(layers);
     LAUNCHER.with_borrow_mut(|l| *l = Some(launcher));
     hooks::set_launcher_open(true);
 
     unsafe {
         SetWindowPos(layers.backdrop, HWND_TOPMOST, mon.left, mon.top, mon.width(), mon.height(), SWP_NOACTIVATE);
-        for h in [layers.windows, layers.chrome] {
+        for h in [layers.windows, layers.focus, layers.chrome] {
             SetWindowPos(h, null_mut(), mon.left, mon.top, mon.width(), mon.height(), SWP_NOACTIVATE | SWP_NOZORDER);
             InvalidateRect(h, null(), 0);
         }
-        for h in [layers.backdrop, layers.windows, layers.sphere, layers.chrome] {
+        for h in [layers.backdrop, layers.windows, layers.sphere, layers.focus, layers.chrome] {
             ShowWindow(h, SW_SHOWNOACTIVATE);
         }
         SetTimer(layers.backdrop, TIMER_ID, FRAME_MS, None);
@@ -597,21 +743,29 @@ pub fn cancel() {
 fn hide() {
     let Some(l) = LAUNCHER.with_borrow_mut(|l| l.take()) else { return };
     if l.frames > 0 {
-        log!("launcher: {} frame(s), {:.1} ms each on average", l.frames, l.busy * 1000.0 / l.frames as f32);
+        log!(
+            "launcher: {} frame(s), {:.1} ms each on average; sphere drawn {} time(s); {} thumbnail update(s)",
+            l.frames,
+            l.busy * 1000.0 / l.frames as f32,
+            l.sphere_frames,
+            l.thumb_updates
+        );
     }
     unsafe {
         for c in &l.windows {
-            if c.thumb != 0 {
-                DwmUnregisterThumbnail(c.thumb);
+            for t in [c.thumb, c.focus_thumb] {
+                if t != 0 {
+                    DwmUnregisterThumbnail(t);
+                }
             }
         }
         if let Some(layers) = LAYERS.get() {
             KillTimer(layers.backdrop, TIMER_ID);
-            for h in [layers.chrome, layers.sphere, layers.windows, layers.backdrop] {
+            for h in [layers.chrome, layers.focus, layers.sphere, layers.windows, layers.backdrop] {
                 ShowWindow(h, SW_HIDE);
             }
             SetLayeredWindowAttributes(layers.backdrop, 0, 0, LWA_ALPHA);
-            for h in [layers.windows, layers.chrome] {
+            for h in [layers.windows, layers.focus, layers.chrome] {
                 SetLayeredWindowAttributes(h, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
             }
         }
@@ -755,6 +909,22 @@ fn tick() {
     });
 }
 
+/// Which of `cards` (index, drawn rectangle, focus) is on top at (x, y).
+/// Grown cards are drawn in front, so they're tried first: the hovered one,
+/// then any still shrinking, biggest first, then the rest. The hovered card
+/// also keeps the hover `keep` pixels past its edge, so a card moving under a
+/// still cursor (springing into place, or shrinking back) doesn't flicker in
+/// and out.
+fn top_card(cards: &[(usize, Rect, f32)], hovered: Option<usize>, keep: i32, x: i32, y: i32) -> Option<usize> {
+    let rank = |&(i, _, focus): &(usize, Rect, f32)| focus + if hovered == Some(i) { 10.0 } else { 0.0 };
+    let mut order: Vec<&(usize, Rect, f32)> = cards.iter().collect();
+    order.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+    order
+        .into_iter()
+        .find(|&&(i, r, _)| contains(&if hovered == Some(i) { inflate(r, keep, keep) } else { r }, x, y))
+        .map(|&(i, _, _)| i)
+}
+
 fn contains(r: &Rect, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -768,8 +938,7 @@ fn inflate(r: Rect, dx: i32, dy: i32) -> Rect {
 fn on_press(x: i32, y: i32) -> bool {
     LAUNCHER.with_borrow_mut(|l| {
         let Some(l) = l.as_mut() else { return false };
-        let on_sphere =
-            l.sphere_visible() && l.hit(x, y).is_none_or(|p| matches!(p, Pick::App(_))) && l.in_sphere(x, y);
+        let on_sphere = l.grabs_sphere(x, y);
         l.press = Some(Press {
             start: (x, y),
             last: (x, y),
@@ -785,7 +954,7 @@ fn on_move(x: i32, y: i32) {
     LAUNCHER.with_borrow_mut(|l| {
         let Some(l) = l.as_mut() else { return };
         let slop = DRAG_SLOP * l.scale;
-        let radius = l.radius;
+        let radius = l.radius.pos;
         let Some(p) = l.press.as_mut() else { return };
         if !p.dragging && p.on_sphere && ((x - p.start.0) as f32).hypot((y - p.start.1) as f32) > slop {
             p.dragging = true;
@@ -854,7 +1023,31 @@ impl Launcher {
     }
 
     fn in_sphere(&self, x: i32, y: i32) -> bool {
-        self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < self.radius * 1.15
+        self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < self.radius.pos * 1.15
+    }
+
+    /// Front icon size on a sphere of `radius`: icons scale with the sphere,
+    /// from tiles made for its full size.
+    fn icon_base(&self, radius: f32) -> f32 {
+        self.full_icon * radius / self.full_radius.max(1.0)
+    }
+
+    /// Whether a press at (x, y) can start spinning the sphere: on it, and on
+    /// no window card, neither where the card is now nor where its live
+    /// preview was last shown (a card still springing moves between frames).
+    fn grabs_sphere(&self, x: i32, y: i32) -> bool {
+        if !self.in_sphere(x, y) {
+            return false;
+        }
+        let keep = self.px(HOVER_KEEP);
+        let on_card = (0..self.windows.len()).filter(|&i| self.windows[i].visible).any(|i| {
+            let c = &self.windows[i];
+            let shown = [c.pushed.filter(|p| p.2).map(|p| p.0), c.focus_pushed.map(|p| p.0)];
+            std::iter::once(self.drawn(i))
+                .chain(shown.into_iter().flatten())
+                .any(|r| contains(&inflate(r, keep, keep), x, y))
+        });
+        !on_card
     }
 
     /// What Enter would pick: the hovered thing, or the first match while searching.
@@ -868,14 +1061,25 @@ impl Launcher {
         })
     }
 
-    /// A window card as drawn this frame: its position plus a gentle float.
+    /// A window card's own spot this frame: where its spring has it. Once the
+    /// spring settles on its slot, the card holds still there.
+    fn spot(&self, i: usize) -> RectF {
+        self.windows[i].motion.rect()
+    }
+
+    /// A window card as drawn this frame: its spot, grown toward the sphere as
+    /// far as it's focused. A grown card always covers its spot, so the cursor
+    /// that grew it stays on it.
     fn drawn(&self, i: usize) -> Rect {
-        let c = &self.windows[i];
-        let t = self.opened.elapsed().as_secs_f32();
-        let amount = (t / 0.8).min(1.0) * self.scale;
-        let dx = (t * 0.55 + c.phase).sin() * FLOAT_X * amount;
-        let dy = (t * 0.75 + c.phase * 1.3).sin() * FLOAT_Y * amount;
-        RectF { x: c.pos.x + dx, y: c.pos.y + dy, ..c.pos }.to_rect()
+        let spot = self.spot(i);
+        let f = self.windows[i].focus.pos.clamp(0.0, 1.05);
+        if f <= 0.0 {
+            return spot.to_rect();
+        }
+        let content = content_area(self.size.0, self.size.1, self.scale);
+        let want = (FOCUS_H * self.scale).min(content.h * 0.6);
+        let grown = geom::focus_rect(spot, want, FOCUS_MIN_GROW, self.center, content);
+        RectF::lerp(spot, grown, f).to_rect()
     }
 
     fn icon_rect(&self, i: usize) -> RectF {
@@ -884,10 +1088,17 @@ impl Launcher {
         RectF { x: ic.x - size / 2.0, y: ic.y - size / 2.0, w: size, h: size }
     }
 
-    /// The topmost window card or front-facing icon at (x, y).
+    /// The topmost window card (see `top_card`) or front-facing icon at (x, y).
     fn hit(&self, x: i32, y: i32) -> Option<Pick> {
-        let window = (0..self.windows.len()).find(|&i| self.windows[i].visible && contains(&self.drawn(i), x, y));
-        if let Some(i) = window {
+        let hovered = match self.hovered {
+            Some(Pick::Window(i)) => Some(i),
+            _ => None,
+        };
+        let cards: Vec<(usize, Rect, f32)> = (0..self.windows.len())
+            .filter(|&i| self.windows[i].visible)
+            .map(|i| (i, self.drawn(i), self.windows[i].focus.pos))
+            .collect();
+        if let Some(i) = top_card(&cards, hovered, self.px(HOVER_KEEP), x, y) {
             return Some(Pick::Window(i));
         }
         if !self.sphere_visible() {
@@ -918,14 +1129,62 @@ impl Launcher {
         for i in 0..self.icons.len() {
             self.icons[i].matched = self.matches(&self.icons[i].haystack.clone());
         }
+        // The sphere makes room for the windows shown; `step` springs it there.
+        let shown = self.windows.iter().filter(|c| c.visible).count();
+        self.radius_to = crowded_radius(self.full_radius, self.full_icon, shown, s);
 
-        // Windows go in the space beside the sphere (above and below it on a
-        // tall monitor), alternating sides so the most recent are spread out.
+        // Windows go in a compact ring around the sphere, most recent first,
+        // starting on the left; or in rows when there's no sphere or too many
+        // for a ring.
         let content = content_area(w, h, s);
+        let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
+        let aspects: Vec<f32> = visible.iter().map(|&i| self.windows[i].aspect).collect();
+        let ring = self.sphere_visible().then(|| {
+            // Clears the icons at the sphere's rim, front-tilted and hovered ones included.
+            let hole = self.radius_to * 1.04 + self.icon_base(self.radius_to) * 0.5;
+            geom::ring_layout(&aspects, self.center, hole, content, GAP * s, CARD_MIN_H * s, CARD_MAX_H * s)
+        });
+        match ring.flatten() {
+            Some(rects) => {
+                for (&i, r) in visible.iter().zip(rects) {
+                    self.windows[i].slot = r;
+                }
+            }
+            None => self.place_in_rows(&visible, content),
+        }
+
+        // Filter bar: Windows on the left, All in the middle, Pinned on the right.
+        let bar_top = h - self.px(BAR_H) - self.px(10.0);
+        let item = |cx: f32, f: Filter| {
+            let half_w = self.px(110.0);
+            (
+                f,
+                Rect {
+                    left: cx as i32 - half_w,
+                    top: bar_top,
+                    right: cx as i32 + half_w,
+                    bottom: bar_top + self.px(BAR_H),
+                },
+            )
+        };
+        self.bar = vec![
+            item(content.x + content.w / 4.0, Filter::Windows),
+            item(w as f32 / 2.0, Filter::All),
+            item(content.right() - content.w / 4.0, Filter::Pinned),
+        ];
+    }
+
+    /// Rows of windows in the space beside the sphere (above and below it on
+    /// a tall monitor), alternating sides so the most recent are spread out;
+    /// or across the whole area when the sphere is hidden.
+    fn place_in_rows(&mut self, visible: &[usize], content: RectF) {
+        let s = self.scale;
         let regions: Vec<RectF> = if !self.sphere_visible() {
             vec![content]
         } else {
-            let b = RectF::from(self.sphere_box).inflate(GAP * s);
+            let half = sphere_half(self.radius_to, self.icon_base(self.radius_to), s);
+            let (cx, cy) = self.center;
+            let b = RectF { x: cx - half, y: cy - half, w: 2.0 * half, h: 2.0 * half }.inflate(GAP * s);
             let (side_w, side_h) = ((content.w - b.w) / 2.0, (content.h - b.h) / 2.0);
             if side_w >= side_h {
                 vec![
@@ -939,7 +1198,6 @@ impl Launcher {
                 ]
             }
         };
-        let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
         let groups: Vec<Vec<usize>> = (0..regions.len())
             .map(|r| visible.iter().enumerate().filter(|(n, _)| n % regions.len() == r).map(|(_, &i)| i).collect())
             .collect();
@@ -972,29 +1230,9 @@ impl Launcher {
                 row_start = row_end;
             }
         }
-
-        // Filter bar: Windows on the left, All in the middle, Pinned on the right.
-        let bar_top = h - self.px(BAR_H) - self.px(10.0);
-        let item = |cx: f32, f: Filter| {
-            let half_w = self.px(110.0);
-            (
-                f,
-                Rect {
-                    left: cx as i32 - half_w,
-                    top: bar_top,
-                    right: cx as i32 + half_w,
-                    bottom: bar_top + self.px(BAR_H),
-                },
-            )
-        };
-        self.bar = vec![
-            item(content.x + content.w / 4.0, Filter::Windows),
-            item(w as f32 / 2.0, Filter::All),
-            item(content.right() - content.w / 4.0, Filter::Pinned),
-        ];
     }
 
-    /// One frame: spin, glide, float, hover, and push it all to the screen.
+    /// One frame: spin, glide, hover, and push it all to the screen.
     fn step(&mut self, layers: Layers) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
@@ -1005,21 +1243,29 @@ impl Launcher {
         // The sphere: drift toward the idle spin, or stop under the cursor, or
         // turn the search match to the front.
         let dragging = self.press.as_ref().is_some_and(|p| p.dragging);
+        self.radius.step(self.radius_to, dt, RADIUS_FREQ, 1.0);
+        self.radius.settle(self.radius_to, 0.05);
+        self.radius.pos = self.radius.pos.min(self.full_radius);
+        let show_sphere = self.sphere_visible();
         if !dragging {
-            let hovering_icon = matches!(self.hovered, Some(Pick::App(_)));
-            let target =
-                if hovering_icon || !self.query.is_empty() { (0.0, 0.0) } else { (AUTO_SPIN * self.radius, 0.0) };
+            // A hidden sphere stops too, so it isn't redrawn turning out of sight.
+            let still = matches!(self.hovered, Some(Pick::App(_))) || !self.query.is_empty() || !show_sphere;
+            let target = if still { (0.0, 0.0) } else { (AUTO_SPIN * self.radius.pos, 0.0) };
             let k = 1.0 - (-dt * SPIN_EASE).exp();
             self.spin = (self.spin.0 + (target.0 - self.spin.0) * k, self.spin.1 + (target.1 - self.spin.1) * k);
-            self.rot = sphere::drag(&self.rot, self.spin.0 * dt, self.spin.1 * dt, self.radius);
+            if target == (0.0, 0.0) && self.spin.0.hypot(self.spin.1) < 0.5 {
+                // Stopped for good, so a still sphere needn't be redrawn.
+                self.spin = (0.0, 0.0);
+            }
+            self.rot = sphere::drag(&self.rot, self.spin.0 * dt, self.spin.1 * dt, self.radius.pos);
             if let Some(Pick::App(i)) = self.selected().filter(|_| !self.query.is_empty()) {
                 let p = sphere::apply(&self.rot, self.icons[i].home);
                 self.rot = sphere::mul(&sphere::toward_front(p, 1.0 - (-dt * 5.0).exp()), &self.rot);
             }
         }
-        let show_sphere = self.sphere_visible();
         let k = 1.0 - (-dt * 8.0).exp();
-        let radius = self.radius * (0.6 + 0.4 * self.fade);
+        let radius = self.radius.pos * (0.6 + 0.4 * self.fade);
+        let icon_base = self.icon_base(self.radius.pos);
         for ic in &mut self.icons {
             let goal = if show_sphere && (ic.matched || self.query.is_empty()) {
                 1.0
@@ -1031,65 +1277,141 @@ impl Launcher {
             ic.shown += (goal - ic.shown) * k;
             let p = sphere::apply(&self.rot, ic.home);
             let (ox, oy, f) = sphere::project(p, radius);
-            (ic.x, ic.y, ic.size, ic.z) = (self.center.0 + ox, self.center.1 + oy, self.icon_base * f / 1.34, p[2]);
+            (ic.x, ic.y, ic.size, ic.z) = (self.center.0 + ox, self.center.1 + oy, icon_base * f / 1.34, p[2]);
         }
 
-        // Windows glide toward their slots.
-        let k = 1.0 - (-dt * GLIDE).exp();
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut pt) };
+        let (mx, my) = (pt.x - self.origin.0, pt.y - self.origin.1);
+
+        // Windows spring toward their slots.
         for c in &mut self.windows {
-            let s = c.slot;
-            c.pos = RectF {
-                x: c.pos.x + (s.x - c.pos.x) * k,
-                y: c.pos.y + (s.y - c.pos.y) * k,
-                w: c.pos.w + (s.w - c.pos.w) * k,
-                h: c.pos.h + (s.h - c.pos.h) * k,
-            };
+            c.motion.step(c.slot, dt, GLIDE_FREQ, GLIDE_DAMP);
         }
 
         // Hover follows whatever is under the cursor now, since things move.
         if !dragging {
-            let mut pt = POINT { x: 0, y: 0 };
-            unsafe { GetCursorPos(&mut pt) };
-            self.hovered = self.hit(pt.x - self.origin.0, pt.y - self.origin.1);
+            self.hovered = self.hit(mx, my);
+            if self.hovered != self.hover_seen.0 {
+                self.hover_seen = (self.hovered, now);
+            }
         }
 
+        // The hovered live preview grows once the cursor rests on it; the rest
+        // shrink back to their own spots, which never moved.
+        let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
+        for (i, c) in self.windows.iter_mut().enumerate() {
+            let grow = rested && c.visible && c.thumb != 0 && self.hovered == Some(Pick::Window(i));
+            let to = if grow { 1.0 } else { 0.0 };
+            if c.visible {
+                c.focus.step(to, dt, FOCUS_FREQ, FOCUS_DAMP);
+                c.focus.settle(to, 0.002);
+            } else {
+                c.focus = Spring::new(0.0);
+            }
+        }
+
+        self.sync_focus_thumbs(layers);
         self.push_thumbs();
         self.render_sphere(layers.sphere);
         self.invalidate_moving(layers);
         self.frames += 1;
         self.busy += now.elapsed().as_secs_f32();
-        unsafe {
-            SetLayeredWindowAttributes(layers.backdrop, 0, (BACKDROP_ALPHA * self.fade).round() as u8, LWA_ALPHA);
-            let a = (255.0 * self.fade).round() as u8;
-            for h in [layers.windows, layers.chrome] {
-                SetLayeredWindowAttributes(h, KEY, a, LWA_COLORKEY | LWA_ALPHA);
+        let alpha = ((BACKDROP_ALPHA * self.fade).round() as u8, (255.0 * self.fade).round() as u8);
+        if self.alpha_shown != Some(alpha) {
+            self.alpha_shown = Some(alpha);
+            unsafe {
+                SetLayeredWindowAttributes(layers.backdrop, 0, alpha.0, LWA_ALPHA);
+                for h in [layers.windows, layers.focus, layers.chrome] {
+                    SetLayeredWindowAttributes(h, KEY, alpha.1, LWA_COLORKEY | LWA_ALPHA);
+                }
             }
         }
     }
 
-    fn push_thumbs(&self) {
-        for (i, c) in self.windows.iter().enumerate() {
-            if c.thumb == 0 {
+    /// Gives each grown card a thumbnail on the focus layer, in front of the
+    /// sphere, and takes it away once the card is back at its spot. The card
+    /// growing now is registered last, so DWM draws it over any still
+    /// shrinking. If DWM refuses, the card grows on the windows layer instead.
+    fn sync_focus_thumbs(&mut self, layers: Layers) {
+        for (i, c) in self.windows.iter_mut().enumerate() {
+            let wanted = c.visible && c.thumb != 0 && c.focus.pos > 0.0;
+            if !wanted && c.focus_thumb != 0 {
+                unsafe { DwmUnregisterThumbnail(c.focus_thumb) };
+                c.focus_thumb = 0;
+                (c.pushed, c.focus_pushed) = (None, None);
+                if self.focus_top == Some(i) {
+                    self.focus_top = None;
+                }
+            }
+        }
+        let growing = match self.hovered {
+            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.windows[i].thumb != 0 => i,
+            _ => return,
+        };
+        if self.focus_top == Some(growing) {
+            return;
+        }
+        let c = &mut self.windows[growing];
+        unsafe {
+            if c.focus_thumb != 0 {
+                DwmUnregisterThumbnail(c.focus_thumb);
+            }
+            let mut thumb = 0isize;
+            if DwmRegisterThumbnail(layers.focus, c.hwnd, &mut thumb) != 0 {
+                log!("launcher: no focus thumbnail for \"{}\"; it grows behind the sphere", c.title);
+                thumb = 0;
+            }
+            c.focus_thumb = thumb;
+        }
+        (c.pushed, c.focus_pushed) = (None, None);
+        // Also set when registering failed, so it isn't retried every frame.
+        self.focus_top = Some(growing);
+    }
+
+    /// Sends DWM the thumbnails' places, only where something changed. A
+    /// card with a focus thumbnail hides its windows-layer one.
+    fn push_thumbs(&mut self) {
+        let opacity = (255.0 * self.fade).round() as u8;
+        for i in 0..self.windows.len() {
+            if self.windows[i].thumb == 0 {
                 continue;
             }
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_RECTSOURCE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: self.drawn(i).to_win(),
-                rcSource: c.src,
-                opacity: (255.0 * self.fade).round() as u8,
-                fVisible: c.visible as _,
-                fSourceClientAreaOnly: 0,
-            };
-            unsafe { DwmUpdateThumbnailProperties(c.thumb, &props) };
+            let dest = self.drawn(i);
+            let c = &mut self.windows[i];
+            let shown = c.visible && c.focus_thumb == 0;
+            let base = (if shown { dest } else { Rect::default() }, opacity, shown);
+            if c.pushed != Some(base) {
+                set_thumb(c.thumb, dest, c.src, opacity, shown);
+                c.pushed = Some(base);
+                self.thumb_updates += 1;
+            }
+            if c.focus_thumb != 0 && c.focus_pushed != Some((dest, opacity)) {
+                set_thumb(c.focus_thumb, dest, c.src, opacity, true);
+                c.focus_pushed = Some((dest, opacity));
+                self.thumb_updates += 1;
+            }
         }
     }
 
-    /// Draws the sphere's icons back to front and hands the pixels to DWM.
+    /// Draws the sphere's icons back to front and hands the pixels to DWM,
+    /// unless the picture would be the same as the one already showing.
     fn render_sphere(&mut self, hwnd: HWND) {
+        let frame = SphereFrame {
+            rot: self.rot,
+            radius: self.radius.pos,
+            hovered: match self.hovered {
+                Some(Pick::App(i)) => Some(i),
+                _ => None,
+            },
+            shown: self.icons.iter().map(|ic| (ic.shown * 255.0).round() as u8).collect(),
+            fade: (255.0 * self.fade).round() as u8,
+        };
+        if self.sphere_shown.as_ref().is_some_and(|f| f.same(&frame)) {
+            return;
+        }
+        self.sphere_shown = Some(frame);
+        self.sphere_frames += 1;
         let (bx, by) = (self.sphere_box.left as f32, self.sphere_box.top as f32);
         let mut order: Vec<usize> = (0..self.icons.len()).filter(|&i| self.icons[i].shown > 0.01).collect();
         order.sort_by(|&a, &b| self.icons[a].z.total_cmp(&self.icons[b].z));
@@ -1195,6 +1517,10 @@ impl Launcher {
     /// An opaque glass tile for a minimized window, rendered once per size.
     unsafe fn paint_tile(&self, hdc: HDC, i: usize, r: Rect) {
         let (w, h) = (r.width().max(1), r.height().max(1));
+        if let Some(s) = &self.windows[i].snapshot {
+            unsafe { stretch(hdc, r, s) };
+            return;
+        }
         let mut tiles = self.tiles.borrow_mut();
         let px = tiles.entry((i, w, h)).or_insert_with(|| {
             let style = glass::Style {
@@ -1297,6 +1623,22 @@ impl Launcher {
     }
 }
 
+fn set_thumb(thumb: isize, dest: Rect, src: RECT, opacity: u8, visible: bool) {
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION
+            | DWM_TNP_RECTSOURCE
+            | DWM_TNP_OPACITY
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: dest.to_win(),
+        rcSource: src,
+        opacity,
+        fVisible: visible as _,
+        fSourceClientAreaOnly: 0,
+    };
+    unsafe { DwmUpdateThumbnailProperties(thumb, &props) };
+}
+
 /// The accent color at half strength over the backdrop, for the glow ring.
 fn dim(c: COLORREF) -> COLORREF {
     let ch = |shift: u32| (((c >> shift) & 0xFF) / 2 + 8) as u8;
@@ -1357,6 +1699,40 @@ unsafe fn text(hdc: HDC, font: HFONT, color: COLORREF, s: &str, r: Rect, align: 
 }
 
 /// Copies opaque top-down BGRA pixels to the DC.
+/// Draws a snapshot scaled into `r`.
+unsafe fn stretch(hdc: HDC, r: Rect, s: &Snapshot) {
+    let mut bmi: BITMAPINFO = unsafe { zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: s.w,
+        biHeight: -s.h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..unsafe { zeroed() }
+    };
+    unsafe {
+        let old = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, null_mut());
+        StretchDIBits(
+            hdc,
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+            0,
+            0,
+            s.w,
+            s.h,
+            s.data.as_ptr() as *const c_void,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        SetStretchBltMode(hdc, old as _);
+    }
+}
+
 unsafe fn blit(hdc: HDC, x: i32, y: i32, w: i32, h: i32, px: &[u8]) {
     let mut bmi: BITMAPINFO = unsafe { zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
@@ -1444,6 +1820,7 @@ pub fn preview_tiles(path: &str) {
 #[derive(Clone, Copy)]
 enum Layer {
     Windows,
+    Focus,
     Chrome,
 }
 
@@ -1465,6 +1842,8 @@ unsafe fn paint(hwnd: HWND, layer: Layer) {
                 {
                     match layer {
                         Layer::Windows => l.paint_windows(mem),
+                        // Only the color key: its thumbnails are drawn by DWM.
+                        Layer::Focus => {}
                         Layer::Chrome => l.paint_chrome(mem),
                     }
                 }
@@ -1532,16 +1911,343 @@ unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
-/// The windows, sphere and chrome layers: click-through, painted on demand.
+/// The windows, sphere, focus and chrome layers: click-through, painted on demand.
 unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         // The sphere layer is drawn with UpdateLayeredWindow and never paints.
         WM_PAINT if LAYERS.get().is_some_and(|l| hwnd != l.sphere) => {
-            let chrome = LAYERS.get().is_some_and(|l| hwnd == l.chrome);
-            unsafe { paint(hwnd, if chrome { Layer::Chrome } else { Layer::Windows }) };
+            let layer = match LAYERS.get() {
+                Some(l) if hwnd == l.chrome => Layer::Chrome,
+                Some(l) if hwnd == l.focus => Layer::Focus,
+                _ => Layer::Windows,
+            };
+            unsafe { paint(hwnd, layer) };
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect { left, top, right, bottom }
+    }
+
+    #[test]
+    fn grown_card_owns_the_neighbor_it_covers() {
+        // Card 1 grew over part of card 0.
+        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(50, 0, 400, 300), 1.0)];
+        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(1));
+        // Left of the grown card, the neighbor is still reachable.
+        assert_eq!(top_card(&cards, Some(1), 6, 20, 50), Some(0));
+    }
+
+    #[test]
+    fn shrinking_card_stays_in_front_until_it_is_back() {
+        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(50, 0, 300, 200), 0.4)];
+        assert_eq!(top_card(&cards, None, 6, 75, 50), Some(1));
+    }
+
+    #[test]
+    fn hovered_card_wins_over_a_shrinking_one() {
+        let cards = [(0, r(0, 0, 300, 300), 0.6), (1, r(100, 100, 400, 400), 0.2)];
+        assert_eq!(top_card(&cards, Some(1), 6, 150, 150), Some(1));
+        assert_eq!(top_card(&cards, None, 6, 150, 150), Some(0));
+    }
+
+    #[test]
+    fn hover_is_kept_a_little_past_the_edge() {
+        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(200, 0, 300, 100), 0.0)];
+        assert_eq!(top_card(&cards, Some(0), 6, 104, 50), Some(0));
+        assert_eq!(top_card(&cards, None, 6, 104, 50), None);
+        assert_eq!(top_card(&cards, Some(0), 6, 196, 50), None, "the margin is only for the hovered card");
+    }
+
+    #[test]
+    fn sphere_grows_with_pinned_apps_within_limits() {
+        let content = RectF { x: 40.0, y: 88.0, w: 3360.0, h: 1270.0 };
+        let side = content.h;
+        let (few, _) = sphere_geometry(content, 4, 1.0);
+        let (some, _) = sphere_geometry(content, 24, 1.0);
+        let (many, many_icon) = sphere_geometry(content, 400, 1.0);
+        assert_eq!(few, SPHERE_MIN * side);
+        assert!(some > few && some < many, "{few} {some} {many}");
+        assert_eq!(many, SPHERE_RADIUS * side);
+        assert!(many_icon >= 36.0, "icons have a floor: {many_icon}");
+    }
+
+    #[test]
+    fn sphere_icons_stay_near_the_wanted_size_in_the_middle_range() {
+        let content = RectF { x: 0.0, y: 0.0, w: 2400.0, h: 1300.0 };
+        for n in [20, 30, 40] {
+            let (_, icon) = sphere_geometry(content, n, 1.0);
+            assert!((icon - ICON_WANT).abs() < 1.0, "{n}: {icon}");
+        }
+    }
+
+    #[test]
+    fn a_still_sphere_is_not_redrawn() {
+        let frame = |rot: Mat3, fade: u8| SphereFrame { rot, radius: 300.0, hovered: None, shown: vec![255, 31], fade };
+        let a = frame(sphere::IDENTITY, 255);
+        let tiny = sphere::drag(&sphere::IDENTITY, 0.01, 0.0, 400.0);
+        let turned = sphere::drag(&sphere::IDENTITY, 2.0, 0.0, 400.0);
+        assert!(a.same(&frame(tiny, 255)));
+        assert!(!a.same(&frame(turned, 255)));
+        assert!(!a.same(&frame(sphere::IDENTITY, 254)));
+    }
+
+    #[test]
+    fn a_resizing_sphere_is_redrawn() {
+        let frame =
+            |radius: f32| SphereFrame { rot: sphere::IDENTITY, radius, hovered: None, shown: vec![255], fade: 255 };
+        assert!(frame(300.0).same(&frame(300.1)));
+        assert!(!frame(300.0).same(&frame(299.0)));
+    }
+
+    #[test]
+    fn a_hidden_sphere_is_not_redrawn() {
+        let turned = sphere::drag(&sphere::IDENTITY, 40.0, 10.0, 300.0);
+        let blank =
+            |rot: Mat3, radius: f32, fade: u8| SphereFrame { rot, radius, hovered: None, shown: vec![0, 0], fade };
+        assert!(blank(sphere::IDENTITY, 300.0, 255).same(&blank(turned, 240.0, 200)));
+        let showing = SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![0, 1], fade: 255 };
+        assert!(!blank(sphere::IDENTITY, 300.0, 255).same(&showing), "fading out is still drawn");
+    }
+
+    #[test]
+    fn windows_shrink_the_sphere_within_bounds() {
+        let (full, icon) = (380.0, 76.0);
+        let floor = full * (1.0 - WINDOW_SHRINK).max(ICON_LEGIBLE / icon);
+        assert_eq!(crowded_radius(full, icon, 0, 1.0), full, "no windows: full pinned size");
+        let mut last = full;
+        for n in 1..=200 {
+            let r = crowded_radius(full, icon, n, 1.0);
+            assert!(r <= last && r >= floor - 1e-3, "{n}: {r}");
+            assert!(icon * r / full >= ICON_LEGIBLE - 1e-3, "{n}: icons stay legible");
+            last = r;
+        }
+        assert!(crowded_radius(full, icon, 12, 1.0) < full * 0.9, "a dozen windows make clear room");
+        // Icons already smaller than legible at full size: the sphere keeps its size.
+        assert_eq!(crowded_radius(200.0, 40.0, 30, 1.0), 200.0);
+        // On a high-DPI monitor the floor scales too.
+        assert!(150.0 * crowded_radius(full, 150.0, 200, 2.0) / full >= ICON_LEGIBLE * 2.0 - 1e-3);
+    }
+
+    /// A launcher on a 2560x1440 monitor with `pins` pinned apps and
+    /// `windows` minimized windows (no DWM thumbnails), titled "win 0" and on.
+    fn launcher(pins: usize, windows: usize) -> Launcher {
+        let (w, h, scale) = (2560, 1440, 1.0);
+        let content = content_area(w, h, scale);
+        let (radius, icon_base) = sphere_geometry(content, pins, scale);
+        let mips = Rc::new(Mips::new(Pixels { w: 8, h: 8, data: vec![0; 256] }));
+        let now = Instant::now();
+        let cards = (0..windows)
+            .map(|n| {
+                let home = RectF { x: 100.0, y: 100.0, w: 10.0, h: 10.0 };
+                WinCard {
+                    hwnd: null_mut(),
+                    thumb: 0,
+                    src: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                    title: format!("win {n}"),
+                    subtitle: String::new(),
+                    haystack: format!("win {n}"),
+                    icon: None,
+                    aspect: 1.6,
+                    snapshot: None,
+                    slot: home,
+                    motion: SpringRect::new(home),
+                    visible: true,
+                    focus: Spring::new(0.0),
+                    focus_thumb: 0,
+                    pushed: None,
+                    focus_pushed: None,
+                }
+            })
+            .collect();
+        let icons = (0..pins)
+            .zip(sphere::points(pins))
+            .map(|(n, home)| AppIcon {
+                app: n,
+                title: format!("app {n}"),
+                subtitle: String::new(),
+                haystack: format!("app {n}"),
+                mips: mips.clone(),
+                home,
+                matched: true,
+                shown: 1.0,
+                x: 0.0,
+                y: 0.0,
+                size: 0.0,
+                z: 0.0,
+            })
+            .collect();
+        let fonts =
+            Fonts { title: null_mut(), small: null_mut(), bar: null_mut(), bar_active: null_mut(), search: null_mut() };
+        let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
+        let half = sphere_half(radius, icon_base, scale).ceil() as i32;
+        let mut l = Launcher {
+            windows: cards,
+            icons,
+            apps: Vec::new(),
+            hovered: None,
+            hover_seen: (None, now),
+            filter: Filter::All,
+            query: String::new(),
+            bar: Vec::new(),
+            search: Rect::default(),
+            origin: (0, 0),
+            size: (w, h),
+            scale,
+            fonts,
+            accent: 0,
+            previous: null_mut(),
+            opened: now,
+            last_tick: now,
+            fade: 1.0,
+            center,
+            radius: Spring::new(radius),
+            radius_to: radius,
+            full_radius: radius,
+            full_icon: icon_base,
+            sphere_box: Rect {
+                left: center.0 as i32 - half,
+                top: center.1 as i32 - half,
+                right: center.0 as i32 + half,
+                bottom: center.1 as i32 + half,
+            },
+            rot: sphere::IDENTITY,
+            spin: (0.0, 0.0),
+            focus_top: None,
+            sphere_shown: None,
+            alpha_shown: None,
+            press: None,
+            surface: None,
+            painted_tiles: Vec::new(),
+            painted_chrome: None,
+            tiles: RefCell::new(HashMap::new()),
+            frames: 0,
+            busy: 0.0,
+            sphere_frames: 0,
+            thumb_updates: 0,
+        };
+        l.relayout();
+        l.radius = Spring::new(l.radius_to);
+        l
+    }
+
+    /// Cards clear the sphere they were laid out around: no card comes inside
+    /// its icons' reach.
+    fn cards_clear_the_sphere(l: &Launcher) {
+        let reach = l.radius_to * 1.04 + l.icon_base(l.radius_to) * 0.5;
+        for c in l.windows.iter().filter(|c| c.visible) {
+            let s = c.slot;
+            let nx = l.center.0.clamp(s.x, s.right());
+            let ny = l.center.1.clamp(s.y, s.bottom());
+            let d = (nx - l.center.0).hypot(ny - l.center.1);
+            assert!(d >= reach - 1.0, "{} card at {d} inside {reach}", c.title);
+        }
+    }
+
+    #[test]
+    fn fixed_pins_with_more_windows_make_a_smaller_sphere() {
+        let mut last = f32::MAX;
+        for n in [0, 1, 3, 6, 12, 20, 32] {
+            let l = launcher(12, n);
+            assert!(l.radius_to <= last, "{n}: {} after {last}", l.radius_to);
+            assert!(l.radius_to <= l.full_radius && l.icon_base(l.radius_to) >= ICON_LEGIBLE.min(l.full_icon) - 1e-3);
+            cards_clear_the_sphere(&l);
+            last = l.radius_to;
+        }
+        assert_eq!(launcher(12, 0).radius_to, launcher(12, 0).full_radius);
+        assert!(launcher(12, 20).radius_to < launcher(12, 2).radius_to);
+    }
+
+    #[test]
+    fn search_and_filters_resize_the_sphere() {
+        let mut l = launcher(12, 20);
+        let crowded = l.radius_to;
+        assert!(crowded < l.full_radius);
+
+        // A search no window matches gives the sphere its full size back.
+        l.query = "app".into();
+        l.relayout();
+        assert_eq!(l.radius_to, l.full_radius);
+
+        // One match: nearly full.
+        l.query = "win 19".into();
+        l.relayout();
+        assert_eq!(l.windows.iter().filter(|c| c.visible).count(), 1);
+        assert!(l.radius_to > crowded && l.radius_to < l.full_radius);
+        cards_clear_the_sphere(&l);
+
+        l.query.clear();
+        l.relayout();
+        assert_eq!(l.radius_to, crowded);
+
+        // Pinned only: no windows, full size.
+        l.filter = Filter::Pinned;
+        l.relayout();
+        assert_eq!(l.radius_to, l.full_radius);
+        assert!(l.sphere_visible());
+
+        l.filter = Filter::Windows;
+        l.relayout();
+        assert!(!l.sphere_visible());
+        l.filter = Filter::All;
+        l.relayout();
+        assert_eq!(l.radius_to, crowded);
+        cards_clear_the_sphere(&l);
+    }
+
+    #[test]
+    fn pins_only_get_the_full_sphere() {
+        let l = launcher(12, 0);
+        assert!(l.sphere_visible());
+        assert_eq!(l.radius_to, l.full_radius);
+        assert_eq!(l.icon_base(l.radius_to), l.full_icon);
+    }
+
+    #[test]
+    fn resizing_springs_without_overshooting_the_bitmap() {
+        let mut l = launcher(12, 20);
+        l.query = "app".into();
+        l.relayout();
+        let mut last = l.radius.pos;
+        for _ in 0..120 {
+            l.radius.step(l.radius_to, 1.0 / 120.0, RADIUS_FREQ, 1.0);
+            l.radius.settle(l.radius_to, 0.05);
+            assert!(l.radius.pos >= last - 1e-3 && l.radius.pos <= l.full_radius + 1e-3);
+            last = l.radius.pos;
+        }
+        assert_eq!(l.radius.pos, l.full_radius, "settles within a second");
+        let half = sphere_half(l.full_radius, l.full_icon, l.scale);
+        assert!(half <= l.sphere_box.width() as f32 / 2.0 + 1.0, "bitmap fits the full sphere");
+    }
+
+    #[test]
+    fn pressing_a_window_over_the_sphere_never_drags_it() {
+        let mut l = launcher(12, 3);
+        let (cx, cy) = (l.center.0 as i32, l.center.1 as i32);
+        assert!(l.grabs_sphere(cx, cy), "the bare sphere grabs");
+        // A card drawn (or last shown) right over the sphere's middle.
+        let over = RectF { x: l.center.0 - 150.0, y: l.center.1 - 100.0, w: 300.0, h: 200.0 };
+        l.windows[0].motion = SpringRect::new(over);
+        assert!(!l.grabs_sphere(cx, cy));
+        // Its live preview was last shown there although the card has moved on.
+        l.windows[0].motion = SpringRect::new(RectF { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
+        l.windows[0].pushed = Some((over.to_rect(), 255, true));
+        assert!(!l.grabs_sphere(cx, cy));
+        l.windows[0].pushed = None;
+        l.windows[0].focus_pushed = Some((over.to_rect(), 255));
+        assert!(!l.grabs_sphere(cx, cy));
+        // A hidden card doesn't block.
+        l.windows[0].visible = false;
+        assert!(l.grabs_sphere(cx, cy));
+        // Off the sphere never grabs.
+        assert!(!l.grabs_sphere(2, 2));
     }
 }

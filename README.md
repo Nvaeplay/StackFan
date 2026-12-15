@@ -1,22 +1,30 @@
 # StackFan
 
-Draw a quick circle with the mouse over a window and the windows stacked beneath
+Circle the mouse twice over a window and the windows stacked beneath
 it fan out as live previews. Click one and it comes to the front, taking the size
 and position of the window you circled. Built for FancyZones layouts, where
 several windows share one zone.
 
 ## Using it
 
-- **Open the fan:** move the mouse in one quick clockwise loop (about 0.9 of a
-  turn or more, under a second, roughly 30-1600 px across) over a window. No
-  buttons held. The fan only shows windows beneath the window under the loop's
-  center that overlap it by at least half.
+StackFan has three built-in gestures: two clockwise loops open the fan, a
+left-right shake closes it, and three counter-clockwise loops turn the fan
+gesture off or on. Each can be switched off in Gesture Studio; their actions
+are fixed. Everything else, the launcher included, is a gesture you record.
+
+- **Open the fan:** move the mouse in two quick clockwise loops in a row (each
+  about 0.9 of a turn or more, under a second, roughly 30-1600 px across, at
+  most 1.2 seconds apart) over a window. No buttons held. One loop alone does
+  nothing, so it isn't confused with a recorded loop-shaped gesture; a
+  counter-clockwise loop or a click starts the count over. The fan only shows
+  windows beneath the window under the second loop's center that overlap it by
+  at least half.
 - **Turn the fan gesture off/on:** circle counter-clockwise three times in a row,
   without stopping (at most 1.2 seconds between loops). A short note near the
   cursor says "Fan gesture off" or "on"; while off, clockwise loops do nothing.
-  After a toggle, counter-clockwise loops are ignored until you've stopped
-  circling for 2 seconds, so one long circling motion can't flip it straight
-  back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
+  After a toggle, counter-clockwise loops are ignored until you pause circling
+  for just over half a second, so one long circling motion can't flip it
+  straight back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
   ("Fan gesture"). It starts on each time StackFan starts.
 - **Pick a window:** hover to lift a card and see its title; click it.
 - **Close a window:** grab a card and flick it away (or drag it well off its
@@ -25,13 +33,28 @@ several windows share one zone.
   short drag just snaps the card back. Thresholds are at the top of `src/fan.rs`.
 - **Cancel:** shake the mouse left-right (4 quick, level strokes of 40 px or
   more within about a second), Esc, right-click, or click outside the cards.
-- **Launcher:** shake the mouse up and down (strokes of 40 px or more) for over
-  half a second. The monitor fills with everything on the taskbar:
+- **Launcher:** record a gesture for it (action "Open the launcher", in the
+  StackFan group); it has no built-in gesture. The monitor fills with
+  everything on the taskbar:
   - the pinned apps as glossy glass icons on a sphere in the middle. Drag to
     spin it (it keeps spinning when let go); it turns slowly on its own and
-    stops under the cursor. A pill under an icon means the app is running;
-  - every open window as a live preview, floating around the sphere. They fly
-    out from where the windows really are.
+    stops under the cursor. A pill under an icon means the app is running.
+    The sphere is sized for the number of pinned apps, and shrinks a little
+    to make room when many windows are shown (never so far that icons get
+    hard to read). Searching or filtering springs it to the size for what's
+    left, so with only pinned apps showing it's at full size;
+  - every open window as a live preview, in a compact ring hugging the sphere.
+    Few windows get big cards beside it; more windows get smaller cards and
+    extra rings (on a crowded portrait monitor, rows beside the sphere). They
+    spring out from where the windows really are, then hold still: no idle
+    floating or drifting. Rest the cursor on one and it grows toward the
+    sphere, in front of it, big enough to read; move off and it shrinks back
+    to its own spot. The other cards don't move. A minimized window shows as
+    it last looked: Windows' live preview of one is only its title bar, so
+    StackFan keeps a small picture of each window while it's on screen (the
+    one in front every few seconds, and a window the moment its minimize
+    button is pressed). A window minimized before StackFan saw it shows its
+    app icon instead.
 
   Hover for the name; click to switch (or start a pinned app); Shift+click or
   middle-click starts a new instance. Just type to search: Enter picks the
@@ -51,7 +74,8 @@ several windows share one zone.
     monitors, show desktop, last app, swap two windows), system (Start,
     search, settings, Explorer, Run, clipboard, emoji, screenshot,
     notifications, quick settings, Task Manager, lock), media, browsing and
-    editing, StackFan's own features, or any key combination you press.
+    editing, StackFan's own features (quick note, the launcher, open the fan,
+    fan gesture on/off), or any key combination you press.
     Button 4 is only taken over while the recorder is open.
   - **Use:** just draw it, anywhere, no button: a quick stroke that stops is
     compared with your recordings, and the closest one runs if it's close
@@ -61,7 +85,8 @@ several windows share one zone.
     gestures, each with its similarity score, a bar, and a mark at the score
     it needs. It says what ran, or why nothing did (closest match and its
     score, or the cooldown).
-  - **Gesture Studio** (tray icon > Gesture Studio…): every gesture with a
+  - **Gesture Studio** (tray icon > Gesture Studio…): an on/off switch for
+    each built-in gesture, then every recorded gesture with a
     preview of its shape (dot at the start, arrow at the end), its samples,
     size and the score it needs; switch it on or off, set its sensitivity,
     change its action, re-record it, or delete it. Settings: the record button
@@ -119,20 +144,38 @@ several windows share one zone.
 
 | Piece | API |
 |---|---|
-| Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan is open |
+| Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan or launcher is open; each built-in gesture checks its switch in `settings.txt` (`builtin.*`) |
 | Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
+| Launcher | Five layered topmost windows: backdrop (takes all input), window previews, icon sphere, focus (a second DWM thumbnail of the grown preview, so it shows in front of the sphere), hover ring and tooltip |
+| Minimized windows | `PrintWindow` on a worker thread (`src/snapshots.rs`), scaled down to card size; skipped for hung and full-screen windows |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 
 DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards
 would need Windows.Graphics.Capture plus Direct2D rendering.
+
+What the GPU does in the launcher: DWM scales and composites every live
+preview (including the grown one) and all five layers; no window's pixels are
+captured. What the CPU does: the sphere's icons are blended in software into
+one bitmap per frame that DWM then composites, and the search line, bar,
+tooltip and minimized windows' tiles are drawn with GDI. To keep that down, the
+sphere is only redrawn when its picture changes (it still redraws every frame
+while it spins or resizes, and never while it's hidden), a thumbnail's place is
+only sent to DWM when it changed, and the layers' opacity is only set while
+they fade in.
+The close log line counts frames, sphere redraws and thumbnail updates. Moving
+the sphere to the GPU would mean Direct2D/DirectComposition through COM, which
+the `windows-sys` bindings this project uses don't cover; not done.
 
 ## Tuning
 
 - Gesture thresholds: `Config::default()` (circle) and `ShakeConfig::default()` (shake) in `src/gesture.rs`.
 - Timing, dimming, hover lift: constants at the top of `src/fan.rs`.
 - Fan shape: `fan_layout` and `FAN_STEP` in `src/geom.rs`.
+- Launcher ring and focus: `ring_layout` and `focus_rect` in `src/geom.rs`;
+  card sizes, sphere size, focus size and delay, and spring constants at the
+  top of `src/launcher.rs`.
 - Which windows count as beneath: `MIN_OVERLAP` in `src/stack.rs`.
 
 ## Build, test, deploy
