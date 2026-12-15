@@ -193,6 +193,59 @@ impl CircleDetector {
     }
 }
 
+/// Counts loops toward a deliberate trigger: `loops` loops in a row, each
+/// detected within `max_gap_ms` of the one before. After it fires, loops are
+/// ignored until the cursor has stopped circling for `cooldown_ms`, so circling
+/// on can't fire it a second time.
+pub struct LoopCounter {
+    loops: u32,
+    max_gap_ms: u32,
+    cooldown_ms: u32,
+    count: u32,
+    last: Option<u32>,
+    cooldown_until: Option<u32>,
+}
+
+impl LoopCounter {
+    pub fn new(loops: u32, max_gap_ms: u32, cooldown_ms: u32) -> Self {
+        LoopCounter { loops, max_gap_ms, cooldown_ms, count: 0, last: None, cooldown_until: None }
+    }
+
+    /// Forgets loops counted so far. A running cooldown keeps going.
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.last = None;
+    }
+
+    /// Loops counted toward the next trigger.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Records one loop at tick `t` (may wrap). True when this loop completes the run.
+    pub fn push(&mut self, t: u32) -> bool {
+        if let Some(until) = self.cooldown_until {
+            if (t.wrapping_sub(until) as i32) < 0 {
+                // Still circling: the cooldown starts over.
+                self.cooldown_until = Some(t.wrapping_add(self.cooldown_ms));
+                return false;
+            }
+            self.cooldown_until = None;
+        }
+        if self.last.is_some_and(|last| t.wrapping_sub(last) > self.max_gap_ms) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(t);
+        if self.count < self.loops {
+            return false;
+        }
+        self.reset();
+        self.cooldown_until = Some(t.wrapping_add(self.cooldown_ms));
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ShakeConfig {
     /// Shake up and down instead of left and right. The fields below say
@@ -590,6 +643,63 @@ mod tests {
             hits += d.push(x as i32, y as i32, t).is_some() as i32;
         }
         assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn loop_counter_needs_loops_in_a_row() {
+        let mut c = LoopCounter::new(3, 1200, 2000);
+        assert!(!c.push(1000));
+        assert!(!c.push(1600));
+        assert!(c.push(2200));
+    }
+
+    #[test]
+    fn loop_counter_restarts_after_a_gap() {
+        let mut c = LoopCounter::new(3, 1200, 2000);
+        assert!(!c.push(1000));
+        assert!(!c.push(1600));
+        assert!(!c.push(3000), "gap of 1400 ms should restart the count");
+        assert_eq!(c.count(), 1);
+        assert!(!c.push(3500));
+        assert!(c.push(4000));
+    }
+
+    #[test]
+    fn loop_counter_reset_forgets_loops() {
+        let mut c = LoopCounter::new(3, 1200, 2000);
+        c.push(1000);
+        c.push(1500);
+        c.reset();
+        assert!(!c.push(2000));
+        assert_eq!(c.count(), 1);
+    }
+
+    #[test]
+    fn loop_counter_ignores_circling_on_after_firing() {
+        let mut c = LoopCounter::new(3, 1200, 2000);
+        let mut fired = 0;
+        // Ten seconds of non-stop loops, one every 500 ms.
+        for i in 0..20 {
+            fired += c.push(1000 + i * 500) as u32;
+        }
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn loop_counter_counts_again_after_a_pause() {
+        let mut c = LoopCounter::new(3, 1200, 2000);
+        assert!([1000, 1500, 2000].into_iter().map(|t| c.push(t)).last().unwrap());
+        // 2.5 s without loops ends the cooldown.
+        assert!(!c.push(4500));
+        assert!(!c.push(5000));
+        assert!(c.push(5500));
+    }
+
+    #[test]
+    fn loop_counter_handles_tick_wrap() {
+        let mut c = LoopCounter::new(2, 1200, 2000);
+        assert!(!c.push(u32::MAX - 200));
+        assert!(c.push(300));
     }
 
     #[test]

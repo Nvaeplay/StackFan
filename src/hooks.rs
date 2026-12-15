@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     XBUTTON2,
 };
 
-use crate::gesture::{CircleDetector, Config, ShakeConfig, ShakeDetector};
+use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Mode, Trigger};
 use crate::{
@@ -73,9 +73,14 @@ struct Armed {
     last_move: u32,
 }
 
-/// Counter-clockwise loops this soon after a toggle are ignored, so circling a
-/// second time doesn't flip it straight back.
-const TOGGLE_LOCKOUT_MS: u32 = 1000;
+/// Counter-clockwise loops in a row that toggle the fan gesture, so a stray
+/// loop while pointing doesn't.
+const TOGGLE_LOOP_COUNT: u32 = 3;
+/// Longest wait between two of those loops before the count starts over.
+const TOGGLE_LOOP_GAP_MS: u32 = 1200;
+/// After a toggle, loops are ignored until the cursor has stopped circling
+/// this long, so circling on doesn't flip it straight back.
+const TOGGLE_COOLDOWN_MS: u32 = 2000;
 /// Movement while holding the button that makes its release end the drawing
 /// (less, and the press counts as a click).
 const HOLD_MIN_MOVE: f32 = 30.0;
@@ -99,7 +104,8 @@ thread_local! {
     /// Fan state seen on the previous move, to start each mode with fresh detectors.
     static WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static LAST_REJECT_LOG: Cell<u32> = const { Cell::new(0) };
-    static LAST_TOGGLE: Cell<Option<u32>> = const { Cell::new(None) };
+    static TOGGLE_LOOPS: RefCell<LoopCounter> =
+        RefCell::new(LoopCounter::new(TOGGLE_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, TOGGLE_COOLDOWN_MS));
     /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
     static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     /// Cuts ordinary movement into strokes, matched against recorded gestures.
@@ -406,6 +412,7 @@ fn reset_detectors() {
     DETECTOR.with_borrow_mut(|d| d.reset());
     SHAKE.with_borrow_mut(|d| d.reset());
     VSHAKE.with_borrow_mut(|d| d.reset());
+    TOGGLE_LOOPS.with_borrow_mut(|l| l.reset());
 }
 
 pub(crate) fn any_button_down() -> bool {
@@ -461,12 +468,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     log!("circle at ({}, {}) r={} clockwise={}", c.cx, c.cy, c.radius, c.clockwise);
                     let (wp, lp) = (info.pt.x as isize as WPARAM, info.pt.y as isize);
                     if c.clockwise {
+                        TOGGLE_LOOPS.with_borrow_mut(|l| l.reset());
                         if fan_gesture_on() {
                             post(WM_APP_GESTURE, c.cx as isize as WPARAM, c.cy as isize);
                         }
-                    } else if LAST_TOGGLE.get().is_none_or(|t| info.time.wrapping_sub(t) >= TOGGLE_LOCKOUT_MS) {
-                        LAST_TOGGLE.set(Some(info.time));
-                        post(WM_APP_TOGGLE_FAN, wp, lp);
+                    } else {
+                        let (fire, count) = TOGGLE_LOOPS.with_borrow_mut(|l| (l.push(info.time), l.count()));
+                        if fire {
+                            post(WM_APP_TOGGLE_FAN, wp, lp);
+                        } else if count > 0 {
+                            log!("toggle loop {count} of {TOGGLE_LOOP_COUNT}");
+                        }
                     }
                 }
             }

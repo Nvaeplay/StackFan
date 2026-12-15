@@ -11,10 +11,12 @@ several windows share one zone.
   turn or more, under a second, roughly 30-1600 px across) over a window. No
   buttons held. The fan only shows windows beneath the window under the loop's
   center that overlap it by at least half.
-- **Turn the fan gesture off/on:** draw the same loop counter-clockwise. A short
-  note near the cursor says "Fan gesture off" or "on"; while off, clockwise loops
-  do nothing. Another counter-clockwise loop within a second is ignored, so one
-  long circling motion can't flip it straight back. Also in the tray menu
+- **Turn the fan gesture off/on:** circle counter-clockwise three times in a row,
+  without stopping (at most 1.2 seconds between loops). A short note near the
+  cursor says "Fan gesture off" or "on"; while off, clockwise loops do nothing.
+  After a toggle, counter-clockwise loops are ignored until you've stopped
+  circling for 2 seconds, so one long circling motion can't flip it straight
+  back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
   ("Fan gesture"). It starts on each time StackFan starts.
 - **Pick a window:** hover to lift a card and see its title; click it.
 - **Close a window:** grab a card and flick it away (or drag it well off its
