@@ -1,15 +1,15 @@
 //! StackFan: mouse-driven desktop tools.
 //!
-//! - Draw a circle over a window to fan out the windows stacked beneath it;
-//!   click one to bring it forward in that window's place. A counter-clockwise
-//!   circle turns this gesture off or back on.
+//! - Circle twice over a window to fan out the windows stacked beneath it;
+//!   click one to bring it forward in that window's place. Three
+//!   counter-clockwise circles turn this gesture off or back on.
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
 //!   its bottom-right corner for a quick note on the current desktop.
 //! - Record your own mouse gestures (tray menu) and give them an action, such
 //!   as switching virtual desktops or swapping two windows; then draw one
 //!   anywhere, no button needed.
-//! - Shake the mouse up and down for half a second to pop out every taskbar app
-//!   as a grid of icons.
+//! - The launcher pops out every taskbar app as live previews and a sphere of
+//!   icons. Record a gesture for it in Gesture Studio.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -66,9 +66,6 @@ pub const WM_APP_TASK_VIEW: u32 = WM_APP + 4;
 pub const WM_APP_TOGGLE_FAN: u32 = WM_APP + 5;
 /// Posted by the hook thread: the bottom-right hot corner was pushed; open a quick note.
 pub const WM_APP_STICKY_NOTE: u32 = WM_APP + 6;
-/// Posted by the hook thread: an up-and-down shake at cursor (wparam, lparam)
-/// pops out the taskbar launcher.
-pub const WM_APP_LAUNCHER: u32 = WM_APP + 7;
 /// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
 /// launcher is open.
 pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
@@ -228,7 +225,6 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             fan::cancel();
             launcher::cancel();
         }
-        WM_APP_LAUNCHER => launcher::open_at(wparam as isize as i32, lparam as i32),
         WM_APP_WARM => launcher::warm(),
         WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
         WM_APP_GESTURE_DONE => {

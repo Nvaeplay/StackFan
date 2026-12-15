@@ -282,13 +282,6 @@ impl Default for ShakeConfig {
     }
 }
 
-impl ShakeConfig {
-    /// Up-and-down shaking kept up for more than half a second.
-    pub fn vertical() -> Self {
-        ShakeConfig { vertical: true, min_strokes: 3, window_ms: 1200, min_duration_ms: 500, ..Self::default() }
-    }
-}
-
 /// One horizontal stroke in progress: from `start` to the furthest point so far.
 #[derive(Clone, Copy, Debug)]
 struct Stroke {
@@ -573,7 +566,9 @@ mod tests {
 
     /// Time of the first vertical-shake detection, if any.
     fn vertical_hit(samples: Vec<(i32, i32, u32)>) -> Option<u32> {
-        let mut d = ShakeDetector::new(ShakeConfig::vertical());
+        // Up-and-down shaking kept up for more than half a second.
+        let cfg = ShakeConfig { vertical: true, min_strokes: 3, window_ms: 1200, min_duration_ms: 500, ..ShakeConfig::default() };
+        let mut d = ShakeDetector::new(cfg);
         samples.into_iter().find(|&(x, y, t)| d.push(x, y, t)).map(|(_, _, t)| t)
     }
 
@@ -693,6 +688,25 @@ mod tests {
         assert!(!c.push(4500));
         assert!(!c.push(5000));
         assert!(c.push(5500));
+    }
+
+    /// As logged: bursts of quick loops (one every 250 ms) with 750 ms pauses
+    /// between them. Each burst toggles once; the pause ends the cooldown.
+    #[test]
+    fn loop_counter_toggles_once_per_burst() {
+        let mut c = LoopCounter::new(3, 1200, 600);
+        let mut fired = Vec::new();
+        let mut t = 1000;
+        for burst in 0..3 {
+            for _ in 0..5 {
+                if c.push(t) {
+                    fired.push(burst);
+                }
+                t += 250;
+            }
+            t += 750 - 250;
+        }
+        assert_eq!(fired, [0, 1, 2]);
     }
 
     #[test]

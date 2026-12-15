@@ -36,6 +36,57 @@ pub struct Settings {
     pub cooldown_ms: u32,
     /// Show the trail and match panel when a gesture runs or nearly matches.
     pub hud: bool,
+    /// The built-in gestures, each on or off. Their actions are fixed.
+    pub builtin: [bool; Builtin::ALL.len()],
+}
+
+/// The gestures StackFan always knows, apart from recorded ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// Two clockwise loops in a row open the fan.
+    OpenLoop,
+    /// A left-right shake closes the fan or the launcher.
+    CloseShake,
+    /// Three counter-clockwise loops turn the fan gesture on or off.
+    ToggleLoops,
+}
+
+impl Builtin {
+    pub const ALL: [Builtin; 3] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Builtin::OpenLoop => "Open the fan",
+            Builtin::CloseShake => "Close",
+            Builtin::ToggleLoops => "Fan gesture on/off",
+        }
+    }
+
+    pub fn how(self) -> &'static str {
+        match self {
+            Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
+            Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
+            Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Builtin::OpenLoop => "open-loop",
+            Builtin::CloseShake => "close-shake",
+            Builtin::ToggleLoops => "toggle-loops",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl Settings {
+    pub fn builtin_on(&self, b: Builtin) -> bool {
+        self.builtin[b.index()]
+    }
 }
 
 pub const TOLERANCE_RANGE: (f32, f32) = (0.6, 1.8);
@@ -44,7 +95,15 @@ pub const COOLDOWN_RANGE: (u32, u32) = (0, 1500);
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { trigger: Trigger::Button4, mode: Mode::Both, tolerance: 1.0, pause_ms: 160, cooldown_ms: 400, hud: true }
+        Settings {
+            trigger: Trigger::Button4,
+            mode: Mode::Both,
+            tolerance: 1.0,
+            pause_ms: 160,
+            cooldown_ms: 400,
+            hud: true,
+            builtin: [true; Builtin::ALL.len()],
+        }
     }
 }
 
@@ -118,7 +177,7 @@ pub fn path() -> std::path::PathBuf {
 }
 
 fn format(s: &Settings) -> String {
-    format!(
+    let mut out = format!(
         "# StackFan settings. Change them in the tray menu > Gesture Studio.\n\
          gesture.trigger = {}\ngesture.mode = {}\ngesture.tolerance = {:.2}\n\
          gesture.pause_ms = {}\ngesture.cooldown_ms = {}\ngesture.hud = {}\n",
@@ -128,7 +187,12 @@ fn format(s: &Settings) -> String {
         s.pause_ms,
         s.cooldown_ms,
         s.hud
-    )
+    );
+    for b in Builtin::ALL {
+        out.push_str(&format!("builtin.{} = {}
+", b.id(), s.builtin_on(b)));
+    }
+    out
 }
 
 fn parse(text: &str) -> Settings {
@@ -147,7 +211,11 @@ fn parse(text: &str) -> Settings {
                 s.cooldown_ms = v.parse().unwrap_or(s.cooldown_ms).clamp(COOLDOWN_RANGE.0, COOLDOWN_RANGE.1)
             }
             "gesture.hud" => s.hud = v != "false",
-            _ => {}
+            _ => {
+                if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
+                    s.builtin[b.index()] = v != "false";
+                }
+            }
         }
     }
     s
@@ -159,8 +227,23 @@ mod tests {
 
     #[test]
     fn settings_read_back_the_same() {
-        let s = Settings { trigger: Trigger::Middle, mode: Mode::Hold, tolerance: 1.25, pause_ms: 220, cooldown_ms: 0, hud: false };
+        let s = Settings {
+            trigger: Trigger::Middle,
+            mode: Mode::Hold,
+            tolerance: 1.25,
+            pause_ms: 220,
+            cooldown_ms: 0,
+            hud: false,
+            builtin: [true, false, true],
+        };
         assert_eq!(parse(&format(&s)), s);
+    }
+
+    #[test]
+    fn built_in_gestures_default_to_on() {
+        let s = parse("gesture.hud = true
+");
+        assert!(Builtin::ALL.into_iter().all(|b| s.builtin_on(b)));
     }
 
     #[test]
