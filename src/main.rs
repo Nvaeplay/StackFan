@@ -29,6 +29,7 @@ mod recognizer;
 mod recorder;
 mod settings;
 mod shell;
+mod snapshots;
 mod sphere;
 mod stack;
 mod sticky;
@@ -169,6 +170,7 @@ fn main() {
         osd::init(hinst);
         tray::add(control);
         hooks::start(control);
+        snapshots::start();
         log!("started");
         PostMessageW(control, WM_APP_WARM, 0, 0);
 

@@ -49,7 +49,12 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     spring out from where the windows really are, then hold still: no idle
     floating or drifting. Rest the cursor on one and it grows toward the
     sphere, in front of it, big enough to read; move off and it shrinks back
-    to its own spot. The other cards don't move.
+    to its own spot. The other cards don't move. A minimized window shows as
+    it last looked: Windows' live preview of one is only its title bar, so
+    StackFan keeps a small picture of each window while it's on screen (the
+    one in front every few seconds, and a window the moment its minimize
+    button is pressed). A window minimized before StackFan saw it shows its
+    app icon instead.
 
   Hover for the name; click to switch (or start a pinned app); Shift+click or
   middle-click starts a new instance. Just type to search: Enter picks the
@@ -144,6 +149,7 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
 | Launcher | Five layered topmost windows: backdrop (takes all input), window previews, icon sphere, focus (a second DWM thumbnail of the grown preview, so it shows in front of the sphere), hover ring and tooltip |
+| Minimized windows | `PrintWindow` on a worker thread (`src/snapshots.rs`), scaled down to card size; skipped for hung and full-screen windows |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 
 DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards

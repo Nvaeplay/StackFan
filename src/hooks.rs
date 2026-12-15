@@ -522,7 +522,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 }
                 return 1;
             }
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            m @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) => {
+                if m == WM_LBUTTONDOWN {
+                    crate::snapshots::on_left_down(x, y);
+                }
                 reset_detectors();
                 STROKES.with_borrow_mut(|s| s.reset());
                 if ARMED.with_borrow_mut(|a| a.take()).is_some() {

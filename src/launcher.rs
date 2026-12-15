@@ -44,6 +44,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -56,10 +57,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HDC, HFONT, HGDIOBJ,
+    DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
     InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MoveToEx, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
-    SetDIBitsToDevice, SetTextColor, SetViewportOrgEx, TRANSPARENT,
+    SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode, SetTextColor, SetViewportOrgEx, StretchDIBits, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -79,6 +80,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::corner::{key, send_keys};
 use crate::geom::{self, Rect, RectF, Spring, SpringRect};
 use crate::glass::{self, Mips, Pixels};
+use crate::snapshots::{self, Snapshot};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
@@ -168,8 +170,10 @@ enum Pick {
 /// An open window, in the ring around the sphere.
 struct WinCard {
     hwnd: HWND,
-    /// DWM thumbnail; 0 for minimized windows, which get a glass icon tile.
+    /// DWM thumbnail; 0 for minimized windows, which show their last
+    /// snapshot, or a glass icon tile without one.
     thumb: isize,
+    snapshot: Option<Arc<Snapshot>>,
     src: RECT,
     title: String,
     subtitle: String,
@@ -541,6 +545,7 @@ pub fn open_at(x: i32, y: i32) {
         if frame.is_some() && unsafe { DwmRegisterThumbnail(layers.windows, hwnd, &mut thumb) } != 0 {
             thumb = 0;
         }
+        let snapshot = if thumb == 0 { snapshots::get(hwnd) } else { None };
         let title = win::title(hwnd);
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
         let subtitle = if minimized { format!("{subtitle} · minimized") } else { subtitle };
@@ -557,7 +562,11 @@ pub fn open_at(x: i32, y: i32) {
             icon: if thumb == 0 { app_icon(app) } else { None },
             title,
             subtitle,
-            aspect: frame.map_or(1.0, |f| (f.width() as f32 / f.height() as f32).clamp(0.5, 2.6)),
+            aspect: frame
+                .map(|f| (f.width(), f.height()))
+                .or(snapshot.as_ref().map(|s| (s.w, s.h)))
+                .map_or(1.0, |(w, h)| (w as f32 / h as f32).clamp(0.5, 2.6)),
+            snapshot,
             slot: home,
             motion: SpringRect::new(home),
             visible: true,
@@ -566,6 +575,12 @@ pub fn open_at(x: i32, y: i32) {
             pushed: None,
             focus_pushed: None,
         });
+    }
+
+    let minimized = windows.iter().filter(|c| c.thumb == 0).count();
+    if minimized > 0 {
+        let pictured = windows.iter().filter(|c| c.snapshot.is_some()).count();
+        log!("launcher: {minimized} minimized window(s), {pictured} shown from a snapshot");
     }
 
     let pinned: Vec<usize> = (0..apps.len()).filter(|&i| apps[i].pinned).collect();
@@ -1502,6 +1517,10 @@ impl Launcher {
     /// An opaque glass tile for a minimized window, rendered once per size.
     unsafe fn paint_tile(&self, hdc: HDC, i: usize, r: Rect) {
         let (w, h) = (r.width().max(1), r.height().max(1));
+        if let Some(s) = &self.windows[i].snapshot {
+            unsafe { stretch(hdc, r, s) };
+            return;
+        }
         let mut tiles = self.tiles.borrow_mut();
         let px = tiles.entry((i, w, h)).or_insert_with(|| {
             let style = glass::Style {
@@ -1680,6 +1699,40 @@ unsafe fn text(hdc: HDC, font: HFONT, color: COLORREF, s: &str, r: Rect, align: 
 }
 
 /// Copies opaque top-down BGRA pixels to the DC.
+/// Draws a snapshot scaled into `r`.
+unsafe fn stretch(hdc: HDC, r: Rect, s: &Snapshot) {
+    let mut bmi: BITMAPINFO = unsafe { zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: s.w,
+        biHeight: -s.h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..unsafe { zeroed() }
+    };
+    unsafe {
+        let old = SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, null_mut());
+        StretchDIBits(
+            hdc,
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+            0,
+            0,
+            s.w,
+            s.h,
+            s.data.as_ptr() as *const c_void,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        SetStretchBltMode(hdc, old as _);
+    }
+}
+
 unsafe fn blit(hdc: HDC, x: i32, y: i32, w: i32, h: i32, px: &[u8]) {
     let mut bmi: BITMAPINFO = unsafe { zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
@@ -2004,6 +2057,7 @@ mod tests {
                     haystack: format!("win {n}"),
                     icon: None,
                     aspect: 1.6,
+                    snapshot: None,
                     slot: home,
                     motion: SpringRect::new(home),
                     visible: true,
