@@ -942,9 +942,20 @@ pub(crate) enum Progress {
     Done(Opened),
 }
 
-/// Compares the windows before the open with the windows now. `want` is the
-/// folder to wait for (None: take the new window as it is).
-pub(crate) fn assess(before: &[Frame], now: &[Frame], want: Option<&str>) -> Progress {
+/// What the new window must show before it counts as the one opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Want<'a> {
+    /// Anything: managers that don't report their windows' folders.
+    Any,
+    /// This folder (Explorer opened on a folder).
+    Folder(&'a str),
+    /// No filesystem folder (Explorer's default window opens on Home or This
+    /// PC). A new frame already showing a folder is more likely the user's.
+    NoFolder,
+}
+
+/// Compares the windows before the open with the windows now.
+pub(crate) fn assess(before: &[Frame], now: &[Frame], want: Want) -> Progress {
     let new: Vec<&Frame> = now.iter().filter(|f| f.shown && !before.iter().any(|b| b.id == f.id)).collect();
     match new.as_slice() {
         [] => {
@@ -955,12 +966,13 @@ pub(crate) fn assess(before: &[Frame], now: &[Frame], want: Option<&str>) -> Pro
             }
         }
         [f] => match want {
-            None => Progress::Done(Opened::Window { window: f.id, same_folder: false }),
+            Want::Any => Progress::Done(Opened::Window { window: f.id, same_folder: false }),
+            Want::NoFolder if f.folder.is_none() => Progress::Done(Opened::Window { window: f.id, same_folder: false }),
             // A new window can show up before it has navigated; wait for its folder.
-            Some(w) if f.folder.as_deref().is_some_and(|got| same_path(got, w)) => {
+            Want::Folder(w) if f.folder.as_deref().is_some_and(|got| same_path(got, w)) => {
                 Progress::Done(Opened::Window { window: f.id, same_folder: true })
             }
-            Some(_) => Progress::Waiting,
+            _ => Progress::Waiting,
         },
         _ => Progress::Done(Opened::Ambiguous),
     }
@@ -988,14 +1000,22 @@ pub(crate) trait Shell {
 /// What one open asks for.
 pub(crate) struct Plan<'a> {
     pub launch: Launch,
-    /// The folder the new window must show before it counts as ours. Only
-    /// Explorer reports its windows' folders; others leave this None.
-    pub verify: Option<&'a str>,
+    /// What the new window must show before it counts as ours. Only Explorer
+    /// reports its windows' folders; others take `Want::Any`.
+    pub verify: Want<'a>,
     /// The folder was put on the command line.
     pub same_folder: bool,
     /// The manager turns a launch into a tab when one of its windows is open
     /// (Files), so it may only be launched with none open.
     pub only_if_none_open: bool,
+}
+
+pub(crate) fn want_for(provider: Provider, folder: Option<&str>) -> Want<'_> {
+    match (provider, folder) {
+        (Provider::Explorer, Some(f)) => Want::Folder(f),
+        (Provider::Explorer, None) => Want::NoFolder,
+        _ => Want::Any,
+    }
 }
 
 /// Opens a window and waits for it: look, launch, then look again every POLL
@@ -1103,7 +1123,7 @@ fn open_now(source: HWND, provider: Provider, cancel: &AtomicBool) -> Opened {
     let Some(launch) = launch_command(provider, folder.as_deref(), &exe) else { return Opened::Unsupported };
     let plan = Plan {
         launch,
-        verify: if provider == Provider::Explorer { folder.as_deref() } else { None },
+        verify: want_for(provider, folder.as_deref()),
         same_folder: folder.is_some(),
         only_if_none_open: provider == Provider::Files,
     };
@@ -1406,40 +1426,50 @@ mod tests {
     fn assess_finds_the_one_new_frame() {
         let before = [frame(1, 1, Some("X:\\a"))];
         let now = [frame(1, 1, Some("X:\\a")), frame(2, 1, None)];
-        assert_eq!(assess(&before, &now, None), Progress::Done(Opened::Window { window: id(2), same_folder: false }));
+        assert_eq!(assess(&before, &now, Want::Any), Progress::Done(Opened::Window { window: id(2), same_folder: false }));
         // Single-instance managers open the new window in their old process.
         let forwarded = [frame(1, 0, None), Frame { id: WindowId { hwnd: 7 as HWND, ..id(1) }, ..frame(1, 0, None) }];
-        assert_eq!(assess(&[frame(1, 0, None)], &forwarded, None), Progress::Done(Opened::Window { window: forwarded[1].id, same_folder: false }));
+        assert_eq!(assess(&[frame(1, 0, None)], &forwarded, Want::Any), Progress::Done(Opened::Window { window: forwarded[1].id, same_folder: false }));
     }
 
     #[test]
     fn assess_waits_for_the_new_frame_to_navigate() {
         let before = [frame(1, 1, Some("X:\\a"))];
         let loading = [frame(1, 1, Some("X:\\a")), frame(2, 1, None)];
-        assert_eq!(assess(&before, &loading, Some("X:\\a")), Progress::Waiting);
+        assert_eq!(assess(&before, &loading, Want::Folder("X:\\a")), Progress::Waiting);
         let there = [frame(1, 1, Some("X:\\a")), frame(2, 1, Some("x:\\A\\"))];
-        assert_eq!(assess(&before, &there, Some("X:\\a")), Progress::Done(Opened::Window { window: id(2), same_folder: true }));
+        assert_eq!(assess(&before, &there, Want::Folder("X:\\a")), Progress::Done(Opened::Window { window: id(2), same_folder: true }));
+    }
+
+    #[test]
+    fn a_default_explorer_window_showing_a_folder_is_not_taken() {
+        let before = [frame(1, 1, None)];
+        let users = [frame(1, 1, None), frame(2, 1, Some("X:\\mine"))];
+        assert_eq!(assess(&before, &users, Want::NoFolder), Progress::Waiting);
+        assert_eq!(assess_final(&before, &users), Opened::Ambiguous);
+        let home = [frame(1, 1, None), frame(2, 1, None)];
+        assert_eq!(assess(&before, &home, Want::NoFolder), Progress::Done(Opened::Window { window: id(2), same_folder: false }));
     }
 
     #[test]
     fn assess_leaves_tabs_and_crowds_alone() {
         let before = [frame(1, 1, Some("X:\\a"))];
         let tabbed = [frame(1, 2, Some("X:\\a"))];
-        assert_eq!(assess(&before, &tabbed, Some("X:\\a")), Progress::Done(Opened::Tab { frame: id(1) }));
+        assert_eq!(assess(&before, &tabbed, Want::Folder("X:\\a")), Progress::Done(Opened::Tab { frame: id(1) }));
         let two = [frame(1, 1, None), frame(2, 1, None), frame(3, 1, None)];
-        assert_eq!(assess(&before, &two, None), Progress::Done(Opened::Ambiguous));
+        assert_eq!(assess(&before, &two, Want::Any), Progress::Done(Opened::Ambiguous));
     }
 
     #[test]
     fn assess_ignores_hidden_frames_and_recycled_handles() {
         let before = [frame(1, 1, None)];
         let hidden = [frame(1, 1, None), Frame { shown: false, ..frame(2, 1, None) }];
-        assert_eq!(assess(&before, &hidden, None), Progress::Waiting);
+        assert_eq!(assess(&before, &hidden, Want::Any), Progress::Waiting);
         // Same HWND, new owner thread: a different window.
         let recycled = Frame { id: WindowId { tid: 99, ..id(1) }, ..frame(1, 1, None) };
-        assert_eq!(assess(&before, &[recycled.clone()], None), Progress::Done(Opened::Window { window: recycled.id, same_folder: false }));
+        assert_eq!(assess(&before, &[recycled.clone()], Want::Any), Progress::Done(Opened::Window { window: recycled.id, same_folder: false }));
         // A closed frame is not a change.
-        assert_eq!(assess(&before, &[], None), Progress::Waiting);
+        assert_eq!(assess(&before, &[], Want::Any), Progress::Waiting);
     }
 
     #[test]
@@ -1486,7 +1516,7 @@ mod tests {
     fn plan(provider: Provider, folder: Option<&str>) -> Plan<'_> {
         Plan {
             launch: launch_command(provider, folder, Path::new(r"X:\m.exe")).unwrap(),
-            verify: if provider == Provider::Explorer { folder } else { None },
+            verify: want_for(provider, folder),
             same_folder: folder.is_some(),
             only_if_none_open: provider == Provider::Files,
         }
