@@ -15,6 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
@@ -579,9 +580,11 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// Keys the launcher's search uses: letters, digits, space, Backspace, Enter, Esc.
+/// Keys the launcher uses: letters, digits, space, Backspace, Enter and Esc
+/// for its search, and + / - to zoom the targeted window preview.
 fn launcher_key(vk: u16) -> bool {
-    matches!(vk, 0x30..=0x39 | 0x41..=0x5A) || [VK_SPACE, VK_BACK, VK_RETURN, VK_ESCAPE].contains(&vk)
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A)
+        || [VK_SPACE, VK_BACK, VK_RETURN, VK_ESCAPE, VK_OEM_PLUS, VK_OEM_MINUS, VK_ADD, VK_SUBTRACT].contains(&vk)
 }
 
 fn is_modifier(vk: u16) -> bool {

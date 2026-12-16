@@ -25,12 +25,12 @@ mod hud;
 mod launcher;
 mod log;
 mod osd;
-#[allow(dead_code)] // Until the launcher uses it.
 mod pin_motion;
 mod previews;
 mod quicknote;
 mod recognizer;
 mod recorder;
+mod rim;
 mod settings;
 mod shell;
 mod sphere;
@@ -41,6 +41,7 @@ mod swap;
 mod taskbar;
 mod tray;
 mod win;
+mod zoom;
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};

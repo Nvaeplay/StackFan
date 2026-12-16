@@ -1,9 +1,12 @@
-//! Gesture settings, shared by the UI and the input-hook thread, saved in
-//! `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Gesture and launcher settings, shared by the UI and the input-hook thread,
+//! saved in `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Missing keys keep their defaults, so older files still load.
 
 use std::sync::Mutex;
 
 use crate::log;
+use crate::rim::Contour;
+use crate::zoom::{DEFAULT_ZOOM, ZOOM_RANGE};
 
 /// The mouse button that starts a drawing in the recorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,12 @@ pub struct Settings {
     pub hud: bool,
     /// The built-in gestures, each on or off. Their actions are fixed.
     pub builtin: [bool; Builtin::ALL.len()],
+    /// How much bigger than the restored grow a launcher preview grows when
+    /// the cursor rests on it (`launcher.zoom`, see `zoom`). Windows can be
+    /// set apart from it one by one while the launcher is open.
+    pub zoom: f32,
+    /// The glass contour around launcher previews (`launcher.contour`).
+    pub contour: Contour,
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -103,6 +112,8 @@ impl Default for Settings {
             cooldown_ms: 400,
             hud: true,
             builtin: [true; Builtin::ALL.len()],
+            zoom: DEFAULT_ZOOM,
+            contour: Contour::Slim,
         }
     }
 }
@@ -189,9 +200,17 @@ fn format(s: &Settings) -> String {
         s.hud
     );
     for b in Builtin::ALL {
-        out.push_str(&format!("builtin.{} = {}
-", b.id(), s.builtin_on(b)));
+        out.push_str(&format!("builtin.{} = {}\n", b.id(), s.builtin_on(b)));
     }
+    out.push_str(&format!(
+        "# Launcher: how much bigger than before a rested-on preview grows ({:.2}-{:.2});\n\
+         # the glass around previews: slim or lens. Tray menu > Launcher.\n\
+         launcher.zoom = {:.2}\nlauncher.contour = {}\n",
+        ZOOM_RANGE.0,
+        ZOOM_RANGE.1,
+        s.zoom,
+        s.contour.id()
+    ));
     out
 }
 
@@ -211,6 +230,8 @@ fn parse(text: &str) -> Settings {
                 s.cooldown_ms = v.parse().unwrap_or(s.cooldown_ms).clamp(COOLDOWN_RANGE.0, COOLDOWN_RANGE.1)
             }
             "gesture.hud" => s.hud = v != "false",
+            "launcher.zoom" => s.zoom = v.parse().unwrap_or(s.zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
+            "launcher.contour" => s.contour = Contour::ALL.into_iter().find(|c| c.id() == v).unwrap_or(s.contour),
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
                     s.builtin[b.index()] = v != "false";
@@ -235,6 +256,8 @@ mod tests {
             cooldown_ms: 0,
             hud: false,
             builtin: [true, false, true],
+            zoom: 2.0,
+            contour: Contour::Lens,
         };
         assert_eq!(parse(&format(&s)), s);
     }
@@ -248,7 +271,16 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\n");
-        assert_eq!((s.tolerance, s.pause_ms), (TOLERANCE_RANGE.1, PAUSE_RANGE.0));
+        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\nlauncher.zoom = 9\n");
+        assert_eq!((s.tolerance, s.pause_ms, s.zoom), (TOLERANCE_RANGE.1, PAUSE_RANGE.0, ZOOM_RANGE.1));
+    }
+
+    #[test]
+    fn older_files_get_the_launcher_defaults() {
+        let old = parse("gesture.trigger = middle\ngesture.hud = false\nbuiltin.open-loop = true\n");
+        assert_eq!((old.zoom, old.contour), (DEFAULT_ZOOM, Contour::Slim));
+        let text = format(&Settings::default());
+        assert!(text.contains("launcher.zoom = 1.50") && text.contains("launcher.contour = slim"), "{text}");
+        assert_eq!(parse("launcher.contour = nonsense\n").contour, Contour::Slim);
     }
 }

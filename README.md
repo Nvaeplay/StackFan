@@ -45,21 +45,42 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     to make room when many windows are shown (never so far that icons get
     hard to read). Searching or filtering springs it to the size for what's
     left, so with only pinned apps showing it's at full size;
-  - every open window as a live preview with rounded corners (a tenth of its
-    shorter side; minimized windows' icon tiles too), in a compact ring
-    hugging the sphere.
+  - every open window as a live preview in its own window's shape, with
+    rounded corners (minimized windows get icon tiles), in a compact ring
+    hugging the sphere. Each live preview sits in a narrow lip of glass that
+    fits its corners, lit from the top left, with a soft shadow that deepens
+    as it lifts; the window's content inside stays sharp and untouched. Tray
+    menu > Launcher picks the contour: **Slim rim** (default, a 2 px lip,
+    corners a tenth of the shorter side) or **Lens bevel** (a 5 px convex
+    bevel, slightly rounder corners). Hover and clicks follow the same
+    rounded shape, lip included.
     Few windows get big cards beside it; more windows get smaller cards and
     extra rings (on a crowded portrait monitor, rows beside the sphere). They
     spring out from where the windows really are, then hold still: no idle
-    floating or drifting. Rest the cursor on one and it grows toward the
-    sphere, in front of it, big enough to read; move off and it shrinks back
-    to its own spot. The other cards don't move.
+    floating or drifting. Rest the cursor on one and it grows, keeping the
+    spot under the cursor where it was as far as the monitor allows; move off
+    and it shrinks back to its own spot. The other cards don't move. Pinned
+    icons it grows over slide round its edge out of the way (and stay hidden
+    behind it if there's no room), then come back; the sphere stops turning
+    while a preview is grown and eases back into its spin after.
+  - **Preview zoom:** a grown preview is by default 1.5 times (each side) the
+    size previews used to grow to (about 420 px tall at 100%), as far as the
+    space between the search line and the filter bar allows, never stretched.
+    Tray menu > Launcher sets the default (1x, 1.25x, 1.5x, 2x; any 1.00-2.50
+    as `launcher.zoom` in settings.txt). While a preview is grown, its tooltip
+    shows its zoom; press + or - (or right-click it for Larger / Smaller /
+    Default / Reset every window) to change it for that window alone, in steps
+    of 1.25x within 1.00-2.50. Two windows of the same app are set apart.
+    These per-window zooms live in memory only while StackFan and that window
+    run: nothing is saved, no titles or window handles, and a handle Windows
+    reuses for another window doesn't inherit one.
 
   Hover for the name; click to switch (or start a pinned app); Shift+click or
   middle-click starts a new instance. Just type to search: Enter picks the
   first match, and the sphere turns it to the front. Esc clears the search,
-  then closes. The bottom bar filters Windows / All / Pinned. Right-click, a
-  left-right shake or a click on empty space also closes it.
+  then closes (while a preview's zoom menu is open, Esc closes only the menu).
+  The bottom bar filters Windows / All / Pinned. Right-click anywhere but a
+  live preview, a left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
   out.bmp` renders the glass tiles to an image.
 - **Your own gestures:** record a mouse gesture and give it an action.
