@@ -29,6 +29,7 @@ const PAIR_SIDE: usize = FIRST_ID + 100;
 const PAIR_TOP: usize = FIRST_ID + 200;
 const PREFER: usize = FIRST_ID + 300;
 const OFFER: usize = FIRST_ID + 6;
+const STOP: usize = FIRST_ID + 7;
 /// At most this many open windows are offered to pair with.
 const MAX_PAIRS: usize = 40;
 
@@ -92,14 +93,22 @@ pub fn build_from(state: MenuState, installed: &[Provider], preferred: Provider,
     let mut entries = Vec::new();
     let can = state.eligible && !state.busy;
     let name = state.provider.map_or("a file manager", |p| p.name());
+    // Files hands a new window request to the Files window already open, so
+    // a Files window can't get a second one.
+    let reuses = state.provider == Some(Provider::Files) && state.source == Some(Provider::Files);
     let note = if state.busy {
         " (opening...)"
     } else if !state.installed {
         " (not installed)"
+    } else if reuses {
+        " (Files reuses this window: use Split with an open window)"
     } else {
         ""
     };
-    let open = can && state.installed;
+    let open = can && state.installed && !reuses;
+    if state.waiting {
+        entries.push(m.item(STOP, format!("Stop waiting for {name}"), false, Some(Act::Run(Command::End))));
+    }
     if let Some(o) = state.offer {
         let how = match o.how {
             Split::SideBySide => "side by side",
@@ -263,6 +272,29 @@ mod tests {
         assert_eq!(first.1, "Put the new Directory Opus window here, top and bottom (check it's the one just opened)");
         let act = m.acts.iter().find(|a| a.0 == first.0).map(|a| a.1);
         assert_eq!(act, Some(Act::Run(Command::Pair(0x20 as HWND, Split::TopBottom))));
+    }
+
+    #[test]
+    fn a_files_window_isnt_offered_a_second_files_window() {
+        let state = MenuState {
+            eligible: true,
+            installed: true,
+            provider: Some(Provider::Files),
+            source: Some(Provider::Files),
+            ..MenuState::default()
+        };
+        let m = build_from(state, &[Provider::Explorer, Provider::Files], Provider::Explorer, &[]);
+        let items = m.items();
+        assert!(items.contains(&(SPLIT_TOP, "Split with Files: top and bottom (Files reuses this window: use Split with an open window)".into(), true)), "{items:?}");
+    }
+
+    #[test]
+    fn waiting_for_a_file_manager_can_be_stopped() {
+        let state = MenuState { eligible: true, installed: true, busy: true, waiting: true, provider: Some(Provider::Arke), ..MenuState::default() };
+        let m = build_from(state, &[Provider::Explorer, Provider::Arke], Provider::Explorer, &[]);
+        let stop = m.items().into_iter().find(|i| i.0 == STOP).unwrap();
+        assert_eq!((stop.1.as_str(), stop.2), ("Stop waiting for Arke", false));
+        assert_eq!(m.acts.iter().find(|a| a.0 == STOP).map(|a| a.1), Some(Act::Run(Command::End)));
     }
 
     #[test]

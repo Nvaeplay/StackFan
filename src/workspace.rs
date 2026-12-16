@@ -173,6 +173,10 @@ pub struct MenuState {
     pub installed: bool,
     /// A window opened for it that needs confirming before it's moved.
     pub offer: Option<Offer>,
+    /// A file manager is being opened for it.
+    pub waiting: bool,
+    /// The file manager it is, if it is one.
+    pub source: Option<Provider>,
 }
 
 pub struct Workspaces<D: Desk> {
@@ -231,11 +235,16 @@ impl<D: Desk> Workspaces<D> {
             Some(i) => {
                 let t = &self.spaces[i].tree;
                 let zoomed = !t.view_is_root();
-                MenuState { eligible: true, member: true, zoomed, can_step_out: zoomed, busy, provider, installed, offer: None }
+                MenuState { eligible: true, member: true, zoomed, can_step_out: zoomed, busy, provider, installed, ..MenuState::default() }
             }
             None => MenuState { eligible: provider.is_some(), busy, provider, installed, ..MenuState::default() },
         };
-        MenuState { offer, ..state }
+        let waiting = self.pending.as_ref().is_some_and(|p| p.target == w);
+        let source = match self.desk.classify(w) {
+            Some(Source::Manager(p)) => Some(p),
+            _ => None,
+        };
+        MenuState { offer, waiting, source, ..state }
     }
 
     /// The cells of `w`'s workspace as laid out now (whole tree), for checks.
@@ -571,9 +580,9 @@ impl<D: Desk> Workspaces<D> {
         let leaf = self.spaces[i].member(w).map(|m| m.leaf).ok_or(Refused::NotMember)?;
         let s = &mut self.spaces[i];
         let saved = s.tree.clone();
-        if !go(&mut s.tree, leaf) {
-            return Err(Refused::NotMember);
-        }
+        // Already as far as it goes: the windows are still put back in their
+        // cells, in case one was moved by hand.
+        go(&mut s.tree, leaf);
         if let Err(e) = self.apply(i) {
             self.spaces[i].tree = saved;
             return Err(e);
@@ -589,6 +598,14 @@ impl<D: Desk> Workspaces<D> {
     /// joined (file managers StackFan opened: where they opened). Nothing is
     /// closed.
     pub fn end(&mut self, w: Win) -> Result<(), Refused> {
+        // Not in a workspace yet but waiting for a file manager: stop waiting.
+        if !self.is_member(w)
+            && let Some(p) = self.pending.take_if(|p| p.target == w)
+        {
+            self.desk.cancel_open(p.id);
+            crate::log!("workspace: stopped waiting for request {}", p.id);
+            return Ok(());
+        }
         let i = self.space_of(w).ok_or(Refused::NotMember)?;
         self.cancel_pending_for(i);
         let s = self.spaces.remove(i);
@@ -607,16 +624,12 @@ impl<D: Desk> Workspaces<D> {
 }
 
 /// Whether a new window is known to be the one StackFan launched: it was
-/// seen showing the folder asked for (Explorer, Arke), or, with no folder
-/// asked, Explorer or Arke vouched for it being new (both check what the
-/// window shows). Files, Directory Opus and Total Commander can't report
-/// their folder, so one new window of theirs is only a guess.
-fn proven(provider: Provider, folder: FolderCheck) -> bool {
-    match folder {
-        FolderCheck::Confirmed => true,
-        FolderCheck::Default => matches!(provider, Provider::Explorer | Provider::Arke),
-        FolderCheck::Unverified => false,
-    }
+/// seen showing the folder asked for (Explorer, Arke). Otherwise "one new
+/// window of that manager appeared" is only a guess, since the user may have
+/// opened it: Files, Directory Opus and Total Commander can't report their
+/// folder, and with no folder asked any manager's new window could be theirs.
+fn proven(_provider: Provider, folder: FolderCheck) -> bool {
+    folder == FolderCheck::Confirmed
 }
 
 // --- Windows -----------------------------------------------------------------

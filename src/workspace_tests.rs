@@ -144,7 +144,7 @@ fn setup() -> (Workspaces<FakeDesk>, Win, Win) {
 }
 
 fn opened(w: Win) -> Opened {
-    Opened::Window { window: w, folder: crate::explorer_shell::FolderCheck::Default }
+    Opened::Window { window: w, folder: crate::explorer_shell::FolderCheck::Confirmed }
 }
 
 fn frame(ws: &Workspaces<FakeDesk>, w: Win) -> Rect {
@@ -215,7 +215,10 @@ fn nested_splits_focus_step_out_and_end() {
     ws.root(fm2).unwrap();
     assert_eq!(frame(&ws, app), r(960, 0, 1440, 1040));
     assert_eq!(frame(&ws, fm2), r(1440, 520, 1920, 1040));
-    assert_eq!(ws.step_out(app), Err(Refused::NotMember), "already at the root");
+    // Already at the root: a hand-moved window goes back to its cell.
+    ws.desk.get_mut(fm).place.frame = r(0, 0, 300, 300);
+    assert_eq!(ws.step_out(app), Ok(()));
+    assert_eq!(frame(&ws, fm), r(1440, 0, 1920, 520));
 
     ws.end(app).unwrap();
     assert_eq!(frame(&ws, app), r(960, 0, 1920, 1040), "back in its zone");
@@ -389,14 +392,28 @@ fn an_unrelated_window_of_the_same_manager_is_offered_not_moved() {
     ws.end(app).unwrap();
     assert_eq!(frame(&ws, theirs), r(50, 50, 650, 450));
 
-    // No folder asked: from Files that's a guess too; Explorer and Arke vouch for theirs.
+    // No folder asked is a guess too, whatever the manager; a confirmed folder is one step.
+    for p in [Provider::Files, Provider::Arke, Provider::Explorer] {
+        let (mut ws, app, fm) = setup();
+        ws.preferred = p;
+        let id = ws.split(app, Split::SideBySide).unwrap();
+        let got = ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Default });
+        assert_eq!(got, Err(Refused::Unconfirmed), "{p:?}");
+    }
     let (mut ws, app, fm) = setup();
-    ws.preferred = Provider::Files;
+    ws.desk.get_mut(app).source = Some(Source::Manager(Provider::Arke));
     let id = ws.split(app, Split::SideBySide).unwrap();
-    let got = ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Default });
-    assert_eq!(got, Err(Refused::Unconfirmed));
+    assert_eq!(ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Confirmed }), Ok(()));
+}
+
+#[test]
+fn waiting_for_the_first_split_can_be_given_up() {
     let (mut ws, app, fm) = setup();
-    ws.preferred = Provider::Arke;
     let id = ws.split(app, Split::SideBySide).unwrap();
-    assert_eq!(ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Default }), Ok(()));
+    assert!(ws.menu_state(app).waiting);
+    ws.end(app).unwrap();
+    assert_eq!(ws.desk.cancels, vec![id]);
+    assert!(!ws.is_busy());
+    assert_eq!(ws.on_opened(id, opened(fm)), Err(Refused::Gone));
+    assert!(ws.split(app, Split::TopBottom).is_ok(), "not busy any more");
 }
