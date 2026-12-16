@@ -50,8 +50,25 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     extra rings (on a crowded portrait monitor, rows beside the sphere). They
     spring out from where the windows really are, then hold still: no idle
     floating or drifting. Rest the cursor on one and it grows toward the
-    sphere, in front of it, big enough to read; move off and it shrinks back
-    to its own spot. The other cards don't move.
+    sphere, in front of it, big enough to read, while the sphere sinks back a
+    little; move off and it shrinks back to its own spot. The other cards
+    don't move. Only what shows takes the cursor: a card under a grown
+    preview is reached where it peeks out, or once you leave the preview and
+    it shrinks. How big:
+    - most windows (editors, browsers, chats, anything unrecognized) cover
+      60% of the area between the search line and the filter bar, or twice
+      their card's preview if that's bigger;
+    - photo viewers, video players, and in a browser a YouTube video or an
+      image file grow about 1.6x, enough to see what it is;
+    - never past the biggest whole fit between the search line and the bar,
+      so a tall window on a wide monitor (or the reverse) fills the height
+      (width) instead.
+
+    Tray menu > Launcher preview size picks Readable (default), Medium or
+    Small, and whether photos and video get the readable size too (saved as
+    `launcher.zoom`, 0.50-1.25, and `launcher.media_zoom` in `settings.txt`).
+    With Windows' Animation effects off, the preview is simply there at full
+    size after the same short rest, and the sphere stays put.
 
   Hover for the name; click to switch (or start a pinned app); Shift+click or
   middle-click starts a new instance. Just type to search: Enter picks the

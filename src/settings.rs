@@ -1,5 +1,6 @@
-//! Gesture settings, shared by the UI and the input-hook thread, saved in
-//! `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Gesture and launcher settings, shared by the UI and the input-hook thread,
+//! saved in `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Missing keys keep their defaults, so older files still load.
 
 use std::sync::Mutex;
 
@@ -38,6 +39,32 @@ pub struct Settings {
     pub hud: bool,
     /// The built-in gestures, each on or off. Their actions are fixed.
     pub builtin: [bool; Builtin::ALL.len()],
+    /// Launcher focus zoom strength (`launcher.zoom`): multiplies how far a
+    /// rested-on window card grows (see `zoom.rs`). 1.00 is the readable
+    /// default; below shrinks it. Tray menu > Launcher preview size.
+    pub zoom: f32,
+    /// How big photo and video previews grow (`launcher.media_zoom`).
+    pub media_zoom: MediaZoom,
+}
+
+/// How big the launcher grows photo and video previews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaZoom {
+    /// A smaller zoom (about 1.6x), enough to see what it is.
+    Glance,
+    /// The same readable size as everything else, for when details matter.
+    Readable,
+}
+
+impl MediaZoom {
+    pub const ALL: [MediaZoom; 2] = [MediaZoom::Glance, MediaZoom::Readable];
+
+    fn id(self) -> &'static str {
+        match self {
+            MediaZoom::Glance => "glance",
+            MediaZoom::Readable => "readable",
+        }
+    }
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -92,6 +119,7 @@ impl Settings {
 pub const TOLERANCE_RANGE: (f32, f32) = (0.6, 1.8);
 pub const PAUSE_RANGE: (u32, u32) = (80, 500);
 pub const COOLDOWN_RANGE: (u32, u32) = (0, 1500);
+pub const ZOOM_RANGE: (f32, f32) = (0.5, 1.25);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -103,6 +131,8 @@ impl Default for Settings {
             cooldown_ms: 400,
             hud: true,
             builtin: [true; Builtin::ALL.len()],
+            zoom: 1.0,
+            media_zoom: MediaZoom::Glance,
         }
     }
 }
@@ -189,13 +219,21 @@ fn format(s: &Settings) -> String {
         s.hud
     );
     for b in Builtin::ALL {
-        out.push_str(&format!("builtin.{} = {}
-", b.id(), s.builtin_on(b)));
+        out.push_str(&format!("builtin.{} = {}\n", b.id(), s.builtin_on(b)));
     }
+    out.push_str(&format!(
+        "# Launcher: how far a rested-on window grows ({:.2}-{:.2}, 1.00 = readable), and\n\
+         # photos and video: glance (about 1.6x) or readable. Tray menu > Launcher preview size.\n\
+         launcher.zoom = {:.2}\nlauncher.media_zoom = {}\n",
+        ZOOM_RANGE.0,
+        ZOOM_RANGE.1,
+        s.zoom,
+        s.media_zoom.id()
+    ));
     out
 }
 
-fn parse(text: &str) -> Settings {
+pub(crate) fn parse(text: &str) -> Settings {
     let mut s = Settings::default();
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -211,6 +249,10 @@ fn parse(text: &str) -> Settings {
                 s.cooldown_ms = v.parse().unwrap_or(s.cooldown_ms).clamp(COOLDOWN_RANGE.0, COOLDOWN_RANGE.1)
             }
             "gesture.hud" => s.hud = v != "false",
+            "launcher.zoom" => s.zoom = v.parse().unwrap_or(s.zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
+            "launcher.media_zoom" => {
+                s.media_zoom = MediaZoom::ALL.into_iter().find(|m| m.id() == v).unwrap_or(s.media_zoom)
+            }
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
                     s.builtin[b.index()] = v != "false";
@@ -235,6 +277,8 @@ mod tests {
             cooldown_ms: 0,
             hud: false,
             builtin: [true, false, true],
+            zoom: 0.75,
+            media_zoom: MediaZoom::Readable,
         };
         assert_eq!(parse(&format(&s)), s);
     }
@@ -248,7 +292,16 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\n");
-        assert_eq!((s.tolerance, s.pause_ms), (TOLERANCE_RANGE.1, PAUSE_RANGE.0));
+        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\nlauncher.zoom = 7\n");
+        assert_eq!((s.tolerance, s.pause_ms, s.zoom), (TOLERANCE_RANGE.1, PAUSE_RANGE.0, ZOOM_RANGE.1));
+    }
+
+    #[test]
+    fn older_files_get_the_default_zoom_and_new_files_show_it() {
+        let old = parse("gesture.trigger = middle\ngesture.hud = false\nbuiltin.open-loop = true\n");
+        assert_eq!((old.zoom, old.media_zoom), (1.0, MediaZoom::Glance));
+        let text = format(&Settings::default());
+        assert!(text.contains("launcher.zoom = 1.00") && text.contains("launcher.media_zoom = glance"), "{text}");
+        assert_eq!(parse("launcher.media_zoom = nonsense\n").media_zoom, MediaZoom::Glance);
     }
 }

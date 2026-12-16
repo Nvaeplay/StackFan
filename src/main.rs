@@ -38,6 +38,7 @@ mod swap;
 mod taskbar;
 mod tray;
 mod win;
+mod zoom;
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};

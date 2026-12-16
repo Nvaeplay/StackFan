@@ -419,13 +419,13 @@ pub fn ring_layout(
     best.map(|(h, rings, tilt)| place(h, rings, tilt))
 }
 
-/// Where a hovered card grows to so it can be read: about `want_h` tall (and
-/// at least `min_grow` times its size), pulled toward `toward` (the sphere) as
-/// far as it can go while still covering its own spot, and kept inside
-/// `bounds`. Because it always covers its spot, a cursor over the card stays
-/// over it the whole time it grows and shrinks.
-pub fn focus_rect(card: RectF, want_h: f32, min_grow: f32, toward: (f32, f32), bounds: RectF) -> RectF {
-    let grow = (want_h / card.h.max(1.0)).max(min_grow);
+/// Where a hovered card grows to so it can be read: `grow` times its size
+/// (see `zoom.rs` for how much), but never past fitting whole inside
+/// `bounds`, pulled toward `toward` (the sphere) as far as it can go while
+/// still covering its own spot, and kept inside `bounds`. Because it always
+/// covers its spot, a cursor over the card stays over it the whole time it
+/// grows and shrinks.
+pub fn focus_rect(card: RectF, grow: f32, toward: (f32, f32), bounds: RectF) -> RectF {
     let grow = grow.min(bounds.w / card.w.max(1.0)).min(bounds.h / card.h.max(1.0)).max(1.0);
     let (w, h) = (card.w * grow, card.h * grow);
     let (cx, cy) = card.center();
@@ -605,7 +605,7 @@ mod tests {
     fn focus_grows_covers_its_spot_and_leans_toward_the_sphere() {
         let card = RectF { x: 200.0, y: 500.0, w: 240.0, h: 150.0 };
         let sphere = (1700.0, 700.0);
-        let f = focus_rect(card, 400.0, 1.4, sphere, WIDE);
+        let f = focus_rect(card, 400.0 / card.h, sphere, WIDE);
         assert!((f.h - 400.0).abs() < 0.5);
         assert!((f.w / f.h - card.w / card.h).abs() < 1e-3, "keeps its aspect");
         assert!(f.x <= card.x && f.y <= card.y && f.right() >= card.right() && f.bottom() >= card.bottom());
@@ -620,16 +620,19 @@ mod tests {
     #[test]
     fn focus_stays_on_screen_near_an_edge() {
         let card = RectF { x: 45.0, y: 1100.0, w: 300.0, h: 200.0 };
-        let f = focus_rect(card, 600.0, 1.4, WIDE.center(), WIDE);
+        let f = focus_rect(card, 3.0, WIDE.center(), WIDE);
         assert!(inside(&f, &WIDE), "{f:?}");
         assert!(f.x <= card.x && f.bottom() >= card.bottom() - 0.5);
     }
 
     #[test]
-    fn big_card_still_grows_a_little() {
+    fn focus_never_crops_or_leaves_its_bounds() {
         let card = RectF { x: 600.0, y: 400.0, w: 400.0, h: 300.0 };
-        let f = focus_rect(card, 200.0, 1.15, (1700.0, 700.0), WIDE);
-        assert!((f.h - 345.0).abs() < 0.5, "{f:?}");
+        let f = focus_rect(card, 20.0, (1700.0, 700.0), WIDE);
+        assert!(inside(&f, &WIDE), "{f:?}");
+        assert!((f.w / f.h - card.w / card.h).abs() < 1e-3, "whole, not cropped");
+        assert!((f.h - WIDE.h).abs() < 0.5 || (f.w - WIDE.w).abs() < 0.5, "as big as fits: {f:?}");
+        assert_eq!(focus_rect(card, 0.5, (0.0, 0.0), WIDE), card, "never shrinks");
     }
 
     #[test]
