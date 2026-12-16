@@ -48,10 +48,14 @@ impl Rgba {
 
 /// Renders a `w` x `h` tile.
 pub fn tile(w: usize, h: usize, icon: Option<&Pixels>, style: &Style) -> Pixels {
+    tile_rounded(w, h, icon, style, 0.24 * w.min(h) as f32)
+}
+
+/// Renders a `w` x `h` tile with corners of `radius` pixels.
+pub fn tile_rounded(w: usize, h: usize, icon: Option<&Pixels>, style: &Style, radius: f32) -> Pixels {
     let s = style.scale;
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
-    let radius = 0.24 * wf.min(hf);
     let trimmed = icon.map(trim);
     let icon = trimmed.as_ref();
     let tint = icon.map_or([0.45, 0.5, 0.6], tint_of);
@@ -415,6 +419,20 @@ pub fn draw_here(
                 canvas[o + c] = ((col[c] * a + canvas[o + c] as u32 * inv + 127) / 255) as u8;
             }
             canvas[o + 3] = ((255 * a + canvas[o + 3] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Paints `bgr` over the pixels of a tile drawn with corners of `radius`
+/// that lie wholly outside it, for a color-keyed layer to leave out.
+pub fn cut_corners(p: &mut Pixels, radius: f32, bgr: [u8; 3]) {
+    let (cx, cy) = (p.w as f32 / 2.0, p.h as f32 / 2.0);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if sd_round_rect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, cx - 0.5, cy - 0.5, radius) >= 0.5 {
+                let o = (y * p.w + x) * 4;
+                p.data[o..o + 3].copy_from_slice(&bgr);
+            }
         }
     }
 }
@@ -893,6 +911,89 @@ mod tests {
             file.extend(&canvas);
             std::fs::write(&path, file).unwrap();
         }
+    }
+
+    /// Window cards beside a pinned icon, at a few corner radii, with stand-in
+    /// window pictures (Windows draws the real live previews, rounded 8 px):
+    /// `CARD_SHEET=out.bmp cargo test card_sheet -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn card_sheet() {
+        let Ok(path) = std::env::var("CARD_SHEET") else { return };
+        let (icon_px, card_h, card_aspect, pr) = (114usize, 150usize, 1.2f32, 8.0f32);
+        let card_w = (card_h as f32 * card_aspect).round() as usize;
+        let radii = [0.10f32, 0.14, 0.20, 0.24];
+        let cell = 230usize;
+        let (w, h) = (cell * 5, cell * radii.len());
+        let bg = [17u8, 14, 12, 255];
+        let mut canvas: Vec<u8> = bg.iter().copied().cycle().take(w * h * 4).collect();
+        let style = Style { scale: 1.0, accent: [0.0, 0.47, 0.84], under: Some([0.047, 0.055, 0.067]), running: 0, hot: false, dim: true };
+        let icon = solid_icon([30, 160, 90]);
+        let put = |canvas: &mut Vec<u8>, p: &Pixels, x: usize, y: usize| {
+            for row in 0..p.h {
+                for col in 0..p.w {
+                    let (s, d) = ((row * p.w + col) * 4, ((y + row) * w + x + col) * 4);
+                    if p.data[s..s + 3] != [0xFF, 0x00, 0xFF] {
+                        canvas[d..d + 4].copy_from_slice(&p.data[s..s + 4]);
+                    }
+                }
+            }
+        };
+        // A stand-in window: title bar, sidebar and lines, with rounded corners.
+        let window = |canvas: &mut Vec<u8>, x: f32, y: f32, ww: f32, wh: f32| {
+            for py in y as usize..(y + wh) as usize {
+                for px in x as usize..(x + ww) as usize {
+                    let (lx, ly) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+                    let cover = (0.5 - sd_round_rect(lx - ww / 2.0, ly - wh / 2.0, ww / 2.0, wh / 2.0, pr)).clamp(0.0, 1.0);
+                    let c: [u8; 3] = if ly < 0.09 * wh {
+                        [48, 44, 40]
+                    } else if lx < 0.25 * ww {
+                        [36, 33, 30]
+                    } else if ((ly / wh * 14.0) as i32) % 2 == 0 && lx < 0.85 * ww {
+                        [120, 120, 120]
+                    } else {
+                        [28, 26, 24]
+                    };
+                    let o = (py * w + px) * 4;
+                    for k in 0..3 {
+                        canvas[o + k] = (c[k] as f32 * cover + canvas[o + k] as f32 * (1.0 - cover)).round() as u8;
+                    }
+                }
+            }
+        };
+        for (ri, &rf) in radii.iter().enumerate() {
+            let y0 = ri * cell + (cell - card_h) / 2;
+            // A pinned icon for reference.
+            let tile_ = tile(icon_px, icon_px, Some(&icon), &Style { dim: false, ..style });
+            put(&mut canvas, &tile_, (cell - icon_px) / 2, ri * cell + (cell - icon_px) / 2);
+            let radius = rf * card_h as f32;
+            for (k, aspect) in [Some(0.8f32), Some(1.7), Some(1.2), None].into_iter().enumerate() {
+                let mut plate = tile_rounded(card_w, card_h, if aspect.is_none() { Some(&icon) } else { None }, &style, radius);
+                cut_corners(&mut plate, radius, [0xFF, 0x00, 0xFF]);
+                let x0 = (k + 1) * cell + (cell - card_w) / 2;
+                put(&mut canvas, &plate, x0, y0);
+                if let Some(a) = aspect {
+                    let inset = (radius - pr).max(4.0);
+                    let (rw, rh) = (card_w as f32 - 2.0 * inset, card_h as f32 - 2.0 * inset);
+                    let (fw, fh) = if a > rw / rh { (rw, rw / a) } else { (rh * a, rh) };
+                    window(&mut canvas, x0 as f32 + (card_w as f32 - fw) / 2.0, y0 as f32 + (card_h as f32 - fh) / 2.0, fw, fh);
+                }
+            }
+            println!("row {ri}: card corner radius {rf} of the height ({radius:.0} px), preview inset {:.0} px", (radius - pr).max(4.0));
+        }
+        let mut file = Vec::new();
+        file.extend(b"BM");
+        file.extend(((54 + canvas.len()) as u32).to_le_bytes());
+        file.extend([0u8; 4]);
+        file.extend(54u32.to_le_bytes());
+        file.extend(40u32.to_le_bytes());
+        file.extend((w as i32).to_le_bytes());
+        file.extend((-(h as i32)).to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(32u16.to_le_bytes());
+        file.extend([0u8; 24]);
+        file.extend(&canvas);
+        std::fs::write(&path, file).unwrap();
     }
 
     #[test]
