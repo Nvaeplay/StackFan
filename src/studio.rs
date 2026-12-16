@@ -878,6 +878,7 @@ fn action_detail(a: Action) -> String {
         Action::ToggleFan => "Turns the circle fan gesture on or off".into(),
         Action::Lock => "Locks the PC".into(),
         Action::SwapWindows => "Swaps the window under the cursor with the last one used in another spot".into(),
+        Action::SplitWithFileManager => "Splits the window where the gesture starts with a file manager".into(),
     }
 }
 

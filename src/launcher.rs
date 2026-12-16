@@ -93,7 +93,7 @@ use crate::zoom::{self, WindowId};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
-use crate::{desktop, fan, hooks, log, stack};
+use crate::{desktop, fan, hooks, log, stack, workspace, workspace_menu};
 
 // Layout, at 96 DPI.
 const MARGIN: f32 = 40.0;
@@ -1145,8 +1145,8 @@ const MENU_DEFAULT: usize = 3;
 const MENU_RESET_ALL: usize = 4;
 const MENU_CLOSE: usize = 5;
 
-/// A right-click: on a live preview, its zoom menu; anywhere else, closes as
-/// before. While the menu is open the preview keeps the hover (and its grown
+/// A right-click: on a live preview, its menu (zoom, and the workspace items
+/// from workspace_menu); anywhere else, closes as before. While the menu is open the preview keeps the hover (and its grown
 /// size), and keys go to the menu, so Esc closes only the menu. The click
 /// that dismisses the menu never reaches the launcher: its press went to the
 /// menu, and a release without a press does nothing.
@@ -1159,14 +1159,19 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
         }
         l.held = Some(i);
         let c = &l.windows[i];
-        Some((zoom::is_set(c.id), l.zoom_of(i), l.zoom_default, l.origin))
+        let others: Vec<(HWND, String)> =
+            l.windows.iter().filter(|o| o.live && o.hwnd != c.hwnd).map(|o| (o.hwnd, o.title.clone())).collect();
+        Some((zoom::is_set(c.id), l.zoom_of(i), l.zoom_default, l.origin, c.hwnd, others))
     });
-    let Some((own, z, default, origin)) = target else {
+    let Some((own, z, default, origin, window, others)) = target else {
         cancel();
         return;
     };
+    let spaces = workspace_menu::build(window, &others);
     let cmd = unsafe {
         let menu = CreatePopupMenu();
+        workspace_menu::append(menu, &spaces.entries);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let item = |id: usize, flags: u32, label: &str| AppendMenuW(menu, MF_STRING | flags, id, wide(label).as_ptr());
         let what = if own { format!("Zoom for this window: {z:.2}x") } else { format!("Zoom for this window: {z:.2}x (default)") };
         item(0, MF_GRAYED, &what);
@@ -1190,6 +1195,15 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
     };
     // The launcher may have closed meanwhile (a virtual desktop switch).
     if !is_open() {
+        return;
+    }
+    if cmd >= workspace_menu::FIRST_ID {
+        // Closed first, so the windows it arranges show, giving the focus
+        // back to where it was; the command may then move it.
+        cancel();
+        if let Some(Err(r)) = workspace_menu::run(window, &spaces, cmd) {
+            workspace::tell(window, r);
+        }
         return;
     }
     hooks::set_launcher_open(true);

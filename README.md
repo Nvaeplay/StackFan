@@ -84,6 +84,78 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   live preview, a left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
   out.bmp` renders the glass tiles to an image.
+- **Split with a file manager (workspaces):** in the launcher, right-click a
+  window's live preview:
+  - **Split with File Explorer: side by side / top and bottom** opens a new
+    file manager window and shares the window's spot with it. A file manager
+    window splits with its own kind (Arke with Arke, Explorer with Explorer),
+    in the folder it shows where that can be done; any other app splits with
+    the one picked under **File manager for other apps** (installed ones only,
+    File Explorer unless you pick another; kept as `workspace.file_manager` in
+    `settings.txt`, nothing in Windows is changed). The spot is the window's
+    own frame, or its monitor's work area if it was maximized, so a
+    FancyZones zone keeps its size: the split never spills out of it.
+  - A new window is only moved straight away when StackFan saw it showing
+    the folder it asked for (Explorer opened from an Explorer window, Arke
+    from an Explorer or Arke window). Otherwise one new window of that file manager appearing
+    could be one you opened yourself, so nothing moves: the window's menu
+    then offers **Put the new ... window here (check it's the one just
+    opened)**, which you pick once you've seen it. While it opens, the menu
+    has **Stop waiting for ...**; an answer after that is ignored.
+  - **Split with an open window ▸** does the same with a window you pick from
+    the list instead of opening one. Use it when a file manager can't be asked
+    for a separate new window (see the table below): StackFan never falls back
+    to another file manager on its own. A Files window points here, since
+    Files hands a new window request to the Files window already open.
+  - Right-click any window of the arrangement to split its part again (as
+    deep as you like), **Focus this region** (that part fills the whole spot,
+    the others stay behind it), **Step out** (the part around it fills the
+    spot), **Show the whole arrangement**, or **End the arrangement**.
+  - Ending puts every window back where it was before it joined (a file
+    manager StackFan opened goes back to where it opened). Nothing is ever
+    closed. Closing a window of the arrangement gives its part to its
+    neighbor; dragging one to another monitor takes it out; a minimized one
+    keeps its part; one on another virtual desktop is left alone.
+  - A part is never smaller than 160x120 (at 100% scaling) or than what the
+    window itself allows; a split that wouldn't fit is refused with a short
+    note, and if Windows refuses to move a window (an elevated one), every
+    window moved is put back.
+  - It only happens when you ask, lasts while StackFan runs (in memory only;
+    a reload or exit leaves the windows where they are), and only moves the
+    windows in the arrangement. A recorded gesture can do it too (action
+    "Split with file manager", Windows group): it splits the window where the
+    gesture starts, side by side or top and bottom by its shape.
+  - `stackfan --workspace HWND STEP...` runs the same menu from the command
+    line, in its own process, for tests: `menu`, `pick TEXT`, `target HWND`,
+    `target new`, `wait MS` (see `src/workspace_cli.rs`).
+    `scripts/workspace_harness.py stackfan.exe --out r.json --offscreen` runs
+    it on three test windows of its own on a hidden Win32 desktop (pair, pair
+    again, focus, step out, whole arrangement, end) and measures every move.
+
+  How each file manager is opened (`src/explorer_shell.rs`). None of these
+  was tried live on a desktop: the launch commands come from each product's
+  documentation or source, and the window matching was tested against
+  recorded window lists, offscreen.
+
+  | File manager | New window command | Folder | Checked against |
+  |---|---|---|---|
+  | File Explorer | `explorer.exe "<folder>"`; none: its start location | folder: seen in the new window. Start location: confirm | Windows docs; offscreen tests |
+  | Arke | `arke.exe --new-window "<folder>"` | folder: asked of the new window (Arke's `state` message). None: confirm | Arke 0.13.2 (installed here) and its v0.13.2 source; offscreen tests |
+  | Files | folder: `files-stable:?folder=<encoded>` (Files' own new-window link, `files-preview:` for Preview); none: `files-stable.exe`, only while no Files window is open | not reported: confirm | Files 4.4 source; not installed here |
+  | Directory Opus | `dopusrt.exe /open "<folder>"`; none: `dopusrt.exe /cmd Go NEW` (a default Lister) | not reported: confirm | Directory Opus manual (DOpusRT, Go NEW); not installed here |
+  | Total Commander | `TOTALCMD64.EXE /N /L="<folder>"`; none: `/N` | not reported: confirm | TC command-line help; not installed here |
+
+  The folder is the source window's when it can be read: any file manager
+  opened from an Explorer window, and Arke opened from an Arke window. Apps,
+  and other file managers' windows, open the manager on its start location.
+  "Confirm" means the menu offers the new window instead of moving it (see
+  above).
+
+  A tab opened in an existing window, two new windows at once, a window
+  showing another folder, no window within the time limit (5 s; Arke up to
+  10 s while its window is asked for its folder; up to 20 s more queued
+  behind an earlier request), or a source window that closed meanwhile all
+  end with nothing moved and a short note.
 - **Your own gestures:** record a mouse gesture and give it an action.
   - **Record:** tray icon > Record a gesture… The screen dims and a box opens
     in the middle. Nothing is recorded yet, so move the cursor to where you
@@ -227,3 +299,11 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
 - Windows of elevated (admin) apps can be previewed but not moved unless StackFan
   also runs elevated. While an elevated window has focus, the gesture isn't seen.
 - Minimized windows are skipped.
+- Workspaces: a new file manager window is told apart from one you open at the
+  same moment only by its folder; a window of yours on the same folder,
+  opened during the wait, is taken for StackFan's (ending the arrangement puts
+  it back where it was). Only one file manager is opened at a time; if one
+  hangs, later splits wait for it (Stop waiting frees the menu, not that
+  request). StackFan doesn't follow windows moved between monitors by
+  FancyZones or Windows while arranged: the next step puts them back in
+  their cells, or takes out one dragged to another monitor.
