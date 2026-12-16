@@ -558,10 +558,6 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
             ALT_MASKED.set(false);
         }
-        if down && tiling_key(vk as u16) {
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
-            return 1;
-        }
         // The Gesture Studio waiting for a key combination gets the next one.
         if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
@@ -580,6 +576,12 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 SWALLOWED.with_borrow_mut(|s| s[vk] = true);
                 return 1;
             }
+        }
+        // Tiling's shortcuts, after the recorder (which may be waiting for one
+        // of these combinations).
+        if down && tiling_key(vk as u16) {
+            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            return 1;
         }
         // While the launcher is open, typing goes to its search line. Shortcuts
         // with Ctrl, Alt or Win still reach Windows.
