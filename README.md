@@ -150,6 +150,41 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   Every note is also kept in `%LOCALAPPDATA%\StackFan\notes`. Esc closes and
   keeps the draft for next time. Drag it by its title. A click in the corner,
   such as on Show desktop, disarms the corner like the top-right one.
+- **Window tiling (no menu):** drag any window by its title bar as usual and
+  *pause* with the pointer on the edge of another window. That window makes way
+  at once and a blue highlight shows the slot yours will take; let go to dock
+  it there. Keep moving instead, or press Esc, and everything goes back. Passing
+  over windows without pausing is an ordinary drag.
+  - **Split again:** dock onto any docked window's edge, as deep as you like.
+    Near the outer edge of an arrangement (24 px in) docks along all of it, so
+    with a full-screen arrangement the edge of the display docks too. The very
+    last pixel at the screen edge is left to Windows Snap.
+  - **Tabs:** pause on the middle of a window a bit longer (0.65 s): the two
+    become a tab group with a strip of tabs above. Click a tab to switch; drag a
+    tab off the strip to take that window out.
+  - **Resize:** drag the gap between docked windows, or a docked window's own
+    border; the neighbours follow live.
+  - **Float again:** drag a docked window away (more than 24 px) and drop it on
+    nothing; it gets its own size back. Ctrl+Alt+F, or tray > Window tiling >
+    Float all arranged windows, floats every arranged window on that monitor at
+    the place it had before docking.
+  - **Focus:** double-click a docked window's title bar for the whole screen
+    (Windows' maximize); again to put it back in its slot.
+  - **Step in and out:** Alt+wheel up over arranged windows frames the part
+    under the pointer (it fills the arrangement; the rest stays behind),
+    Alt+wheel down steps back out, and past the top opens the overview.
+    Keyboard: Ctrl+Alt+Down / Up around the focused window, Ctrl+Alt+Enter the
+    focused window alone and back, Ctrl+Alt+Backspace the previous view.
+  - **Overview:** Ctrl+Alt+Space shows every window on the monitor, arranged
+    ones where they sit. Arrows move, Enter or a click picks, Tab or wheel steps
+    into a tab group, Esc or a right-click closes.
+  - Shift while dragging leaves the drag to FancyZones. Only normal, resizable
+    app windows take part (Explorer, Arke and the like); the desktop, taskbar,
+    dialogs, tool windows and other virtual desktops are left alone. Nothing is
+    reparented, hidden or closed: exiting StackFan leaves every window where it
+    is. tray > Window tiling > How tiling works… shows this summary.
+  - `settings.txt`: `tiling.enabled`, `tiling.gap` (px, default 6), `tiling.live`
+    (windows make way before the release; off shows only the highlight).
 - **Reload:** right-click the tray icon > Reload StackFan restarts it, like an
   AutoHotkey script's Reload: settings and gestures are read again and the
   input hooks are installed afresh, which also puts them back ahead of other
@@ -171,6 +206,7 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
 | Launcher | Six topmost windows: backdrop (takes all input), search line and bar, window previews, icon sphere, focus (a second preview of the grown window, so it shows in front of the sphere), hover ring and tooltip |
 | Rounded previews | A DWM thumbnail in DirectComposition visuals with a rounded, antialiased clip (`src/previews.rs`), from dwmapi's undocumented `DwmpCreateSharedThumbnailVisual` (ordinal 147); square DWM thumbnails if that's unavailable |
+| Tiling | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 
 DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards
@@ -205,7 +241,7 @@ the `windows-sys` bindings this project uses don't cover; not done.
 ## Build, test, deploy
 
 ```powershell
-cargo test
+cargo test                         # includes tiling acceptance tests on a hidden desktop
 cargo run                          # debug build; logs also print to the console
 cargo run -- --probe               # log the stack under the cursor and exit
 .\scripts\deploy.ps1               # release build -> %LOCALAPPDATA%\Programs\StackFan
@@ -223,6 +259,13 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
 `UpdateResource`, since the GNU toolchain has no resource compiler.
 
 ## Known limits
+
+- Tiling: arrangements aren't saved; after a restart the windows stay where they
+  are, floating. A monitor or DPI change doesn't re-lay out an arrangement (drag
+  a window or step in/out to refresh it). Apps that move their window with their
+  own drag loop instead of Windows' (rare) can't be docked by dragging.
+  Ctrl+Alt+Up/Down are rotate-screen keys on some older Intel graphics drivers;
+  StackFan only takes them while an arranged window has the focus.
 
 - Windows of elevated (admin) apps can be previewed but not moved unless StackFan
   also runs elevated. While an elevated window has focus, the gesture isn't seen.

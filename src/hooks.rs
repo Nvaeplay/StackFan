@@ -15,12 +15,12 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
+    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
     SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WHEEL_DELTA, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
     XBUTTON2,
 };
 
@@ -122,6 +122,13 @@ thread_local! {
     static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
     /// The left press that started a drawing was swallowed, so its release is too.
     static LEFT_TAKEN: Cell<bool> = const { Cell::new(false) };
+    /// Alt+wheel steps taken while Alt is held: a masking key was sent so
+    /// letting Alt go doesn't open the app's menu bar.
+    static ALT_MASKED: Cell<bool> = const { Cell::new(false) };
+    /// Wheel movement toward the next tiling step (high-resolution wheels send less than a notch).
+    static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
+    /// A press on a seam between docked windows, over the desktop.
+    static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn start(control: HWND) {
@@ -428,6 +435,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let (x, y, t) = (info.pt.x, info.pt.y, info.time);
+        if let Some(r) = tiling_mouse(wparam as u32, info) {
+            return r;
+        }
         if wparam as u32 == WM_MOUSEMOVE {
             corner::on_move(x, y);
             // A drawing in the recorder has the mouse to itself.
@@ -545,6 +555,13 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
             return 1;
         }
+        if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
+            ALT_MASKED.set(false);
+        }
+        if down && tiling_key(vk as u16) {
+            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            return 1;
+        }
         // The Gesture Studio waiting for a key combination gets the next one.
         if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
@@ -578,6 +595,94 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Tiling's mouse input: Alt+wheel over arranged windows steps in and out,
+/// and a press on the desktop between two docked windows drags their seam.
+/// Some(result) when the event was taken.
+fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
+    use crate::tiling::{self, Cmd};
+    let (x, y) = (info.pt.x, info.pt.y);
+    match msg {
+        WM_MOUSEMOVE if SEAM_PRESS.get() => {
+            tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y));
+            None
+        }
+        WM_LBUTTONUP if SEAM_PRESS.replace(false) => {
+            tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y));
+            Some(1)
+        }
+        WM_LBUTTONDOWN
+            if tiling::enabled() && !RECORDER_OPEN.load(Ordering::SeqCst) && tiling::seam_at(x, y) && desktop_at(x, y) =>
+        {
+            SEAM_PRESS.set(true);
+            tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y));
+            Some(1)
+        }
+        WM_MOUSEWHEEL if tiling::enabled() && !tiling::view_open() && alt_only() && tiling::arranged_at(x, y) => {
+            let delta = (info.mouseData >> 16) as u16 as i16 as i32;
+            let sum = WHEEL_SUM.get() + delta;
+            if sum.abs() >= WHEEL_DELTA as i32 {
+                WHEEL_SUM.set(0);
+                if !ALT_MASKED.replace(true) {
+                    // Alt pressed and released alone opens the menu bar; this
+                    // makes it a combination instead.
+                    corner::send_keys(&[corner::key(0xE8, false), corner::key(0xE8, true)]);
+                }
+                tiling::post_cmd(if sum > 0 { Cmd::StepIn } else { Cmd::StepOut }, tiling::pack(x, y));
+            } else {
+                WHEEL_SUM.set(sum);
+            }
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Alt held, without Ctrl, Shift or Win.
+fn alt_only() -> bool {
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    held(VK_MENU) && !held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_LWIN) && !held(VK_RWIN)
+}
+
+/// The desktop (not a window) is under screen point (x, y).
+fn desktop_at(x: i32, y: i32) -> bool {
+    crate::stack::window_at(x, y).is_some_and(|h| matches!(crate::win::class_name(h).as_str(), "Progman" | "WorkerW"))
+}
+
+/// Tiling's keys. True when the key was taken.
+fn tiling_key(vk: u16) -> bool {
+    use crate::tiling::{self, Cmd};
+    if vk == VK_ESCAPE {
+        tiling::note_escape();
+    }
+    if !tiling::enabled() {
+        return false;
+    }
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    let (ctrl, alt, shift, win) = (held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT), held(VK_LWIN) || held(VK_RWIN));
+    // The open overview takes its keys.
+    if tiling::view_open() && !ctrl && !alt && !win && [VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN, VK_TAB].contains(&vk) {
+        tiling::post_cmd(Cmd::ViewKey, vk as isize);
+        return true;
+    }
+    if !(ctrl && alt) || shift || win {
+        return false;
+    }
+    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+    let at = tiling::pack(pt.x, pt.y);
+    let cmd = match vk {
+        VK_SPACE => Cmd::Overview,
+        0x46 /* F */ if tiling::anything_arranged() => Cmd::FloatAll,
+        VK_UP if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepOut,
+        VK_DOWN if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepIn,
+        VK_RETURN if tiling::foreground_arranged() => Cmd::Focus,
+        VK_BACK if tiling::foreground_arranged() => Cmd::Back,
+        _ => return false,
+    };
+    tiling::post_cmd(cmd, at);
+    true
 }
 
 /// Keys the launcher uses: letters, digits, space, Backspace, Enter and Esc
