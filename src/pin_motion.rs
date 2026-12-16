@@ -186,6 +186,7 @@ impl PinMotion {
             if input.held == Some(id) {
                 let st = &mut self.pins[id];
                 (st.x.vel, st.y.vel) = (0.0, 0.0);
+                st.goal = (st.x.pos, st.y.pos);
                 active |= st.x.pos != 0.0 || st.y.pos != 0.0;
                 continue;
             }
@@ -282,7 +283,9 @@ impl PinMotion {
             let most = SLIDE_SPEED * input.scale * variety(pin.id) * input.dt / shape.length();
             a.at = (a.at + way.clamp(-most, most)).rem_euclid(1.0);
         }
+        // Going round a corner that's out of the room, it keeps to the room.
         let (lx, ly) = shape.landing(a.at, past);
+        let (lx, ly) = (lx.clamp(room.x, room.right().max(room.x)), ly.clamp(room.y, room.bottom().max(room.y)));
         if depth >= band && wrap(goal - a.at).abs() < REST_SLIDE {
             st.anchor = None;
         }
