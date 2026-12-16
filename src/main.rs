@@ -16,6 +16,8 @@
 
 mod corner;
 mod desktop;
+#[cfg(test)]
+mod explorer_acceptance;
 mod explorer_shell;
 mod explorer_tree;
 mod fan;
