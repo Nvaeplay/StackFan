@@ -16,6 +16,7 @@
 
 mod corner;
 mod desktop;
+mod explorer_shell;
 mod fan;
 mod geom;
 mod gestures;
