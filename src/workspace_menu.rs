@@ -91,9 +91,16 @@ pub fn build_from(state: MenuState, installed: &[Provider], preferred: Provider,
     let mut entries = Vec::new();
     let can = state.eligible && !state.busy;
     let name = state.provider.map_or("a file manager", |p| p.name());
-    let busy = if state.busy { " (opening...)" } else { "" };
-    entries.push(m.item(SPLIT_SIDE, format!("Split with {name}: side by side{busy}"), !can, Some(Act::Run(Command::Split(Split::SideBySide)))));
-    entries.push(m.item(SPLIT_TOP, format!("Split with {name}: top and bottom{busy}"), !can, Some(Act::Run(Command::Split(Split::TopBottom)))));
+    let note = if state.busy {
+        " (opening...)"
+    } else if !state.installed {
+        " (not installed)"
+    } else {
+        ""
+    };
+    let open = can && state.installed;
+    entries.push(m.item(SPLIT_SIDE, format!("Split with {name}: side by side{note}"), !open, Some(Act::Run(Command::Split(Split::SideBySide)))));
+    entries.push(m.item(SPLIT_TOP, format!("Split with {name}: top and bottom{note}"), !open, Some(Act::Run(Command::Split(Split::TopBottom)))));
     for (base, label, how) in
         [(PAIR_SIDE, "Split with an open window: side by side", Split::SideBySide), (PAIR_TOP, "Split with an open window: top and bottom", Split::TopBottom)]
     {
@@ -184,7 +191,7 @@ mod tests {
 
     #[test]
     fn an_app_offers_the_preferred_manager_and_open_windows() {
-        let state = MenuState { eligible: true, provider: Some(Provider::Arke), ..MenuState::default() };
+        let state = MenuState { eligible: true, provider: Some(Provider::Arke), installed: true, ..MenuState::default() };
         let other = (0x10 as HWND, "Notes & more".to_string());
         let m = build_from(state, &[Provider::Explorer, Provider::Arke], Provider::Arke, &[other]);
         let l = labels(&m);
@@ -211,7 +218,7 @@ mod tests {
 
     #[test]
     fn a_member_gets_focus_step_out_and_end() {
-        let state = MenuState { eligible: true, member: true, provider: Some(Provider::Explorer), ..MenuState::default() };
+        let state = MenuState { eligible: true, member: true, provider: Some(Provider::Explorer), installed: true, ..MenuState::default() };
         let m = build_from(state, &[Provider::Explorer], Provider::Explorer, &[]);
         let items = m.items();
         let grayed = |label: &str| items.iter().find(|i| i.1 == label).map(|i| i.2);
@@ -222,8 +229,18 @@ mod tests {
     }
 
     #[test]
+    fn a_manager_that_isnt_installed_is_named_but_not_offered() {
+        let state = MenuState { eligible: true, provider: Some(Provider::DirectoryOpus), ..MenuState::default() };
+        let m = build_from(state, &[Provider::Explorer], Provider::DirectoryOpus, &[(0x10 as HWND, "x".into())]);
+        let items = m.items();
+        assert!(items.contains(&(SPLIT_SIDE, "Split with Directory Opus: side by side (not installed)".into(), true)), "{items:?}");
+        // Pairing with an open window still works.
+        assert!(items.iter().any(|i| i.0 == PAIR_SIDE && !i.2));
+    }
+
+    #[test]
     fn nothing_splits_while_a_file_manager_is_opening() {
-        let state = MenuState { eligible: true, busy: true, provider: Some(Provider::Explorer), ..MenuState::default() };
+        let state = MenuState { eligible: true, busy: true, provider: Some(Provider::Explorer), installed: true, ..MenuState::default() };
         let m = build_from(state, &[Provider::Explorer], Provider::Explorer, &[(0x10 as HWND, "x".into())]);
         assert!(m.items().iter().filter(|i| i.1.starts_with("Split")).all(|i| i.2));
     }

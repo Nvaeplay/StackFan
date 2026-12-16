@@ -62,6 +62,8 @@ pub enum Refused {
     OtherDesktop,
     /// A file manager is still being opened for an earlier split.
     Busy,
+    /// The file manager it would open isn't installed.
+    NotInstalled,
     /// The parts would be smaller than MIN_CELL_DIP or a window's minimum.
     TooSmall,
     /// The picked window already belongs to a workspace.
@@ -98,6 +100,10 @@ pub trait Desk {
     /// can); the result comes back through `Workspaces::on_opened`.
     fn open_manager(&mut self, source: Win, provider: Provider) -> u32;
     fn cancel_open(&mut self, id: u32);
+    /// The file managers that can be opened.
+    fn installed(&self) -> Vec<Provider> {
+        Provider::ALL.to_vec()
+    }
 }
 
 struct Member {
@@ -146,8 +152,10 @@ pub struct MenuState {
     pub zoomed: bool,
     pub can_step_out: bool,
     pub busy: bool,
-    /// The file manager a split from it would open.
+    /// The file manager a split from it would open, and whether that one is
+    /// installed.
     pub provider: Option<Provider>,
+    pub installed: bool,
 }
 
 pub struct Workspaces<D: Desk> {
@@ -186,7 +194,8 @@ impl<D: Desk> Workspaces<D> {
         self.spaces.iter().flat_map(|s| s.members.iter().map(|m| m.win)).collect()
     }
 
-    /// The file manager a split from `w` opens: its own if it is one.
+    /// The file manager a split from `w` opens: its own if it is one, else
+    /// the preferred one. Installed or not: there's no falling back to another.
     pub fn provider_for(&self, w: Win) -> Option<Provider> {
         match self.desk.classify(w)? {
             Source::Manager(p) => Some(p),
@@ -197,13 +206,15 @@ impl<D: Desk> Workspaces<D> {
     pub fn menu_state(&mut self, w: Win) -> MenuState {
         self.prune();
         let provider = self.provider_for(w);
+        let installed = provider.is_some_and(|p| self.desk.installed().contains(&p));
         let busy = self.is_busy();
         match self.space_of(w) {
             Some(i) => {
                 let t = &self.spaces[i].tree;
-                MenuState { eligible: true, member: true, zoomed: !t.view_is_root(), can_step_out: !t.view_is_root(), busy, provider }
+                let zoomed = !t.view_is_root();
+                MenuState { eligible: true, member: true, zoomed, can_step_out: zoomed, busy, provider, installed }
             }
-            None => MenuState { eligible: provider.is_some(), busy, provider, ..MenuState::default() },
+            None => MenuState { eligible: provider.is_some(), busy, provider, installed, ..MenuState::default() },
         }
     }
 
@@ -282,6 +293,9 @@ impl<D: Desk> Workspaces<D> {
         self.check_joinable(w)?;
         self.check_room(w, how)?;
         let provider = self.provider_for(w).ok_or(Refused::NotEligible)?;
+        if !self.desk.installed().contains(&provider) {
+            return Err(Refused::NotInstalled);
+        }
         let id = self.desk.open_manager(w, provider);
         self.pending = Some(Pending { id, target: w, how });
         crate::log!("workspace: opening {} to split a window ({how:?}), request {id}", provider.name());
@@ -644,6 +658,10 @@ impl Desk for RealDesk {
     fn cancel_open(&mut self, id: u32) {
         explorer_shell::cancel(id);
     }
+
+    fn installed(&self) -> Vec<Provider> {
+        explorer_shell::installed()
+    }
 }
 
 thread_local! {
@@ -795,6 +813,7 @@ pub fn explain(r: Refused) -> &'static str {
         Refused::Minimized => "Restore the window first",
         Refused::OtherDesktop => "That window is on another desktop",
         Refused::Busy => "Still opening the last one",
+        Refused::NotInstalled => "That file manager isn't installed",
         Refused::TooSmall => "Not enough room to split",
         Refused::AlreadyMember => "That window is already in a workspace",
         Refused::NotMember => "Not in a workspace",

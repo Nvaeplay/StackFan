@@ -23,6 +23,8 @@ struct FakeDesk {
     cancels: Vec<u32>,
     activated: Vec<Win>,
     puts: usize,
+    /// Installed file managers, if not all.
+    only: Option<Vec<Provider>>,
 }
 
 const WORK: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1040 };
@@ -122,6 +124,10 @@ impl Desk for FakeDesk {
 
     fn cancel_open(&mut self, id: u32) {
         self.cancels.push(id);
+    }
+
+    fn installed(&self) -> Vec<Provider> {
+        self.only.clone().unwrap_or(Provider::ALL.to_vec())
     }
 }
 
@@ -351,4 +357,13 @@ fn windows_elsewhere_are_refused_or_left_alone() {
     ws.desk.get_mut(fm).monitor = 2;
     ws.prune();
     assert!(!ws.is_member(fm));
+}
+
+#[test]
+fn a_manager_that_isnt_installed_is_refused_without_opening_another() {
+    let (mut ws, app, _) = setup();
+    ws.preferred = Provider::TotalCommander;
+    ws.desk.only = Some(vec![Provider::Explorer, Provider::Arke]);
+    assert_eq!(ws.split(app, Split::SideBySide), Err(Refused::NotInstalled));
+    assert!(ws.desk.opens.is_empty());
 }

@@ -84,6 +84,42 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   live preview, a left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
   out.bmp` renders the glass tiles to an image.
+- **Split with a file manager (workspaces):** in the launcher, right-click a
+  window's live preview:
+  - **Split with File Explorer: side by side / top and bottom** opens a new
+    file manager window and shares the window's spot with it. A file manager
+    window splits with its own kind (Arke with Arke, Explorer with Explorer),
+    in the folder it shows where that can be done; any other app splits with
+    the one picked under **File manager for other apps** (installed ones only,
+    File Explorer unless you pick another; kept as `workspace.file_manager` in
+    `settings.txt`, nothing in Windows is changed). The spot is the window's
+    own frame, or its monitor's work area if it was maximized, so a
+    FancyZones zone keeps its size: the split never spills out of it.
+  - **Split with an open window ▸** does the same with a window you pick from
+    the list instead of opening one. Use it when a file manager can't be asked
+    for a separate new window (see the table below): StackFan never falls back
+    to another file manager on its own.
+  - Right-click any window of the arrangement to split its part again (as
+    deep as you like), **Focus this region** (that part fills the whole spot,
+    the others stay behind it), **Step out** (the part around it fills the
+    spot), **Show the whole arrangement**, or **End the arrangement**.
+  - Ending puts every window back where it was before it joined (a file
+    manager StackFan opened goes back to where it opened). Nothing is ever
+    closed. Closing a window of the arrangement gives its part to its
+    neighbor; dragging one to another monitor takes it out; a minimized one
+    keeps its part; one on another virtual desktop is left alone.
+  - A part is never smaller than 160x120 (at 100% scaling) or than what the
+    window itself allows; a split that wouldn't fit is refused with a short
+    note, and if Windows refuses to move a window (an elevated one), every
+    window moved is put back.
+  - It only happens when you ask, lasts while StackFan runs (in memory only;
+    a reload or exit leaves the windows where they are), and only moves the
+    windows in the arrangement. A recorded gesture can do it too (action
+    "Split with file manager", Windows group): it splits the window where the
+    gesture starts, side by side or top and bottom by its shape.
+  - `stackfan --workspace HWND STEP...` runs the same menu from the command
+    line, in its own process, for tests: `menu`, `pick TEXT`, `target HWND`,
+    `target new`, `wait MS` (see `src/workspace_cli.rs`).
 - **Your own gestures:** record a mouse gesture and give it an action.
   - **Record:** tray icon > Record a gesture… The screen dims and a box opens
     in the middle. Nothing is recorded yet, so move the cursor to where you
