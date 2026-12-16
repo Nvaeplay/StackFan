@@ -277,7 +277,11 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             fan::cancel();
             launcher::cancel();
         }
-        WM_APP_WARM => launcher::warm(),
+        WM_APP_WARM => {
+            launcher::warm();
+            // Looked up once; the launcher's menu names them.
+            explorer_shell::installed();
+        }
         WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
         WM_APP_GESTURE_DONE => {
             let (x, y) = win::point_from_lparam(lparam);

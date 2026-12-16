@@ -189,9 +189,9 @@ impl<D: Desk> Workspaces<D> {
         self.spaces.len()
     }
 
-    /// Every member window, for watching them close.
-    pub fn members(&self) -> Vec<Win> {
-        self.spaces.iter().flat_map(|s| s.members.iter().map(|m| m.win)).collect()
+    /// Whether a member has handle `hwnd` (it may have closed already).
+    pub fn has_handle(&self, hwnd: HWND) -> bool {
+        self.spaces.iter().any(|s| s.members.iter().any(|m| m.win.hwnd == hwnd))
     }
 
     /// The file manager a split from `w` opens: its own if it is one, else
@@ -585,7 +585,7 @@ use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEARES
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, HWND_TOP, IsIconic, OBJID_WINDOW, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+    EVENT_OBJECT_DESTROY, HWND_TOP, IsHungAppWindow, IsIconic, OBJID_WINDOW, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, WINEVENT_OUTOFCONTEXT,
 };
 
@@ -612,6 +612,12 @@ impl Desk for RealDesk {
     }
 
     fn put(&mut self, w: Win, p: Place) -> bool {
+        // Moving a window waits on its thread; a hung one counts as refused
+        // rather than freezing StackFan.
+        if unsafe { IsHungAppWindow(w.hwnd) } != 0 {
+            log!("workspace: a window isn't responding; not moving it");
+            return false;
+        }
         stack::put(w.hwnd, p)
     }
 
@@ -797,7 +803,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_obje
     }
     // Only real member handles; the window is already gone, so compare handles.
     let member = RUNTIME.with(|r| {
-        r.try_borrow().ok().and_then(|r| r.as_ref().map(|ws| ws.members().iter().any(|m| m.hwnd == hwnd))).unwrap_or(false)
+        r.try_borrow().ok().and_then(|r| r.as_ref().map(|ws| ws.has_handle(hwnd))).unwrap_or(false)
     });
     if member {
         let (control, msg) = CONTROL.get();
