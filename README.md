@@ -36,28 +36,33 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 - **Launcher:** record a gesture for it (action "Open the launcher", in the
   StackFan group); it has no built-in gesture. The monitor fills with
   everything on the taskbar:
-  - the pinned apps as glossy glass icons on a sphere in the middle. Drag to
-    spin it (it keeps spinning when let go); it turns slowly on its own and
-    stops under the cursor. A pill under an icon means the app is running;
-    a soft glow all around it means the app has a window on the current
-    desktop.
-    The sphere is sized for the number of pinned apps, and shrinks a little
-    to make room when many windows are shown (never so far that icons get
-    hard to read). Searching or filtering springs it to the size for what's
-    left, so with only pinned apps showing it's at full size;
-  - every open window as a live preview, in a compact ring hugging the sphere.
-    Few windows get big cards beside it; more windows get smaller cards and
-    extra rings (on a crowded portrait monitor, rows beside the sphere). They
-    spring out from where the windows really are, then hold still: no idle
-    floating or drifting. Rest the cursor on one and it grows toward the
-    sphere, in front of it, big enough to read, while the sphere sinks back a
-    little; move off and it shrinks back to its own spot. The other cards
-    don't move. Only what shows takes the cursor: a card under a grown
-    preview is reached where it peeks out, or once you leave the preview and
-    it shrinks. How big:
+  - one sphere in the middle carrying both the pinned apps, as glossy glass
+    icons, and every open window, its own live contents wrapped onto the
+    sphere's surface (no card around it). The most recent window faces you;
+    the others go in bands round the sphere's middle, nearest the front
+    first, with the icons in the gaps. Drag anywhere on it, windows included,
+    to spin it (it keeps spinning when let go): that's how to reach what's
+    round the back. With windows on it the sphere doesn't turn on its own;
+    with only pinned apps it turns slowly and stops under the cursor. A pill
+    under an icon means the app is running; a soft glow all around it means
+    the app has a window on the current desktop. Minimized windows show
+    their app's icon on a glass plate, bent onto the sphere the same way.
+    The sphere grows to carry the windows and goes back to the pinned apps'
+    size when none is shown (Pinned filter, or a search no window matches);
+    icons, windows and the size all glide to their new places.
+  - Rest the cursor on a window and its contents peel off the sphere and
+    unroll, flat and sharp, in the middle, big enough to read, while the
+    sphere sinks back a little; move off and it folds back onto its spot.
+    You can carry the cursor from the window to the preview: passing over
+    other things on the way doesn't take the hover unless you rest on one.
+    Only what shows takes the cursor: everything under a preview is reached
+    once you leave the preview and it folds away. Set `CURVED_SURFACES` to
+    false in `src/launcher.rs` for the ring of window cards instead. How big
+    a preview gets:
     - most windows (editors, browsers, chats, anything unrecognized) cover
       60% of the area between the search line and the filter bar, or twice
-      their card's preview if that's bigger;
+      their resting preview (on the sphere, their size at its front) if
+      that's bigger;
     - photo viewers, video players, and in a browser a YouTube video or an
       image file grow about 1.6x, enough to see what it is;
     - never past the biggest whole fit between the search line and the bar,

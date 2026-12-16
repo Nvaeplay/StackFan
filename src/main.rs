@@ -31,6 +31,8 @@ mod recorder;
 mod settings;
 mod shell;
 mod sphere;
+mod surface;
+mod surface_raster;
 mod stack;
 mod sticky;
 mod studio;
