@@ -6,8 +6,8 @@
 //!   the pinned apps and shrinks a little (springily, never past legible
 //!   icons) to make room when many windows are shown; search and the filters
 //!   resize it as they change what's shown.
-//! - Around it: every open window as a live preview, in a compact ring that
-//!   hugs the sphere (more rings and smaller cards when there are many). They
+//! - Around it: every open window as a live preview with rounded corners, in
+//!   a compact ring that hugs the sphere (more rings and smaller cards when there are many). They
 //!   spring out from where the windows really are, then hold still. Resting
 //!   the cursor on one grows it toward the sphere, in front of it, big enough
 //!   to read; it shrinks back to its own spot when the cursor leaves.
@@ -19,20 +19,21 @@
 //! Shift+click or middle-click starts a new instance. Esc clears the search,
 //! then closes.
 //!
-//! Five topmost windows over the monitor, bottom to top:
+//! Six topmost windows over the monitor, bottom to top:
 //! - backdrop: dims the screen and takes all mouse input;
-//! - windows: color-keyed, hosts the DWM thumbnails, the search line and bar;
+//! - windows: color-keyed, the search line, the bar and minimized windows' tiles;
+//! - previews: no surface of its own, hosts the live previews (see `previews`);
 //! - sphere: per-pixel alpha (UpdateLayeredWindow), redrawn only when it moves
 //!   or resizes, and not while nothing on it shows;
-//! - focus: color-keyed and otherwise empty, hosts a second DWM thumbnail of
-//!   each grown window so it shows in front of the sphere;
+//! - focus: like previews, hosts a second live preview of each grown window
+//!   so it shows in front of the sphere;
 //! - chrome: color-keyed, the hover ring and tooltip.
 //!
 //! All but the backdrop are click-through, so hit testing happens in one place
 //! no matter what moves or spins where.
 //!
-//! What runs on the GPU: DWM scales and composites every live preview and all
-//! five layers. What runs on the CPU: the sphere's icons are blended in
+//! What runs on the GPU: DWM scales, rounds and composites every live preview
+//! and all six layers. What runs on the CPU: the sphere's icons are blended in
 //! software into one bitmap (which DWM then composites), and the search line,
 //! bar, tooltip and minimized windows' tiles are GDI. No window's pixels are
 //! ever captured or copied.
@@ -47,11 +48,6 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
-};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
@@ -73,12 +69,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_GETICON, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::corner::{key, send_keys};
 use crate::geom::{self, Rect, RectF, Spring, SpringRect};
 use crate::glass::{self, Mips, Pixels};
+use crate::previews::{self, Preview};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
@@ -113,6 +111,10 @@ const ICON_LEGIBLE: f32 = 56.0;
 const FOCUS_H: f32 = 420.0;
 const FOCUS_MIN_GROW: f32 = 1.25;
 const FOCUS_DELAY: f32 = 0.09;
+/// Window previews' (and minimized windows' tiles') corner radius, as a
+/// fraction of their shorter side, and at least CORNER_MIN (96 DPI).
+const CORNER: f32 = 0.10;
+const CORNER_MIN: f32 = 6.0;
 /// Hovered icons grow by this factor.
 const ICON_HOVER: f32 = 1.12;
 /// Pinned icons are drawn this much bigger than the size the sphere's
@@ -181,8 +183,8 @@ enum Pick {
 /// An open window, in the ring around the sphere.
 struct WinCard {
     hwnd: HWND,
-    /// DWM thumbnail; 0 for minimized windows, which get a glass icon tile.
-    thumb: isize,
+    /// Live preview; None for minimized windows, which get a glass icon tile.
+    thumb: Option<Preview>,
     src: RECT,
     title: String,
     subtitle: String,
@@ -195,9 +197,9 @@ struct WinCard {
     visible: bool,
     /// 0 at its spot, 1 grown in front of the sphere.
     focus: Spring,
-    /// A second thumbnail, on the focus layer, while it's grown at all.
-    focus_thumb: isize,
-    /// What was last sent to DWM for each thumbnail, to skip repeats.
+    /// A second preview, on the focus layer, while it's grown at all.
+    focus_thumb: Option<Preview>,
+    /// What was last sent to DWM for each preview, to skip repeats.
     pushed: Option<(Rect, u8, bool)>,
     focus_pushed: Option<(Rect, u8)>,
 }
@@ -349,6 +351,7 @@ impl SphereFrame {
 struct Layers {
     backdrop: HWND,
     windows: HWND,
+    previews: HWND,
     sphere: HWND,
     focus: HWND,
     chrome: HWND,
@@ -371,7 +374,7 @@ pub fn init(hinst: HINSTANCE) {
         let backdrop_class = class("StackFanLauncherBackdrop", backdrop_proc, CreateSolidBrush(BACKDROP));
         let windows_class = class("StackFanLauncherWindows", layer_proc, key_brush);
         let sphere_class = class("StackFanLauncherSphere", layer_proc, null_mut());
-        let focus_class = class("StackFanLauncherFocus", layer_proc, key_brush);
+        let host_class = class("StackFanLauncherPreviews", host_proc, null_mut());
         let chrome_class = class("StackFanLauncherChrome", layer_proc, key_brush);
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let passive = ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
@@ -382,13 +385,15 @@ pub fn init(hinst: HINSTANCE) {
         SetLayeredWindowAttributes(backdrop, 0, 0, LWA_ALPHA);
         let windows = create(passive, &windows_class, backdrop);
         SetLayeredWindowAttributes(windows, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
-        let sphere = create(passive, &sphere_class, windows);
         // Each layer is owned by the one below it, which keeps them in order.
-        let focus = create(passive, &focus_class, sphere);
-        SetLayeredWindowAttributes(focus, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
+        // The previews' hosts have no surface: only the previews in them show.
+        let host = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let previews = create(host, &host_class, windows);
+        let sphere = create(passive, &sphere_class, previews);
+        let focus = create(host, &host_class, sphere);
         let chrome = create(passive, &chrome_class, focus);
         SetLayeredWindowAttributes(chrome, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
-        LAYERS.set(Some(Layers { backdrop, windows, sphere, focus, chrome }));
+        LAYERS.set(Some(Layers { backdrop, windows, previews, sphere, focus, chrome }));
     }
 }
 
@@ -563,10 +568,7 @@ pub fn open_at(x: i32, y: i32) {
         let app = &apps[ai];
         let minimized = unsafe { IsIconic(hwnd) } != 0;
         let frame = win::frame_bounds(hwnd).filter(|f| !f.is_empty() && !minimized);
-        let mut thumb = 0isize;
-        if frame.is_some() && unsafe { DwmRegisterThumbnail(layers.windows, hwnd, &mut thumb) } != 0 {
-            thumb = 0;
-        }
+        let thumb = frame.and_then(|_| Preview::new(layers.previews, hwnd));
         let title = win::title(hwnd);
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
         let subtitle = if minimized { format!("{subtitle} · minimized") } else { subtitle };
@@ -577,10 +579,10 @@ pub fn open_at(x: i32, y: i32) {
             });
         windows.push(WinCard {
             hwnd,
+            icon: if thumb.is_none() { app_icon(app) } else { None },
             thumb,
             src: fan::source_crop(hwnd),
             haystack: format!("{title} {subtitle}").to_lowercase(),
-            icon: if thumb == 0 { app_icon(app) } else { None },
             title,
             subtitle,
             aspect: frame.map_or(1.0, |f| (f.width() as f32 / f.height() as f32).clamp(0.5, 2.6)),
@@ -588,10 +590,15 @@ pub fn open_at(x: i32, y: i32) {
             motion: SpringRect::new(home),
             visible: true,
             focus: Spring::new(0.0),
-            focus_thumb: 0,
+            focus_thumb: None,
             pushed: None,
             focus_pushed: None,
         });
+    }
+    if let Some(p) = windows.iter().find_map(|c| c.thumb.as_ref()) {
+        if !p.rounded() {
+            log!("launcher: previews have square corners");
+        }
     }
 
     // Which windows are on this desktop, asked once per opening. The taskbar
@@ -713,11 +720,11 @@ pub fn open_at(x: i32, y: i32) {
 
     unsafe {
         SetWindowPos(layers.backdrop, HWND_TOPMOST, mon.left, mon.top, mon.width(), mon.height(), SWP_NOACTIVATE);
-        for h in [layers.windows, layers.focus, layers.chrome] {
+        for h in [layers.windows, layers.previews, layers.focus, layers.chrome] {
             SetWindowPos(h, null_mut(), mon.left, mon.top, mon.width(), mon.height(), SWP_NOACTIVATE | SWP_NOZORDER);
             InvalidateRect(h, null(), 0);
         }
-        for h in [layers.backdrop, layers.windows, layers.sphere, layers.focus, layers.chrome] {
+        for h in [layers.backdrop, layers.windows, layers.previews, layers.sphere, layers.focus, layers.chrome] {
             ShowWindow(h, SW_SHOWNOACTIVATE);
         }
         SetTimer(layers.backdrop, TIMER_ID, FRAME_MS, None);
@@ -774,31 +781,29 @@ pub fn cancel() {
 }
 
 fn hide() {
-    let Some(l) = LAUNCHER.with_borrow_mut(|l| l.take()) else { return };
+    let Some(mut l) = LAUNCHER.with_borrow_mut(|l| l.take()) else { return };
     if l.frames > 0 {
         log!(
-            "launcher: {} frame(s), {:.1} ms each on average; sphere drawn {} time(s); {} thumbnail update(s)",
+            "launcher: {} frame(s), {:.1} ms each on average; sphere drawn {} time(s); {} preview update(s), {} made",
             l.frames,
             l.busy * 1000.0 / l.frames as f32,
             l.sphere_frames,
-            l.thumb_updates
+            l.thumb_updates,
+            previews::take_made()
         );
     }
     unsafe {
-        for c in &l.windows {
-            for t in [c.thumb, c.focus_thumb] {
-                if t != 0 {
-                    DwmUnregisterThumbnail(t);
-                }
-            }
+        for c in &mut l.windows {
+            (c.thumb, c.focus_thumb) = (None, None);
         }
+        previews::commit();
         if let Some(layers) = LAYERS.get() {
             KillTimer(layers.backdrop, TIMER_ID);
-            for h in [layers.chrome, layers.focus, layers.sphere, layers.windows, layers.backdrop] {
+            for h in [layers.chrome, layers.focus, layers.sphere, layers.previews, layers.windows, layers.backdrop] {
                 ShowWindow(h, SW_HIDE);
             }
             SetLayeredWindowAttributes(layers.backdrop, 0, 0, LWA_ALPHA);
-            for h in [layers.windows, layers.focus, layers.chrome] {
+            for h in [layers.windows, layers.chrome] {
                 SetLayeredWindowAttributes(h, KEY, 0, LWA_COLORKEY | LWA_ALPHA);
             }
         }
@@ -1364,7 +1369,7 @@ impl Launcher {
         // shrink back to their own spots, which never moved.
         let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
         for (i, c) in self.windows.iter_mut().enumerate() {
-            let grow = rested && c.visible && c.thumb != 0 && self.hovered == Some(Pick::Window(i));
+            let grow = rested && c.visible && c.thumb.is_some() && self.hovered == Some(Pick::Window(i));
             let to = if grow { 1.0 } else { 0.0 };
             if c.visible {
                 c.focus.step(to, dt, FOCUS_FREQ, FOCUS_DAMP);
@@ -1385,7 +1390,7 @@ impl Launcher {
             self.alpha_shown = Some(alpha);
             unsafe {
                 SetLayeredWindowAttributes(layers.backdrop, 0, alpha.0, LWA_ALPHA);
-                for h in [layers.windows, layers.focus, layers.chrome] {
+                for h in [layers.windows, layers.chrome] {
                     SetLayeredWindowAttributes(h, KEY, alpha.1, LWA_COLORKEY | LWA_ALPHA);
                 }
             }
@@ -1404,16 +1409,15 @@ impl Launcher {
         }
     }
 
-    /// Gives each grown card a thumbnail on the focus layer, in front of the
+    /// Gives each grown card a preview on the focus layer, in front of the
     /// sphere, and takes it away once the card is back at its spot. The card
-    /// growing now is registered last, so DWM draws it over any still
-    /// shrinking. If DWM refuses, the card grows on the windows layer instead.
+    /// growing now is made last, so it's drawn over any still shrinking. If
+    /// DWM refuses, the card grows on the previews layer instead.
     fn sync_focus_thumbs(&mut self, layers: Layers) {
         for (i, c) in self.windows.iter_mut().enumerate() {
-            let wanted = c.visible && c.thumb != 0 && c.focus.pos > 0.0;
-            if !wanted && c.focus_thumb != 0 {
-                unsafe { DwmUnregisterThumbnail(c.focus_thumb) };
-                c.focus_thumb = 0;
+            let wanted = c.visible && c.thumb.is_some() && c.focus.pos > 0.0;
+            if !wanted && c.focus_thumb.is_some() {
+                c.focus_thumb = None;
                 (c.pushed, c.focus_pushed) = (None, None);
                 if self.focus_top == Some(i) {
                     self.focus_top = None;
@@ -1421,52 +1425,58 @@ impl Launcher {
             }
         }
         let growing = match self.hovered {
-            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.windows[i].thumb != 0 => i,
+            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.windows[i].thumb.is_some() => i,
             _ => return,
         };
         if self.focus_top == Some(growing) {
             return;
         }
         let c = &mut self.windows[growing];
-        unsafe {
-            if c.focus_thumb != 0 {
-                DwmUnregisterThumbnail(c.focus_thumb);
-            }
-            let mut thumb = 0isize;
-            if DwmRegisterThumbnail(layers.focus, c.hwnd, &mut thumb) != 0 {
-                log!("launcher: no focus thumbnail for \"{}\"; it grows behind the sphere", c.title);
-                thumb = 0;
-            }
-            c.focus_thumb = thumb;
+        // The old one goes first, so the new one is on top of the others.
+        c.focus_thumb = None;
+        c.focus_thumb = Preview::new(layers.focus, c.hwnd);
+        if c.focus_thumb.is_none() {
+            log!("launcher: no focus preview for \"{}\"; it grows behind the sphere", c.title);
         }
         (c.pushed, c.focus_pushed) = (None, None);
         // Also set when registering failed, so it isn't retried every frame.
         self.focus_top = Some(growing);
     }
 
-    /// Sends DWM the thumbnails' places, only where something changed. A
-    /// card with a focus thumbnail hides its windows-layer one.
+    /// Sends DWM the previews' places, only where something changed. A card
+    /// with a focus preview hides its previews-layer one.
     fn push_thumbs(&mut self) {
         let opacity = (255.0 * self.fade).round() as u8;
         for i in 0..self.windows.len() {
-            if self.windows[i].thumb == 0 {
+            if self.windows[i].thumb.is_none() {
                 continue;
             }
             let dest = self.drawn(i);
+            let radius = self.corner(dest);
             let c = &mut self.windows[i];
-            let shown = c.visible && c.focus_thumb == 0;
+            let shown = c.visible && c.focus_thumb.is_none();
             let base = (if shown { dest } else { Rect::default() }, opacity, shown);
-            if c.pushed != Some(base) {
-                set_thumb(c.thumb, dest, c.src, opacity, shown);
+            if c.pushed != Some(base)
+                && let Some(p) = c.thumb.as_mut()
+            {
+                p.place(base.0, c.src, radius, opacity, shown);
                 c.pushed = Some(base);
                 self.thumb_updates += 1;
             }
-            if c.focus_thumb != 0 && c.focus_pushed != Some((dest, opacity)) {
-                set_thumb(c.focus_thumb, dest, c.src, opacity, true);
+            if c.focus_pushed != Some((dest, opacity))
+                && let Some(p) = c.focus_thumb.as_mut()
+            {
+                p.place(dest, c.src, radius, opacity, true);
                 c.focus_pushed = Some((dest, opacity));
                 self.thumb_updates += 1;
             }
         }
+        previews::commit();
+    }
+
+    /// The corner radius of a window preview or tile drawn at `r`.
+    fn corner(&self, r: Rect) -> f32 {
+        (CORNER * r.width().min(r.height()) as f32).max(CORNER_MIN * self.scale)
     }
 
     /// Draws the sphere's icons back to front and hands the pixels to DWM,
@@ -1534,7 +1544,7 @@ impl Launcher {
     fn invalidate_moving(&mut self, layers: Layers) {
         let pad = self.px(10.0);
         let tiles: Vec<Rect> = (0..self.windows.len())
-            .filter(|&i| self.windows[i].thumb == 0 && self.windows[i].visible)
+            .filter(|&i| self.windows[i].thumb.is_none() && self.windows[i].visible)
             .map(|i| inflate(self.drawn(i), pad, pad))
             .collect();
         if tiles != self.painted_tiles {
@@ -1572,7 +1582,7 @@ impl Launcher {
         unsafe {
             self.paint_search(hdc);
             for (i, c) in self.windows.iter().enumerate() {
-                if c.visible && c.thumb == 0 {
+                if c.visible && c.thumb.is_none() {
                     self.paint_tile(hdc, i, self.drawn(i));
                 }
             }
@@ -1593,9 +1603,11 @@ impl Launcher {
         }
     }
 
-    /// An opaque glass tile for a minimized window, rendered once per size.
+    /// An opaque glass tile for a minimized window, rendered once per size,
+    /// with the corners of a live preview of its size.
     unsafe fn paint_tile(&self, hdc: HDC, i: usize, r: Rect) {
         let (w, h) = (r.width().max(1), r.height().max(1));
+        let radius = self.corner(r);
         let mut tiles = self.tiles.borrow_mut();
         let px = tiles.entry((i, w, h)).or_insert_with(|| {
             let style = glass::Style {
@@ -1606,7 +1618,10 @@ impl Launcher {
                 hot: false,
                 dim: true,
             };
-            glass::tile(w as usize, h as usize, self.windows[i].icon.as_ref(), &style)
+            let mut px = glass::tile_rounded(w as usize, h as usize, self.windows[i].icon.as_ref(), &style, radius);
+            // The color key leaves out what's past the corners.
+            glass::cut_corners(&mut px, radius, [0xFF, 0x00, 0xFF]);
+            px
         });
         unsafe { blit(hdc, r.left, r.top, w, h, &px.data) };
     }
@@ -1667,10 +1682,13 @@ impl Launcher {
         };
         unsafe {
             if let Pick::Window(_) = pick {
-                // A ring, and a softer second ring outside it as a glow.
+                // A ring, and a softer second ring outside it as a glow, both
+                // following the preview's corners.
                 let ring = self.px(2.0).max(2);
-                frame(hdc, inflate(r, self.px(3.0) + ring, self.px(3.0) + ring), ring, dim(self.accent));
-                frame(hdc, inflate(r, ring, ring), ring, self.accent);
+                let radius = self.corner(r).round() as i32;
+                let glow = self.px(3.0) + ring;
+                round_frame(hdc, inflate(r, glow + ring, glow + ring), ring, radius + glow + ring, dim(self.accent));
+                round_frame(hdc, inflate(r, ring, ring), ring, radius + ring, self.accent);
             }
 
             // Tooltip below (above near the bottom), like FL's.
@@ -1698,22 +1716,6 @@ impl Launcher {
     }
 }
 
-fn set_thumb(thumb: isize, dest: Rect, src: RECT, opacity: u8, visible: bool) {
-    let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION
-            | DWM_TNP_RECTSOURCE
-            | DWM_TNP_OPACITY
-            | DWM_TNP_VISIBLE
-            | DWM_TNP_SOURCECLIENTAREAONLY,
-        rcDestination: dest.to_win(),
-        rcSource: src,
-        opacity,
-        fVisible: visible as _,
-        fSourceClientAreaOnly: 0,
-    };
-    unsafe { DwmUpdateThumbnailProperties(thumb, &props) };
-}
-
 /// The accent color at half strength over the backdrop, for the glow ring.
 fn dim(c: COLORREF) -> COLORREF {
     let ch = |shift: u32| (((c >> shift) & 0xFF) / 2 + 8) as u8;
@@ -1729,17 +1731,20 @@ unsafe fn fill(hdc: HDC, r: Rect, color: COLORREF) {
     }
 }
 
-/// A rectangle outline `width` pixels thick, inside `r`.
-unsafe fn frame(hdc: HDC, r: Rect, width: i32, color: COLORREF) {
+/// A rounded rectangle outline `width` pixels thick, inside `r`, whose
+/// outer corners have `radius`.
+unsafe fn round_frame(hdc: HDC, r: Rect, width: i32, radius: i32, color: COLORREF) {
     unsafe {
-        for side in [
-            Rect { bottom: r.top + width, ..r },
-            Rect { top: r.bottom - width, ..r },
-            Rect { right: r.left + width, ..r },
-            Rect { left: r.right - width, ..r },
-        ] {
-            fill(hdc, side, color);
-        }
+        let pen = CreatePen(PS_SOLID, width, color);
+        let old_pen = SelectObject(hdc, pen);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        // The pen is centered on the outline RoundRect traces.
+        let half = width / 2;
+        let d = 2 * (radius - half).max(0);
+        RoundRect(hdc, r.left + half, r.top + half, r.right - half + 1, r.bottom - half + 1, d, d);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
     }
 }
 
@@ -1861,7 +1866,6 @@ pub fn preview_tiles(path: &str) {
 #[derive(Clone, Copy)]
 enum Layer {
     Windows,
-    Focus,
     Chrome,
 }
 
@@ -1883,8 +1887,6 @@ unsafe fn paint(hwnd: HWND, layer: Layer) {
                 {
                     match layer {
                         Layer::Windows => l.paint_windows(mem),
-                        // Only the color key: its thumbnails are drawn by DWM.
-                        Layer::Focus => {}
                         Layer::Chrome => l.paint_chrome(mem),
                     }
                 }
@@ -1952,7 +1954,7 @@ unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
-/// The windows, sphere, focus and chrome layers: click-through, painted on demand.
+/// The windows, sphere and chrome layers: click-through, painted on demand.
 unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
@@ -1960,12 +1962,19 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         WM_PAINT if LAYERS.get().is_some_and(|l| hwnd != l.sphere) => {
             let layer = match LAYERS.get() {
                 Some(l) if hwnd == l.chrome => Layer::Chrome,
-                Some(l) if hwnd == l.focus => Layer::Focus,
                 _ => Layer::Windows,
             };
             unsafe { paint(hwnd, layer) };
             0
         }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The previews and focus layers: click-through, and with no surface to paint.
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1976,6 +1985,55 @@ mod tests {
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect { left, top, right, bottom }
+    }
+
+    #[test]
+    fn previews_keep_their_windows_shape_and_never_overlap() {
+        let aspects = [0.73, 0.85, 1.7, 1.68, 2.4, 0.5, 1.33];
+        for ((w, h), scale, n) in
+            [((2560, 1440), 1.0, 9), ((1440, 2560), 1.5, 14), ((3440, 1440), 1.0, 24), ((1920, 1080), 1.25, 5), ((2560, 1440), 1.5, 30)]
+        {
+            let mut l = launcher_on((w, h), scale, 40, n);
+            for (i, c) in l.windows.iter_mut().enumerate() {
+                c.aspect = aspects[i % aspects.len()];
+            }
+            l.relayout();
+            for c in &mut l.windows {
+                c.motion = SpringRect::new(c.slot);
+            }
+            let content = content_area(w, h, scale);
+            let spots: Vec<Rect> = (0..n).map(|i| l.drawn(i)).collect();
+            let heights: Vec<i32> = spots.iter().map(|r| r.height()).collect();
+            println!("{w}x{h}@{scale}, {n} windows: heights {heights:?}");
+            for (i, r) in spots.iter().enumerate() {
+                let what = format!("{w}x{h}@{scale} preview {i}");
+                // The whole window, unstretched (give or take rounding to pixels).
+                let aspect = r.width() as f32 / r.height() as f32;
+                assert!((aspect - l.windows[i].aspect).abs() < 1.5 / r.height() as f32 * aspect.max(1.0) + 0.02, "{what}: {r:?}");
+                assert!(
+                    r.left as f32 >= content.x - 1.0 && r.right as f32 <= content.right() + 1.0,
+                    "{what}: inside the content area"
+                );
+                for (j, o) in spots.iter().enumerate().skip(i + 1) {
+                    let overlap = r.left.max(o.left) < r.right.min(o.right) && r.top.max(o.top) < r.bottom.min(o.bottom);
+                    assert!(!overlap, "{what} overlaps {j}: {r:?} {o:?}");
+                }
+                // Corners: rounded, never past half the shorter side, the same for its tile.
+                let radius = l.corner(*r);
+                assert!(radius >= CORNER_MIN * scale && radius <= r.width().min(r.height()) as f32 / 2.0, "{what}: radius {radius}");
+                // It grows from there, still whole.
+                l.windows[i].focus = Spring::new(1.0);
+                let grown = l.drawn(i);
+                l.windows[i].focus = Spring::new(0.0);
+                let ga = grown.width() as f32 / grown.height() as f32;
+                assert!((ga - l.windows[i].aspect).abs() < 0.02, "{what}: grown {grown:?}");
+                assert!(grown.height() >= r.height(), "{what}: grows");
+            }
+            // Same-sized previews: everything shown at once is one height (rows)
+            // or close to it (a ring tapering a little).
+            let (lo, hi) = (*heights.iter().min().unwrap(), *heights.iter().max().unwrap());
+            assert!(hi as f32 <= lo as f32 * 1.6, "{w}x{h}@{scale}: heights {lo}..{hi}");
+        }
     }
 
     #[test]
@@ -2105,7 +2163,7 @@ mod tests {
                 let home = RectF { x: 100.0, y: 100.0, w: 10.0, h: 10.0 };
                 WinCard {
                     hwnd: null_mut(),
-                    thumb: 0,
+                    thumb: None,
                     src: RECT { left: 0, top: 0, right: 0, bottom: 0 },
                     title: format!("win {n}"),
                     subtitle: String::new(),
@@ -2116,7 +2174,7 @@ mod tests {
                     motion: SpringRect::new(home),
                     visible: true,
                     focus: Spring::new(0.0),
-                    focus_thumb: 0,
+                    focus_thumb: None,
                     pushed: None,
                     focus_pushed: None,
                 }

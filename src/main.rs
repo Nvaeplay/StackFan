@@ -25,6 +25,7 @@ mod hud;
 mod launcher;
 mod log;
 mod osd;
+mod previews;
 mod quicknote;
 mod recognizer;
 mod recorder;

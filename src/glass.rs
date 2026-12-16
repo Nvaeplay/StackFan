@@ -48,10 +48,14 @@ impl Rgba {
 
 /// Renders a `w` x `h` tile.
 pub fn tile(w: usize, h: usize, icon: Option<&Pixels>, style: &Style) -> Pixels {
+    tile_rounded(w, h, icon, style, 0.24 * w.min(h) as f32)
+}
+
+/// Renders a `w` x `h` tile with corners of `radius` pixels.
+pub fn tile_rounded(w: usize, h: usize, icon: Option<&Pixels>, style: &Style, radius: f32) -> Pixels {
     let s = style.scale;
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
-    let radius = 0.24 * wf.min(hf);
     let trimmed = icon.map(trim);
     let icon = trimmed.as_ref();
     let tint = icon.map_or([0.45, 0.5, 0.6], tint_of);
@@ -415,6 +419,20 @@ pub fn draw_here(
                 canvas[o + c] = ((col[c] * a + canvas[o + c] as u32 * inv + 127) / 255) as u8;
             }
             canvas[o + 3] = ((255 * a + canvas[o + 3] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Paints `bgr` over the pixels of a tile drawn with corners of `radius`
+/// that lie wholly outside it, for a color-keyed layer to leave out.
+pub fn cut_corners(p: &mut Pixels, radius: f32, bgr: [u8; 3]) {
+    let (cx, cy) = (p.w as f32 / 2.0, p.h as f32 / 2.0);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if sd_round_rect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, cx - 0.5, cy - 0.5, radius) >= 0.5 {
+                let o = (y * p.w + x) * 4;
+                p.data[o..o + 3].copy_from_slice(&bgr);
+            }
         }
     }
 }

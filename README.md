@@ -45,7 +45,9 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     to make room when many windows are shown (never so far that icons get
     hard to read). Searching or filtering springs it to the size for what's
     left, so with only pinned apps showing it's at full size;
-  - every open window as a live preview, in a compact ring hugging the sphere.
+  - every open window as a live preview with rounded corners (a tenth of its
+    shorter side; minimized windows' icon tiles too), in a compact ring
+    hugging the sphere.
     Few windows get big cards beside it; more windows get smaller cards and
     extra rings (on a crowded portrait monitor, rows beside the sphere). They
     spring out from where the windows really are, then hold still: no idle
@@ -145,22 +147,26 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 | Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
-| Launcher | Five layered topmost windows: backdrop (takes all input), window previews, icon sphere, focus (a second DWM thumbnail of the grown preview, so it shows in front of the sphere), hover ring and tooltip |
+| Launcher | Six topmost windows: backdrop (takes all input), search line and bar, window previews, icon sphere, focus (a second preview of the grown window, so it shows in front of the sphere), hover ring and tooltip |
+| Rounded previews | A DWM thumbnail in DirectComposition visuals with a rounded, antialiased clip (`src/previews.rs`), from dwmapi's undocumented `DwmpCreateSharedThumbnailVisual` (ordinal 147); square DWM thumbnails if that's unavailable |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 
 DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards
 would need Windows.Graphics.Capture plus Direct2D rendering.
 
 What the GPU does in the launcher: DWM scales and composites every live
-preview (including the grown one) and all five layers; no window's pixels are
-captured. What the CPU does: the sphere's icons are blended in software into
+preview (including the grown one) and all six layers, and clips the previews'
+corners; no window's pixels are captured. What the CPU does: the sphere's icons are blended in software into
 one bitmap per frame that DWM then composites, and the search line, bar,
 tooltip and minimized windows' tiles are drawn with GDI. To keep that down, the
 sphere is only redrawn when its picture changes (it still redraws every frame
-while it spins or resizes, and never while it's hidden), a thumbnail's place is
-only sent to DWM when it changed, and the layers' opacity is only set while
-they fade in.
-The close log line counts frames, sphere redraws and thumbnail updates. Moving
+while it spins or resizes, and never while it's hidden), a preview's place is
+only sent when it changed, and the layers' opacity is only set while they fade
+in. A rounded preview's thumbnail can't be resized once made, so it's scaled,
+and made again at its new size when it would blur (grown past 1.1x) or, once
+it holds still, when shrunk past 0.8x.
+The close log line counts frames, sphere redraws, preview updates and
+thumbnails made. Moving
 the sphere to the GPU would mean Direct2D/DirectComposition through COM, which
 the `windows-sys` bindings this project uses don't cover; not done.
 
