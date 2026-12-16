@@ -16,6 +16,8 @@
 
 mod corner;
 mod desktop;
+mod explorer_shell;
+mod explorer_tree;
 mod fan;
 mod geom;
 mod gestures;
@@ -42,6 +44,9 @@ mod swap;
 mod taskbar;
 mod tray;
 mod win;
+mod workspace;
+mod workspace_cli;
+mod workspace_menu;
 mod zoom;
 
 use std::mem::zeroed;
@@ -82,6 +87,10 @@ pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
 pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
+/// Posted by a file manager request (explorer_shell): wparam is its id.
+pub const WM_APP_MANAGER_OPENED: u32 = WM_APP + 13;
+/// Posted by the workspace watcher: a member window closed.
+pub const WM_APP_WORKSPACE_PRUNE: u32 = WM_APP + 14;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
@@ -151,6 +160,15 @@ fn main() {
         stack::probe();
         return;
     }
+    // `--workspace HWND STEP...`: runs launcher menu commands on window HWND
+    // through the same code the menu uses, in this process (see
+    // workspace_cli). Used by the acceptance harness.
+    if let Some(i) = args.iter().position(|a| a == "--workspace") {
+        shell::init();
+        settings::load();
+        workspace_cli::run(&args[i + 1..]);
+        return;
+    }
 
     unsafe {
         // Started by Reload: the old copy is still shutting down, so wait for it
@@ -198,6 +216,7 @@ fn main() {
         hud::init(hinst);
         studio::init(hinst);
         settings::load();
+        workspace::init(control, WM_APP_MANAGER_OPENED, WM_APP_WORKSPACE_PRUNE);
         gestures::load();
         osd::init(hinst);
         tray::add(control);
@@ -285,6 +304,8 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => quicknote::open(),
         WM_APP_TOGGLE_FAN => toggle_fan_gesture(hwnd, wparam as isize as i32, lparam as i32),
+        WM_APP_MANAGER_OPENED => workspace::on_opened(wparam as u32),
+        WM_APP_WORKSPACE_PRUNE => workspace::on_member_closed(),
         WM_DESTROY => {
             tray::remove(hwnd);
             unsafe { PostQuitMessage(0) };

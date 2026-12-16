@@ -4,6 +4,7 @@
 
 use std::sync::Mutex;
 
+use crate::explorer_shell::Provider;
 use crate::log;
 use crate::rim::Contour;
 use crate::zoom::{DEFAULT_ZOOM, ZOOM_RANGE};
@@ -47,6 +48,9 @@ pub struct Settings {
     pub zoom: f32,
     /// The glass contour around launcher previews (`launcher.contour`).
     pub contour: Contour,
+    /// The file manager a launcher split opens next to a window that isn't
+    /// one (`workspace.file_manager`). File managers split with their own kind.
+    pub file_manager: Provider,
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -114,6 +118,7 @@ impl Default for Settings {
             builtin: [true; Builtin::ALL.len()],
             zoom: DEFAULT_ZOOM,
             contour: Contour::Slim,
+            file_manager: Provider::Explorer,
         }
     }
 }
@@ -211,6 +216,12 @@ fn format(s: &Settings) -> String {
         s.zoom,
         s.contour.id()
     ));
+    out.push_str(&format!(
+        "# The file manager the launcher's Split opens beside other apps:\n\
+         # explorer, arke, files, dopus or totalcmd. Launcher > right-click a window.\n\
+         workspace.file_manager = {}\n",
+        s.file_manager.id()
+    ));
     out
 }
 
@@ -232,6 +243,7 @@ fn parse(text: &str) -> Settings {
             "gesture.hud" => s.hud = v != "false",
             "launcher.zoom" => s.zoom = v.parse().unwrap_or(s.zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
             "launcher.contour" => s.contour = Contour::ALL.into_iter().find(|c| c.id() == v).unwrap_or(s.contour),
+            "workspace.file_manager" => s.file_manager = Provider::from_id(v).unwrap_or(s.file_manager),
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
                     s.builtin[b.index()] = v != "false";
@@ -258,6 +270,7 @@ mod tests {
             builtin: [true, false, true],
             zoom: 2.0,
             contour: Contour::Lens,
+            file_manager: Provider::Arke,
         };
         assert_eq!(parse(&format(&s)), s);
     }

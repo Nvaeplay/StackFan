@@ -47,6 +47,8 @@ pub enum Action {
     Lock,
     /// Two windows trade places and sizes (see swap.rs).
     SwapWindows,
+    /// Splits the window under the cursor with a file manager (see workspace.rs).
+    SplitWithFileManager,
 }
 
 pub struct Preset {
@@ -80,6 +82,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { group: "Windows", label: "Show desktop", action: keys(VK_D, MOD_WIN) },
     Preset { group: "Windows", label: "Switch to last app", action: keys(VK_TAB, MOD_ALT) },
     Preset { group: "Windows", label: "Swap two windows", action: Action::SwapWindows },
+    Preset { group: "Windows", label: "Split with file manager", action: Action::SplitWithFileManager },
     Preset { group: "System", label: "Start menu", action: keys(VK_LWIN, 0) },
     Preset { group: "System", label: "Search", action: keys(VK_S, MOD_WIN) },
     Preset { group: "System", label: "Settings", action: keys(VK_I, MOD_WIN) },
@@ -137,6 +140,7 @@ impl Action {
             Action::ToggleFan => "toggle-fan".into(),
             Action::Lock => "lock".into(),
             Action::SwapWindows => "swap-windows".into(),
+            Action::SplitWithFileManager => "split-file-manager".into(),
         }
     }
 
@@ -154,6 +158,7 @@ impl Action {
             Action::ToggleFan,
             Action::Lock,
             Action::SwapWindows,
+            Action::SplitWithFileManager,
         ]
         .into_iter()
             .find(|a| a.id() == s)
@@ -173,6 +178,7 @@ impl Action {
                 unsafe { LockWorkStation() };
             }
             Action::SwapWindows => crate::swap::swap(from, (x, y)),
+            Action::SplitWithFileManager => crate::workspace::split_at(from),
         }
     }
 }
