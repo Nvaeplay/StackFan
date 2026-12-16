@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 use std::path::Path;
 
 use crate::explorer_shell::{
-    FolderCheck, Frame, Launch, Opened, Plan, Progress, Provider, Shell, Source, WindowId, assess, assess_final, choose_provider, Want, dir_argument,
+    Answer, FolderCheck, Frame, Launch, Opened, Plan, Progress, Provider, Shell, Source, WindowId, assess, assess_final, choose_provider, Want, dir_argument,
     launch_command, provider_from, run, wants_source_folder,
 };
 
@@ -22,6 +22,14 @@ fn id(n: usize) -> WindowId {
 
 fn frame(n: usize, tabs: usize, folder: Option<&str>) -> Frame {
     Frame { id: id(n), tabs, folder: folder.map(String::from), shown: true }
+}
+
+/// A program launch's argument string (a protocol launch's whole URI).
+fn args_of(l: &Launch) -> String {
+    match l {
+        Launch::Program { args, .. } => args.clone(),
+        Launch::Uri(u) => u.clone(),
+    }
 }
 
 fn window(n: usize, confirmed: bool) -> Progress {
@@ -49,7 +57,7 @@ fn the_users_new_window_is_never_taken_for_ours_when_a_folder_was_asked_for() {
     assert_eq!(assess(&before, &users, Want::Folder("D:\\work")), Progress::Waiting);
     let both = [frame(2, 1, Some("E:\\photos")), frame(3, 1, Some("D:\\work"))];
     assert_eq!(assess(&before, &both, Want::Folder("D:\\work")), Progress::Done(Opened::Ambiguous));
-    assert_eq!(assess_final(&before, &users), Opened::Ambiguous);
+    assert_eq!(assess_final(&before, &users, &Answer::NoReply), Opened::Ambiguous);
 }
 
 /// The user's own new window on the very folder asked for can't be told from
@@ -62,26 +70,23 @@ fn a_user_window_on_the_same_folder_is_indistinguishable() {
     assert_eq!(assess(&before, &users, Want::Folder("D:\\work")), window(2, true));
 }
 
-/// Splitting an app with Explorer (no folder asked for): a user's own new
-/// window already on a folder isn't taken for the default window, which
-/// opens on Home or This PC (no filesystem path).
+/// Splitting an app with Explorer (no folder asked for): a lone new window
+/// can't be told from one the user opened, so it's only reported as Default,
+/// which the launcher asks the user to confirm before moving it.
 #[test]
-fn with_no_folder_asked_for_a_users_window_on_a_real_folder_is_not_claimed() {
+fn with_no_folder_asked_for_a_lone_new_window_is_only_a_default() {
     let before = [frame(1, 1, Some(r"D:\work"))];
     let users = [frame(1, 1, Some(r"D:\work")), frame(2, 1, Some(r"E:\photos"))];
-    assert_eq!(assess(&before, &users, Want::NoFolder), Progress::Waiting);
-    assert_eq!(assess_final(&before, &users), Opened::Ambiguous);
+    assert_eq!(assess(&before, &users, Want::Any), window(2, false));
 }
 
-/// The other side of that rule: when "Open File Explorer to" is set to a
-/// real folder (a OneDrive folder, say), Explorer's own default window shows
-/// a path, is never taken, and every app split with Explorer ends Ambiguous.
+/// "Open File Explorer to" set to a real folder (a OneDrive folder, say):
+/// Explorer's own default window is reported as Default too, not lost.
 #[test]
-fn a_default_window_opening_on_a_real_folder_is_never_taken() {
+fn a_default_window_opening_on_a_real_folder_is_reported_as_default() {
     let before = [frame(1, 1, None)];
     let ours = [frame(1, 1, None), frame(2, 1, Some(r"C:\Users\u\OneDrive"))];
-    assert_eq!(assess(&before, &ours, Want::NoFolder), Progress::Waiting);
-    assert_eq!(assess_final(&before, &ours), Opened::Ambiguous);
+    assert_eq!(assess(&before, &ours, Want::Any), window(2, false));
 }
 
 /// Two windows on one folder are told apart by handle, not by folder or title.
@@ -116,7 +121,7 @@ fn a_window_that_never_shows_is_a_timeout_not_a_claim() {
     let before = [frame(1, 1, None)];
     let hidden = [frame(1, 1, None), Frame { shown: false, ..frame(2, 1, Some("D:\\work")) }];
     assert_eq!(assess(&before, &hidden, Want::Folder("D:\\work")), Progress::Waiting);
-    assert_eq!(assess_final(&before, &hidden), Opened::TimedOut);
+    assert_eq!(assess_final(&before, &hidden, &Answer::NoReply), Opened::TimedOut);
 }
 
 /// "Launch folder windows in a separate process" off: explorer.exe hands the
@@ -130,8 +135,8 @@ fn an_open_forwarded_to_the_running_explorer_is_still_found() {
             self.0 += 1;
             Some(if self.0 < 3 { vec![frame(1, 1, None)] } else { vec![frame(1, 1, None), frame(2, 1, Some(r"D:\work"))] })
         }
-        fn read_folder(&mut self, _: WindowId) -> Option<String> {
-            None
+        fn read_folder(&mut self, _: WindowId) -> Answer {
+            Answer::NoReply
         }
         fn source_ok(&mut self) -> bool {
             true
@@ -257,14 +262,14 @@ fn decision(source: Source, provider: Provider, manager_windows_open: bool) -> R
     Ok(launch)
 }
 
-/// Directory Opus has no launch without a folder, and a folder is only
-/// passed from an Explorer source, which always opens Explorer. So neither
-/// a Directory Opus window nor an app with Opus preferred can ever split.
+/// Directory Opus without a folder (an Opus window or an app with Opus
+/// preferred) opens a new default Lister.
 #[test]
-fn directory_opus_is_never_launched() {
-    assert_eq!(decision(Source::Manager(Provider::DirectoryOpus), Provider::DirectoryOpus, true).err(), Some(Opened::Unsupported));
-    assert_eq!(decision(Source::App, Provider::DirectoryOpus, true).err(), Some(Opened::Unsupported));
-    assert_eq!(decision(Source::App, Provider::DirectoryOpus, false).err(), Some(Opened::Unsupported));
+fn directory_opus_opens_a_default_lister() {
+    for source in [Source::Manager(Provider::DirectoryOpus), Source::App] {
+        let l = decision(source, Provider::DirectoryOpus, true).unwrap();
+        assert_eq!(args_of(&l), "/cmd Go NEW");
+    }
 }
 
 /// Files may only be launched with no Files window open, but splitting a
@@ -279,13 +284,13 @@ fn a_files_window_can_never_split_with_files() {
 #[test]
 fn same_manager_splits_open_the_same_folder_where_it_can_be_read() {
     let arke = decision(Source::Manager(Provider::Arke), Provider::Arke, true).unwrap();
-    assert_eq!(arke.args, r"--new-window D:\work");
+    assert_eq!(args_of(&arke), r"--new-window D:\work");
     let explorer = decision(Source::Manager(Provider::Explorer), Provider::Explorer, true).unwrap();
-    assert_eq!(explorer.args, r#""D:\work""#);
+    assert_eq!(args_of(&explorer), r#""D:\work""#);
     let tc = decision(Source::Manager(Provider::TotalCommander), Provider::TotalCommander, true).unwrap();
-    assert_eq!(tc.args, "/N", "Total Commander's folder isn't read: a new window on its start folder");
+    assert_eq!(args_of(&tc), "/N", "Total Commander's folder isn't read: a new window on its start folder");
     let app = decision(Source::App, Provider::Arke, true).unwrap();
-    assert_eq!(app.args, "--new-window");
+    assert_eq!(args_of(&app), "--new-window");
 }
 
 /// Arke and Files read their command line with the standard rules: the
@@ -301,11 +306,12 @@ fn arke_and_files_get_the_folder_back_exactly() {
         r"C:\a,b;c %PATH% & ^ 'q'",
         "C:\\tab\there",
     ] {
-        for (p, flag) in [(Provider::Arke, "--new-window"), (Provider::Files, "-Directory")] {
-            let l = launch_command(p, Some(folder), Path::new(r"X:\m.exe")).unwrap();
-            let parsed = argv(&format!("m.exe {}", l.args));
-            assert_eq!(parsed[1..], [flag.to_string(), folder.to_string()], "{p:?} {folder:?}: {}", l.args);
-        }
+        let l = launch_command(Provider::Arke, Some(folder), Path::new(r"X:\m.exe")).unwrap();
+        let parsed = argv(&format!("m.exe {}", args_of(&l)));
+        assert_eq!(parsed[1..], ["--new-window".to_string(), folder.to_string()], "{folder:?}: {}", args_of(&l));
+        // Files takes the folder in its own new-window URI, percent-encoded.
+        let files = launch_command(Provider::Files, Some(folder), Path::new(r"X:\Files.exe")).unwrap();
+        assert!(matches!(&files, Launch::Uri(u) if u.contains("?folder=") && !u.contains(' ')), "{folder:?}: {files:?}");
     }
 }
 
@@ -313,10 +319,10 @@ fn arke_and_files_get_the_folder_back_exactly() {
 /// syntax; a drive root stays bare so its backslash survives.
 #[test]
 fn total_commander_and_opus_quote_the_folder_in_their_own_syntax() {
-    let tc = |f| launch_command(Provider::TotalCommander, Some(f), Path::new("t.exe")).unwrap().args;
+    let tc = |f| args_of(&launch_command(Provider::TotalCommander, Some(f), Path::new("t.exe")).unwrap());
     assert_eq!(tc(r"D:\Some Dir\"), r#"/N /L="D:\Some Dir""#);
     assert_eq!(tc(r"C:\"), r"/N /L=C:\");
     assert_eq!(tc(r"\\server\share\ünï"), r#"/N /L="\\server\share\ünï""#);
-    let opus = |f| launch_command(Provider::DirectoryOpus, Some(f), Path::new("d.exe")).unwrap().args;
+    let opus = |f| args_of(&launch_command(Provider::DirectoryOpus, Some(f), Path::new("d.exe")).unwrap());
     assert_eq!(opus(r"D:\Some Dir\"), r#"/open "D:\Some Dir""#);
 }

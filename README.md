@@ -96,8 +96,8 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     own frame, or its monitor's work area if it was maximized, so a
     FancyZones zone keeps its size: the split never spills out of it.
   - A new window is only moved straight away when StackFan saw it showing
-    the folder it asked for (Explorer and Arke opened from an Explorer or
-    Arke window). Otherwise one new window of that file manager appearing
+    the folder it asked for (Explorer opened from an Explorer window, Arke
+    from an Explorer or Arke window). Otherwise one new window of that file manager appearing
     could be one you opened yourself, so nothing moves: the window's menu
     then offers **Put the new ... window here (check it's the one just
     opened)**, which you pick once you've seen it. While it opens, the menu
@@ -139,16 +139,23 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 
   | File manager | New window command | Folder | Checked against |
   |---|---|---|---|
-  | File Explorer | `explorer.exe "<folder>"` (none: its start location) | seen in the new window | Windows docs; offscreen tests |
-  | Arke | `arke.exe --new-window "<folder>"` | asked the new window (Arke's state message) | Arke 0.13.2 (installed here) and its v0.13.2 source; offscreen tests |
-  | Files | `files-stable.exe -Directory "<folder>"` (or `files-preview.exe`), only when no Files window is open | not reported: confirm in the menu | Files 4.4 source; not installed here |
-  | Directory Opus | `dopusrt.exe /open "<folder>"` (needs a folder) | not reported: confirm in the menu | DOpusRT reference; not installed here |
-  | Total Commander | `TOTALCMD64.EXE /N /L="<folder>"` | not reported: confirm in the menu | TC command-line help; not installed here |
+  | File Explorer | `explorer.exe "<folder>"`; none: its start location | folder: seen in the new window. Start location: confirm | Windows docs; offscreen tests |
+  | Arke | `arke.exe --new-window "<folder>"` | folder: asked of the new window (Arke's `state` message). None: confirm | Arke 0.13.2 (installed here) and its v0.13.2 source; offscreen tests |
+  | Files | folder: `files-stable:?folder=<encoded>` (Files' own new-window link, `files-preview:` for Preview); none: `files-stable.exe`, only while no Files window is open | not reported: confirm | Files 4.4 source; not installed here |
+  | Directory Opus | `dopusrt.exe /open "<folder>"`; none: `dopusrt.exe /cmd Go NEW` (a default Lister) | not reported: confirm | Directory Opus manual (DOpusRT, Go NEW); not installed here |
+  | Total Commander | `TOTALCMD64.EXE /N /L="<folder>"`; none: `/N` | not reported: confirm | TC command-line help; not installed here |
 
-  A tab opened in an existing window, two new windows at once, no window
-  within the time limit (5 s; Arke up to 10 s while its window is asked for
-  its folder), or a source window that closed meanwhile all end with nothing
-  moved and a short note.
+  The folder is the source window's when it can be read: any file manager
+  opened from an Explorer window, and Arke opened from an Arke window. Apps,
+  and other file managers' windows, open the manager on its start location.
+  "Confirm" means the menu offers the new window instead of moving it (see
+  above).
+
+  A tab opened in an existing window, two new windows at once, a window
+  showing another folder, no window within the time limit (5 s; Arke up to
+  10 s while its window is asked for its folder; up to 20 s more queued
+  behind an earlier request), or a source window that closed meanwhile all
+  end with nothing moved and a short note.
 - **Your own gestures:** record a mouse gesture and give it an action.
   - **Record:** tray icon > Record a gesture… The screen dims and a box opens
     in the middle. Nothing is recorded yet, so move the cursor to where you
