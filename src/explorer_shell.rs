@@ -9,8 +9,8 @@
 //!   IFolderView/IPersistFolder2. Opens `%WINDIR%\explorer.exe <folder>`.
 //! - Arke 0.13.2 (source tag v0.13.2, the version installed here): `arke.exe
 //!   --new-window [folder]` (crates/app/src/cli.rs, instance.rs), and the
-//!   integration API's `state` request over WM_COPYDATA for the folder
-//!   (docs/integration.md). Arke is single-instance: the new window belongs to
+//!   integration API's `state` request over WM_COPYDATA for the folder of the
+//!   source window and of the new one (docs/integration.md). Arke is single-instance: the new window belongs to
 //!   the process already running.
 //! - Files 4.4 (source tag v4.4; not installed here): `files-stable.exe
 //!   -Directory <folder>` (Utils/CommandLine/CommandLineParser.cs). Program.cs
@@ -93,7 +93,10 @@ const PERSISTFOLDER2_GET_CUR_FOLDER: usize = 5;
 
 /// How long an open waits for its window, and how often it looks.
 const POLL: Duration = Duration::from_millis(100);
-const POLLS: u32 = 50;
+const DEADLINE: Duration = Duration::from_secs(5);
+const ARKE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long one question to an Arke window may take.
+const ARKE_ASK_MS: u32 = 1000;
 /// Finished results kept for callers that never collect them.
 const MAX_RESULTS: usize = 64;
 
@@ -696,7 +699,7 @@ fn arke_folder(hwnd: HWND) -> Option<String> {
     let cds = COPYDATASTRUCT { dwData: ARKE_COPYDATA, cbData: request.len() as u32, lpData: request.as_ptr() as *mut c_void };
     let mut result = 0usize;
     // No SMTO_BLOCK: the reply arrives as a message sent to `ours` while this waits.
-    let sent = unsafe { SendMessageTimeoutW(hwnd, WM_COPYDATA, ours as WPARAM, &cds as *const _ as LPARAM, SMTO_ABORTIFHUNG, 2000, &mut result) };
+    let sent = unsafe { SendMessageTimeoutW(hwnd, WM_COPYDATA, ours as WPARAM, &cds as *const _ as LPARAM, SMTO_ABORTIFHUNG, ARKE_ASK_MS, &mut result) };
     unsafe { DestroyWindow(ours) };
     let reply = ARKE_REPLY.with(|r| r.borrow_mut().take());
     if sent == 0 || result == 0 {
@@ -913,13 +916,25 @@ pub(crate) mod json {
     }
 }
 
+/// What is known about the folder a new window shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderCheck {
+    /// The source window's folder, seen in the new window itself. Explorer
+    /// and Arke opened on a folder only ever report this.
+    Confirmed,
+    /// The source window's folder was passed on the command line, but the
+    /// manager can't report what its window shows (Files, Directory Opus,
+    /// Total Commander).
+    Unverified,
+    /// No folder was asked for: the manager's own start location.
+    Default,
+}
+
 /// How an open turned out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Opened {
-    /// A brand-new top-level window. `same_folder`: it was opened on the
-    /// source window's folder (for Explorer, also seen there before this is
-    /// reported); false when the manager's default window was asked for.
-    Window { window: WindowId, same_folder: bool },
+    /// A brand-new top-level window, and what is known about its folder.
+    Window { window: WindowId, folder: FolderCheck },
     /// Explorer opened a tab inside a window the user already had. Not ours
     /// to move.
     Tab { frame: WindowId },
@@ -933,6 +948,9 @@ pub enum Opened {
     /// here (Files with a Files window already open, Directory Opus without a
     /// folder). StackFan doesn't open another manager instead.
     Unsupported,
+    /// The source window closed, or its handle now belongs to another window,
+    /// between the request and the launch. Nothing was opened.
+    SourceGone,
 }
 
 /// Where one look at the windows leaves an open.
@@ -966,11 +984,12 @@ pub(crate) fn assess(before: &[Frame], now: &[Frame], want: Want) -> Progress {
             }
         }
         [f] => match want {
-            Want::Any => Progress::Done(Opened::Window { window: f.id, same_folder: false }),
-            Want::NoFolder if f.folder.is_none() => Progress::Done(Opened::Window { window: f.id, same_folder: false }),
-            // A new window can show up before it has navigated; wait for its folder.
+            Want::Any => Progress::Done(Opened::Window { window: f.id, folder: FolderCheck::Default }),
+            Want::NoFolder if f.folder.is_none() => Progress::Done(Opened::Window { window: f.id, folder: FolderCheck::Default }),
+            // A new window can show up before it has navigated, or not answer
+            // yet: wait for its folder. A wrong one may still be on its way.
             Want::Folder(w) if f.folder.as_deref().is_some_and(|got| same_path(got, w)) => {
-                Progress::Done(Opened::Window { window: f.id, same_folder: true })
+                Progress::Done(Opened::Window { window: f.id, folder: FolderCheck::Confirmed })
             }
             _ => Progress::Waiting,
         },
@@ -993,34 +1012,58 @@ fn same_path(a: &str, b: &str) -> bool {
 pub(crate) trait Shell {
     /// The manager's top-level windows now, or None if they can't be listed.
     fn frames(&mut self) -> Option<Vec<Frame>>;
+    /// The folder new window `window` shows, asked of the window itself
+    /// (Arke's `state`), or None if it doesn't answer in time or shows no folder.
+    fn read_folder(&mut self, window: WindowId) -> Option<String>;
+    /// The source window is still the one the request was made for.
+    fn source_ok(&mut self) -> bool;
     fn launch(&mut self, launch: &Launch) -> bool;
     fn wait(&mut self, d: Duration);
+    /// Time since the open started.
+    fn elapsed(&mut self) -> Duration;
 }
 
 /// What one open asks for.
 pub(crate) struct Plan<'a> {
     pub launch: Launch,
-    /// What the new window must show before it counts as ours. Only Explorer
-    /// reports its windows' folders; others take `Want::Any`.
+    /// What the new window must show before it counts as ours.
     pub verify: Want<'a>,
+    /// Ask a lone new window for its folder (`Shell::read_folder`) at each
+    /// look, for managers that don't list their windows' folders (Arke).
+    pub ask_new_window: bool,
     /// The folder was put on the command line.
-    pub same_folder: bool,
+    pub folder_requested: bool,
     /// The manager turns a launch into a tab when one of its windows is open
     /// (Files), so it may only be launched with none open.
     pub only_if_none_open: bool,
+    /// When to stop waiting for the window.
+    pub deadline: Duration,
 }
 
-pub(crate) fn want_for(provider: Provider, folder: Option<&str>) -> Want<'_> {
-    match (provider, folder) {
-        (Provider::Explorer, Some(f)) => Want::Folder(f),
-        (Provider::Explorer, None) => Want::NoFolder,
-        _ => Want::Any,
+impl<'a> Plan<'a> {
+    pub(crate) fn new(provider: Provider, launch: Launch, folder: Option<&'a str>) -> Self {
+        let verify = match (provider, folder) {
+            (Provider::Explorer | Provider::Arke, Some(f)) => Want::Folder(f),
+            (Provider::Explorer, None) => Want::NoFolder,
+            _ => Want::Any,
+        };
+        Plan {
+            launch,
+            verify,
+            ask_new_window: provider == Provider::Arke && folder.is_some(),
+            folder_requested: folder.is_some(),
+            only_if_none_open: provider == Provider::Files,
+            // Arke's resident process may take up to 8 s to confirm a window
+            // before the launching process opens one itself (instance.rs).
+            deadline: if provider == Provider::Arke { ARKE_DEADLINE } else { DEADLINE },
+        }
     }
 }
 
-/// Opens a window and waits for it: look, launch, then look again every POLL
-/// until it can tell, the time is up, or `cancel` is set.
-pub(crate) fn run(shell: &mut impl Shell, plan: &Plan, cancel: &AtomicBool, polls: u32) -> Opened {
+/// Opens a window and waits for it: look, check the source is still there,
+/// launch, then look again every POLL until it can tell, the deadline passes,
+/// or `cancel` is set.
+pub(crate) fn run(shell: &mut impl Shell, plan: &Plan, cancel: &AtomicBool) -> Opened {
     let Some(before) = shell.frames() else { return Opened::Failed };
     if plan.only_if_none_open && !before.is_empty() {
         return Opened::Unsupported;
@@ -1028,19 +1071,31 @@ pub(crate) fn run(shell: &mut impl Shell, plan: &Plan, cancel: &AtomicBool, poll
     if cancel.load(Ordering::Acquire) {
         return Opened::Cancelled;
     }
+    if !shell.source_ok() {
+        return Opened::SourceGone;
+    }
     if !shell.launch(&plan.launch) {
         return Opened::Failed;
     }
     let mut last = None;
-    for _ in 0..polls {
+    while shell.elapsed() < plan.deadline {
         shell.wait(POLL);
         if cancel.load(Ordering::Acquire) {
             return Opened::Cancelled;
         }
-        let Some(now) = shell.frames() else { continue };
+        let Some(mut now) = shell.frames() else { continue };
+        if plan.ask_new_window {
+            let mut new = now.iter_mut().filter(|f| f.shown && !before.iter().any(|b| b.id == f.id));
+            // Two or more new windows are ambiguous anyway: nothing to ask.
+            if let (Some(f), None) = (new.next(), new.next()) {
+                f.folder = shell.read_folder(f.id);
+            }
+        }
         if let Progress::Done(opened) = assess(&before, &now, plan.verify) {
             return match opened {
-                Opened::Window { window, .. } => Opened::Window { window, same_folder: plan.same_folder },
+                Opened::Window { window, folder: FolderCheck::Default } if plan.folder_requested => {
+                    Opened::Window { window, folder: FolderCheck::Unverified }
+                }
                 other => other,
             };
         }
@@ -1049,14 +1104,30 @@ pub(crate) fn run(shell: &mut impl Shell, plan: &Plan, cancel: &AtomicBool, poll
     last.map_or(Opened::TimedOut, |now| assess_final(&before, &now))
 }
 
-struct LiveShell(Provider);
+struct LiveShell {
+    provider: Provider,
+    source: WindowId,
+    kind: Source,
+    start: std::time::Instant,
+}
 
 impl Shell for LiveShell {
     fn frames(&mut self) -> Option<Vec<Frame>> {
-        match self.0 {
+        match self.provider {
             Provider::Explorer => snapshot(),
             p => Some(manager_windows(p)),
         }
+    }
+
+    fn read_folder(&mut self, window: WindowId) -> Option<String> {
+        match self.provider {
+            Provider::Arke if window.is_alive() => arke_folder(window.hwnd),
+            _ => None,
+        }
+    }
+
+    fn source_ok(&mut self) -> bool {
+        source_still(self.source, self.kind)
     }
 
     fn launch(&mut self, launch: &Launch) -> bool {
@@ -1066,6 +1137,15 @@ impl Shell for LiveShell {
     fn wait(&mut self, d: Duration) {
         std::thread::sleep(d);
     }
+
+    fn elapsed(&mut self) -> Duration {
+        self.start.elapsed()
+    }
+}
+
+/// The source is still the window it was at the request, classed the same.
+fn source_still(source: WindowId, kind: Source) -> bool {
+    source.is_alive() && classify(source.hwnd) == Some(kind)
 }
 
 struct Request {
@@ -1083,15 +1163,24 @@ static OPENING: Mutex<()> = Mutex::new(());
 /// otherwise on the manager's start location. Posts `msg` to `notify` when
 /// done (wparam = the returned id, lparam = the new window's HWND, or 0 unless
 /// the outcome is `Opened::Window`), then `take_result` has the outcome.
+///
+/// The source window is identified here, on the calling thread. The worker
+/// checks it is still that window before reading its folder and again right
+/// before launching: an open queued behind another can find it gone.
 pub fn open_async(source: HWND, provider: Provider, notify: HWND, msg: u32) -> u32 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    let asked = WindowId::of(source).map(|w| (w, classify(source)));
     let cancel = Arc::new(AtomicBool::new(false));
     with_requests(|r| {
         r.insert(id, Request { cancel: cancel.clone(), result: None });
     });
-    let (source, notify) = (source as usize, notify as usize);
+    let notify = notify as usize;
     std::thread::spawn(move || {
-        let opened = open_now(source as HWND, provider, &cancel);
+        let opened = match asked {
+            None => Opened::SourceGone,
+            Some((_, None)) => Opened::Failed,
+            Some((window, Some(kind))) => open_now(window, kind, provider, &cancel),
+        };
         log!("{} open #{id}: {}", provider.id(), outcome_name(&opened));
         let lparam = match opened {
             Opened::Window { window, .. } => window.hwnd as LPARAM,
@@ -1111,23 +1200,21 @@ pub fn open_async(source: HWND, provider: Provider, notify: HWND, msg: u32) -> u
     id
 }
 
-fn open_now(source: HWND, provider: Provider, cancel: &AtomicBool) -> Opened {
+fn open_now(source: WindowId, kind: Source, provider: Provider, cancel: &AtomicBool) -> Opened {
     let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
     if cancel.load(Ordering::Acquire) {
         return Opened::Cancelled;
     }
-    let Some(kind) = classify(source) else { return Opened::Failed };
+    if !source_still(source, kind) {
+        return Opened::SourceGone;
+    }
     let Some(exe) = program_of(provider) else { return Opened::Unsupported };
     let _com = ComInit::new();
-    let folder = if wants_source_folder(kind, provider) { folder_of(source) } else { None };
+    let folder = if wants_source_folder(kind, provider) { folder_of(source.hwnd) } else { None };
     let Some(launch) = launch_command(provider, folder.as_deref(), &exe) else { return Opened::Unsupported };
-    let plan = Plan {
-        launch,
-        verify: want_for(provider, folder.as_deref()),
-        same_folder: folder.is_some(),
-        only_if_none_open: provider == Provider::Files,
-    };
-    run(&mut LiveShell(provider), &plan, cancel, POLLS)
+    let plan = Plan::new(provider, launch, folder.as_deref());
+    let mut shell = LiveShell { provider, source, kind, start: std::time::Instant::now() };
+    run(&mut shell, &plan, cancel)
 }
 
 /// The outcome of request `id`, once its message has been posted. Each
@@ -1160,14 +1247,16 @@ fn with_requests<T>(f: impl FnOnce(&mut HashMap<u32, Request>) -> T) -> T {
 
 fn outcome_name(o: &Opened) -> &'static str {
     match o {
-        Opened::Window { same_folder: true, .. } => "new window, same folder",
-        Opened::Window { same_folder: false, .. } => "new default window",
+        Opened::Window { folder: FolderCheck::Confirmed, .. } => "new window, same folder confirmed",
+        Opened::Window { folder: FolderCheck::Unverified, .. } => "new window, folder asked for, unverified",
+        Opened::Window { folder: FolderCheck::Default, .. } => "new default window",
         Opened::Tab { .. } => "opened as a tab, left alone",
         Opened::Ambiguous => "ambiguous, left alone",
         Opened::TimedOut => "timed out",
         Opened::Cancelled => "cancelled",
         Opened::Failed => "failed",
         Opened::Unsupported => "unsupported",
+        Opened::SourceGone => "source window gone",
     }
 }
 
@@ -1426,10 +1515,10 @@ mod tests {
     fn assess_finds_the_one_new_frame() {
         let before = [frame(1, 1, Some("X:\\a"))];
         let now = [frame(1, 1, Some("X:\\a")), frame(2, 1, None)];
-        assert_eq!(assess(&before, &now, Want::Any), Progress::Done(Opened::Window { window: id(2), same_folder: false }));
+        assert_eq!(assess(&before, &now, Want::Any), Progress::Done(Opened::Window { window: id(2), folder: FolderCheck::Default }));
         // Single-instance managers open the new window in their old process.
         let forwarded = [frame(1, 0, None), Frame { id: WindowId { hwnd: 7 as HWND, ..id(1) }, ..frame(1, 0, None) }];
-        assert_eq!(assess(&[frame(1, 0, None)], &forwarded, Want::Any), Progress::Done(Opened::Window { window: forwarded[1].id, same_folder: false }));
+        assert_eq!(assess(&[frame(1, 0, None)], &forwarded, Want::Any), Progress::Done(Opened::Window { window: forwarded[1].id, folder: FolderCheck::Default }));
     }
 
     #[test]
@@ -1438,7 +1527,7 @@ mod tests {
         let loading = [frame(1, 1, Some("X:\\a")), frame(2, 1, None)];
         assert_eq!(assess(&before, &loading, Want::Folder("X:\\a")), Progress::Waiting);
         let there = [frame(1, 1, Some("X:\\a")), frame(2, 1, Some("x:\\A\\"))];
-        assert_eq!(assess(&before, &there, Want::Folder("X:\\a")), Progress::Done(Opened::Window { window: id(2), same_folder: true }));
+        assert_eq!(assess(&before, &there, Want::Folder("X:\\a")), Progress::Done(Opened::Window { window: id(2), folder: FolderCheck::Confirmed }));
     }
 
     #[test]
@@ -1448,7 +1537,7 @@ mod tests {
         assert_eq!(assess(&before, &users, Want::NoFolder), Progress::Waiting);
         assert_eq!(assess_final(&before, &users), Opened::Ambiguous);
         let home = [frame(1, 1, None), frame(2, 1, None)];
-        assert_eq!(assess(&before, &home, Want::NoFolder), Progress::Done(Opened::Window { window: id(2), same_folder: false }));
+        assert_eq!(assess(&before, &home, Want::NoFolder), Progress::Done(Opened::Window { window: id(2), folder: FolderCheck::Default }));
     }
 
     #[test]
@@ -1467,7 +1556,7 @@ mod tests {
         assert_eq!(assess(&before, &hidden, Want::Any), Progress::Waiting);
         // Same HWND, new owner thread: a different window.
         let recycled = Frame { id: WindowId { tid: 99, ..id(1) }, ..frame(1, 1, None) };
-        assert_eq!(assess(&before, &[recycled.clone()], Want::Any), Progress::Done(Opened::Window { window: recycled.id, same_folder: false }));
+        assert_eq!(assess(&before, &[recycled.clone()], Want::Any), Progress::Done(Opened::Window { window: recycled.id, folder: FolderCheck::Default }));
         // A closed frame is not a change.
         assert_eq!(assess(&before, &[], Want::Any), Progress::Waiting);
     }
@@ -1481,15 +1570,33 @@ mod tests {
 
     struct Mock {
         script: Vec<Option<Vec<Frame>>>,
+        /// What each `read_folder` answers, in turn (the last one repeats).
+        answers: Vec<Option<&'static str>>,
+        /// How long each `read_folder` takes.
+        ask_cost: Duration,
+        asked: Vec<WindowId>,
+        source_ok: bool,
         launched: Vec<Launch>,
         launch_ok: bool,
         cancel_after: Option<(usize, Arc<AtomicBool>)>,
         looks: usize,
+        clock: Duration,
     }
 
     impl Mock {
         fn new(script: Vec<Option<Vec<Frame>>>) -> Self {
-            Mock { script, launched: Vec::new(), launch_ok: true, cancel_after: None, looks: 0 }
+            Mock {
+                script,
+                answers: vec![None],
+                ask_cost: Duration::from_millis(5),
+                asked: Vec::new(),
+                source_ok: true,
+                launched: Vec::new(),
+                launch_ok: true,
+                cancel_after: None,
+                looks: 0,
+                clock: Duration::ZERO,
+            }
         }
     }
 
@@ -1505,21 +1612,33 @@ mod tests {
             self.script[i].clone()
         }
 
+        fn read_folder(&mut self, window: WindowId) -> Option<String> {
+            let answer = self.answers[self.asked.len().min(self.answers.len() - 1)];
+            self.asked.push(window);
+            self.clock += self.ask_cost;
+            answer.map(String::from)
+        }
+
+        fn source_ok(&mut self) -> bool {
+            self.source_ok
+        }
+
         fn launch(&mut self, launch: &Launch) -> bool {
             self.launched.push(launch.clone());
             self.launch_ok
         }
 
-        fn wait(&mut self, _: Duration) {}
+        fn wait(&mut self, d: Duration) {
+            self.clock += d;
+        }
+
+        fn elapsed(&mut self) -> Duration {
+            self.clock
+        }
     }
 
     fn plan(provider: Provider, folder: Option<&str>) -> Plan<'_> {
-        Plan {
-            launch: launch_command(provider, folder, Path::new(r"X:\m.exe")).unwrap(),
-            verify: want_for(provider, folder),
-            same_folder: folder.is_some(),
-            only_if_none_open: provider == Provider::Files,
-        }
+        Plan::new(provider, launch_command(provider, folder, Path::new(r"X:\m.exe")).unwrap(), folder)
     }
 
     #[test]
@@ -1533,28 +1652,98 @@ mod tests {
             Some(vec![frame(1, 1, Some("X:\\a")), frame(2, 1, Some("X:\\a"))]),
         ]);
         let cancel = AtomicBool::new(false);
-        assert_eq!(run(&mut shell, &plan(Provider::Explorer, Some("X:\\a")), &cancel, 10), Opened::Window { window: id(2), same_folder: true });
+        assert_eq!(run(&mut shell, &plan(Provider::Explorer, Some("X:\\a")), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Confirmed });
         assert_eq!(shell.launched.len(), 1);
         assert_eq!(shell.launched[0].args, r#""X:\a""#);
+        assert!(shell.asked.is_empty(), "Explorer frames carry their folders");
+    }
+
+    /// Arke, one window open before, one new one after.
+    fn arke(answers: Vec<Option<&'static str>>) -> Mock {
+        let mut shell = Mock::new(vec![Some(vec![frame(1, 0, None)]), Some(vec![frame(1, 0, None), frame(2, 0, None)])]);
+        shell.answers = answers;
+        shell
     }
 
     #[test]
-    fn run_reports_a_managers_folder_as_asked_for() {
-        let mut shell = Mock::new(vec![Some(vec![frame(1, 0, None)]), Some(vec![frame(1, 0, None), frame(2, 0, None)])]);
+    fn arke_window_counts_once_it_shows_the_folder() {
         let cancel = AtomicBool::new(false);
-        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel, 5), Opened::Window { window: id(2), same_folder: true });
+        let mut shell = arke(vec![Some("d:\\W\\")]);
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Confirmed });
+        assert_eq!(shell.asked, vec![id(2)], "only the new window is asked");
+    }
+
+    #[test]
+    fn arke_window_is_waited_for_while_it_navigates() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = arke(vec![None, Some("C:\\Users\\u"), Some("D:\\w")]);
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Confirmed });
+        assert_eq!(shell.asked.len(), 3);
+    }
+
+    #[test]
+    fn arke_window_showing_another_folder_is_not_taken() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = arke(vec![Some("E:\\elsewhere")]);
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::Ambiguous);
+        assert!(shell.clock >= ARKE_DEADLINE && shell.clock < ARKE_DEADLINE + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn arke_window_that_never_answers_is_not_taken_and_the_wait_stays_bounded() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = arke(vec![None]);
+        shell.ask_cost = Duration::from_millis(ARKE_ASK_MS as u64); // every question times out
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::Ambiguous);
+        assert!(shell.clock < ARKE_DEADLINE + Duration::from_millis(ARKE_ASK_MS as u64 + 200));
+        assert!(shell.asked.len() <= 10);
+    }
+
+    #[test]
+    fn two_new_arke_windows_are_ambiguous_without_asking() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = Mock::new(vec![Some(vec![frame(1, 0, None)]), Some(vec![frame(1, 0, None), frame(2, 0, None), frame(3, 0, None)])]);
+        shell.answers = vec![Some("D:\\w")];
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::Ambiguous);
+        assert!(shell.asked.is_empty());
+    }
+
+    #[test]
+    fn arke_default_window_needs_no_question() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = arke(vec![None]);
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, None), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Default });
+        assert!(shell.asked.is_empty());
+    }
+
+    #[test]
+    fn managers_that_cant_report_their_folder_say_so() {
+        let cancel = AtomicBool::new(false);
+        for p in [Provider::TotalCommander, Provider::DirectoryOpus, Provider::Files] {
+            let mut shell = Mock::new(vec![Some(vec![]), Some(vec![frame(2, 0, None)])]);
+            assert_eq!(run(&mut shell, &plan(p, Some("D:\\w")), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Unverified }, "{p:?}");
+        }
         let mut shell = Mock::new(vec![Some(vec![]), Some(vec![frame(2, 0, None)])]);
-        assert_eq!(run(&mut shell, &plan(Provider::TotalCommander, None), &cancel, 5), Opened::Window { window: id(2), same_folder: false });
+        assert_eq!(run(&mut shell, &plan(Provider::TotalCommander, None), &cancel), Opened::Window { window: id(2), folder: FolderCheck::Default });
+    }
+
+    #[test]
+    fn a_source_gone_before_launch_opens_nothing() {
+        let cancel = AtomicBool::new(false);
+        let mut shell = arke(vec![Some("D:\\w")]);
+        shell.source_ok = false;
+        assert_eq!(run(&mut shell, &plan(Provider::Arke, Some("D:\\w")), &cancel), Opened::SourceGone);
+        assert!(shell.launched.is_empty());
     }
 
     #[test]
     fn run_refuses_files_when_a_files_window_is_open() {
         let cancel = AtomicBool::new(false);
         let mut busy = Mock::new(vec![Some(vec![frame(1, 0, None)])]);
-        assert_eq!(run(&mut busy, &plan(Provider::Files, Some("D:\\w")), &cancel, 5), Opened::Unsupported);
+        assert_eq!(run(&mut busy, &plan(Provider::Files, Some("D:\\w")), &cancel), Opened::Unsupported);
         assert!(busy.launched.is_empty());
         let mut idle = Mock::new(vec![Some(vec![]), Some(vec![frame(3, 0, None)])]);
-        assert_eq!(run(&mut idle, &plan(Provider::Files, None), &cancel, 5), Opened::Window { window: id(3), same_folder: false });
+        assert_eq!(run(&mut idle, &plan(Provider::Files, None), &cancel), Opened::Window { window: id(3), folder: FolderCheck::Default });
     }
 
     #[test]
@@ -1562,25 +1751,26 @@ mod tests {
         let still = vec![frame(1, 1, None)];
         let cancel = AtomicBool::new(false);
         let p = plan(Provider::Explorer, None);
-        assert_eq!(run(&mut Mock::new(vec![Some(still.clone())]), &p, &cancel, 5), Opened::TimedOut);
+        let mut idle = Mock::new(vec![Some(still.clone())]);
+        assert_eq!(run(&mut idle, &p, &cancel), Opened::TimedOut);
+        assert!(idle.clock >= DEADLINE && idle.clock < DEADLINE + POLL * 2);
 
-        assert_eq!(run(&mut Mock::new(vec![None]), &p, &cancel, 5), Opened::Failed);
+        assert_eq!(run(&mut Mock::new(vec![None]), &p, &cancel), Opened::Failed);
         let mut refused = Mock::new(vec![Some(still.clone())]);
         refused.launch_ok = false;
-        assert_eq!(run(&mut refused, &p, &cancel, 5), Opened::Failed);
+        assert_eq!(run(&mut refused, &p, &cancel), Opened::Failed);
 
         let flag = Arc::new(AtomicBool::new(false));
         let mut cancelled = Mock::new(vec![Some(still.clone())]);
         cancelled.cancel_after = Some((2, flag.clone()));
-        assert_eq!(run(&mut cancelled, &p, &flag, 50), Opened::Cancelled);
-        assert!(cancelled.looks < 50);
+        assert_eq!(run(&mut cancelled, &p, &flag), Opened::Cancelled);
+        assert!(cancelled.looks < 5);
 
         let pre = AtomicBool::new(true);
         let mut never = Mock::new(vec![Some(still)]);
-        assert_eq!(run(&mut never, &p, &pre, 5), Opened::Cancelled);
+        assert_eq!(run(&mut never, &p, &pre), Opened::Cancelled);
         assert!(never.launched.is_empty());
     }
-
     #[test]
     fn cancelled_requests_keep_no_result() {
         let id = 4_000_000;
