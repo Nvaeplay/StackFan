@@ -28,6 +28,7 @@ const END: usize = FIRST_ID + 5;
 const PAIR_SIDE: usize = FIRST_ID + 100;
 const PAIR_TOP: usize = FIRST_ID + 200;
 const PREFER: usize = FIRST_ID + 300;
+const OFFER: usize = FIRST_ID + 6;
 /// At most this many open windows are offered to pair with.
 const MAX_PAIRS: usize = 40;
 
@@ -99,6 +100,14 @@ pub fn build_from(state: MenuState, installed: &[Provider], preferred: Provider,
         ""
     };
     let open = can && state.installed;
+    if let Some(o) = state.offer {
+        let how = match o.how {
+            Split::SideBySide => "side by side",
+            Split::TopBottom => "top and bottom",
+        };
+        let label = format!("Put the new {} window here, {how} (check it's the one just opened)", o.provider.name());
+        entries.push(m.item(OFFER, label, !can, Some(Act::Run(Command::Pair(o.window.hwnd, o.how)))));
+    }
     entries.push(m.item(SPLIT_SIDE, format!("Split with {name}: side by side{note}"), !open, Some(Act::Run(Command::Split(Split::SideBySide)))));
     entries.push(m.item(SPLIT_TOP, format!("Split with {name}: top and bottom{note}"), !open, Some(Act::Run(Command::Split(Split::TopBottom)))));
     for (base, label, how) in
@@ -236,6 +245,24 @@ mod tests {
         assert!(items.contains(&(SPLIT_SIDE, "Split with Directory Opus: side by side (not installed)".into(), true)), "{items:?}");
         // Pairing with an open window still works.
         assert!(items.iter().any(|i| i.0 == PAIR_SIDE && !i.2));
+    }
+
+    #[test]
+    fn an_unproven_window_is_offered_for_confirmation() {
+        let window = crate::explorer_shell::WindowId { hwnd: 0x20 as HWND, pid: 1, tid: 1 };
+        let offer = workspace::Offer { target: window, window, how: Split::TopBottom, provider: Provider::DirectoryOpus };
+        let state = MenuState {
+            eligible: true,
+            installed: true,
+            provider: Some(Provider::DirectoryOpus),
+            offer: Some(offer),
+            ..MenuState::default()
+        };
+        let m = build_from(state, &[Provider::Explorer, Provider::DirectoryOpus], Provider::DirectoryOpus, &[]);
+        let first = &m.items()[0];
+        assert_eq!(first.1, "Put the new Directory Opus window here, top and bottom (check it's the one just opened)");
+        let act = m.acts.iter().find(|a| a.0 == first.0).map(|a| a.1);
+        assert_eq!(act, Some(Act::Run(Command::Pair(0x20 as HWND, Split::TopBottom))));
     }
 
     #[test]

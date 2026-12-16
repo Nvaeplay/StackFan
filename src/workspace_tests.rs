@@ -144,7 +144,7 @@ fn setup() -> (Workspaces<FakeDesk>, Win, Win) {
 }
 
 fn opened(w: Win) -> Opened {
-    Opened::Window { window: w, same_folder: false }
+    Opened::Window { window: w, folder: crate::explorer_shell::FolderCheck::Default }
 }
 
 fn frame(ws: &Workspaces<FakeDesk>, w: Win) -> Rect {
@@ -188,7 +188,7 @@ fn a_file_manager_splits_with_its_own_kind_and_apps_with_the_preferred_one() {
 #[test]
 fn no_new_window_moves_nothing() {
     let (mut ws, app, fm) = setup();
-    for o in [Opened::Tab { frame: fm }, Opened::Ambiguous, Opened::TimedOut, Opened::Failed, Opened::Unsupported] {
+    for o in [Opened::Tab { frame: fm }, Opened::Ambiguous, Opened::TimedOut, Opened::Failed, Opened::Unsupported, Opened::SourceGone, Opened::Cancelled] {
         let id = ws.split(app, Split::SideBySide).unwrap();
         assert_eq!(ws.on_opened(id, o), Err(Refused::NoWindow));
     }
@@ -366,4 +366,37 @@ fn a_manager_that_isnt_installed_is_refused_without_opening_another() {
     ws.desk.only = Some(vec![Provider::Explorer, Provider::Arke]);
     assert_eq!(ws.split(app, Split::SideBySide), Err(Refused::NotInstalled));
     assert!(ws.desk.opens.is_empty());
+}
+
+#[test]
+fn an_unrelated_window_of_the_same_manager_is_offered_not_moved() {
+    use crate::explorer_shell::FolderCheck;
+    let (mut ws, app, _) = setup();
+    ws.preferred = Provider::DirectoryOpus;
+    // While Directory Opus was asked for a lister, the user opened one of their
+    // own; the adapter can only say "one new window, folder unverified".
+    let theirs = ws.desk.add(5, r(50, 50, 650, 450), Source::Manager(Provider::DirectoryOpus));
+    let id = ws.split(app, Split::SideBySide).unwrap();
+    let got = ws.on_opened(id, Opened::Window { window: theirs, folder: FolderCheck::Unverified });
+    assert_eq!(got, Err(Refused::Unconfirmed));
+    assert_eq!(ws.desk.puts, 0, "nothing moved");
+    assert_eq!(frame(&ws, theirs), r(50, 50, 650, 450));
+    // Offered in the app's menu only; confirming pairs it, and ending puts it back.
+    assert_eq!(ws.menu_state(app).offer.map(|o| o.window), Some(theirs));
+    assert!(ws.menu_state(theirs).offer.is_none());
+    ws.pair(app, theirs, Split::SideBySide).unwrap();
+    assert!(ws.offer.is_none());
+    ws.end(app).unwrap();
+    assert_eq!(frame(&ws, theirs), r(50, 50, 650, 450));
+
+    // No folder asked: from Files that's a guess too; Explorer and Arke vouch for theirs.
+    let (mut ws, app, fm) = setup();
+    ws.preferred = Provider::Files;
+    let id = ws.split(app, Split::SideBySide).unwrap();
+    let got = ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Default });
+    assert_eq!(got, Err(Refused::Unconfirmed));
+    let (mut ws, app, fm) = setup();
+    ws.preferred = Provider::Arke;
+    let id = ws.split(app, Split::SideBySide).unwrap();
+    assert_eq!(ws.on_opened(id, Opened::Window { window: fm, folder: FolderCheck::Default }), Ok(()));
 }

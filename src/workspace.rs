@@ -17,7 +17,7 @@
 //! tests run it against a made-up desktop. `RealDesk` and the thread-local
 //! runtime at the bottom connect it to Windows.
 
-use crate::explorer_shell::{Opened, Provider, Source, WindowId};
+use crate::explorer_shell::{FolderCheck, Opened, Provider, Source, WindowId};
 use crate::explorer_tree::{Axis, LeafId, Tree, dip_to_px};
 use crate::geom::Rect;
 use crate::stack::Place;
@@ -76,6 +76,9 @@ pub enum Refused {
     /// The file manager didn't give a separate new window (a tab in an open
     /// one, several at once, none in time, or it can't be asked for one).
     NoWindow,
+    /// A new window appeared but can't be proven to be the one asked for; it
+    /// is offered in the menu (`Offer`) rather than moved.
+    Unconfirmed,
 }
 
 /// The desktop as `Workspaces` sees it.
@@ -141,6 +144,18 @@ struct Pending {
     id: u32,
     target: Win,
     how: Split,
+    provider: Provider,
+}
+
+/// A new window a file manager opened that can't be proven to be the one
+/// StackFan asked for (another window of the same manager could have
+/// appeared meanwhile). It's offered in `target`'s menu instead of moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub target: Win,
+    pub window: Win,
+    pub how: Split,
+    pub provider: Provider,
 }
 
 /// What the launcher menu needs to know about a window.
@@ -156,6 +171,8 @@ pub struct MenuState {
     /// installed.
     pub provider: Option<Provider>,
     pub installed: bool,
+    /// A window opened for it that needs confirming before it's moved.
+    pub offer: Option<Offer>,
 }
 
 pub struct Workspaces<D: Desk> {
@@ -166,11 +183,12 @@ pub struct Workspaces<D: Desk> {
     pub preferred: Provider,
     /// The window that joined a workspace last.
     pub last_joined: Option<Win>,
+    pub offer: Option<Offer>,
 }
 
 impl<D: Desk> Workspaces<D> {
     pub fn new(desk: D, preferred: Provider) -> Self {
-        Workspaces { desk, spaces: Vec::new(), pending: None, preferred, last_joined: None }
+        Workspaces { desk, spaces: Vec::new(), pending: None, preferred, last_joined: None, offer: None }
     }
 
     fn space_of(&self, w: Win) -> Option<usize> {
@@ -208,14 +226,16 @@ impl<D: Desk> Workspaces<D> {
         let provider = self.provider_for(w);
         let installed = provider.is_some_and(|p| self.desk.installed().contains(&p));
         let busy = self.is_busy();
-        match self.space_of(w) {
+        let offer = self.offer.filter(|o| o.target == w && self.desk.alive(o.window) && !self.is_member(o.window));
+        let state = match self.space_of(w) {
             Some(i) => {
                 let t = &self.spaces[i].tree;
                 let zoomed = !t.view_is_root();
-                MenuState { eligible: true, member: true, zoomed, can_step_out: zoomed, busy, provider, installed }
+                MenuState { eligible: true, member: true, zoomed, can_step_out: zoomed, busy, provider, installed, offer: None }
             }
             None => MenuState { eligible: provider.is_some(), busy, provider, installed, ..MenuState::default() },
-        }
+        };
+        MenuState { offer, ..state }
     }
 
     /// The cells of `w`'s workspace as laid out now (whole tree), for checks.
@@ -297,7 +317,7 @@ impl<D: Desk> Workspaces<D> {
             return Err(Refused::NotInstalled);
         }
         let id = self.desk.open_manager(w, provider);
-        self.pending = Some(Pending { id, target: w, how });
+        self.pending = Some(Pending { id, target: w, how, provider });
         crate::log!("workspace: opening {} to split a window ({how:?}), request {id}", provider.name());
         Ok(id)
     }
@@ -308,18 +328,29 @@ impl<D: Desk> Workspaces<D> {
             crate::log!("workspace: request {id} is no longer wanted ({opened:?}); nothing moved");
             return Err(Refused::Gone);
         };
-        let Opened::Window { window, same_folder } = opened else {
+        let Opened::Window { window, folder } = opened else {
             crate::log!("workspace: request {id} gave no new window of its own ({opened:?}); nothing moved");
             return Err(Refused::NoWindow);
         };
-        crate::log!("workspace: request {id} opened a window (same folder: {same_folder})");
+        crate::log!("workspace: request {id} opened a window (folder: {folder:?})");
+        if !proven(p.provider, folder) {
+            // One new window of that manager appeared, but it may not be the
+            // one launched: offer it rather than move it.
+            self.offer = Some(Offer { target: p.target, window, how: p.how, provider: p.provider });
+            crate::log!("workspace: not proven to be ours; offered in the menu instead of moved");
+            return Err(Refused::Unconfirmed);
+        }
         self.prune();
         self.join(p.target, window, p.how)
     }
 
-    /// Splits `w`'s cell `how` with `other`, a window that's already open.
+    /// Splits `w`'s cell `how` with `other`, a window that's already open
+    /// (or one offered after an unproven open, now confirmed by the user).
     pub fn pair(&mut self, w: Win, other: Win, how: Split) -> Result<(), Refused> {
         self.prune();
+        if self.offer.is_some_and(|o| o.window == other) {
+            self.offer = None;
+        }
         if self.pending.is_some() {
             return Err(Refused::Busy);
         }
@@ -575,6 +606,19 @@ impl<D: Desk> Workspaces<D> {
     }
 }
 
+/// Whether a new window is known to be the one StackFan launched: it was
+/// seen showing the folder asked for (Explorer, Arke), or, with no folder
+/// asked, Explorer or Arke vouched for it being new (both check what the
+/// window shows). Files, Directory Opus and Total Commander can't report
+/// their folder, so one new window of theirs is only a guess.
+fn proven(provider: Provider, folder: FolderCheck) -> bool {
+    match folder {
+        FolderCheck::Confirmed => true,
+        FolderCheck::Default => matches!(provider, Provider::Explorer | Provider::Arke),
+        FolderCheck::Unverified => false,
+    }
+}
+
 // --- Windows -----------------------------------------------------------------
 
 use std::cell::RefCell;
@@ -825,6 +869,7 @@ pub fn explain(r: Refused) -> &'static str {
         Refused::NotMember => "Not in a workspace",
         Refused::MoveFailed => "Windows wouldn't move a window; put back",
         Refused::NoWindow => "No separate new window; try Split with an open window",
+        Refused::Unconfirmed => "A new window opened; right-click to confirm it's the one",
     }
 }
 
