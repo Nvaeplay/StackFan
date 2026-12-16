@@ -670,9 +670,9 @@ fn focus_step_out_and_root_come_back_to_the_exact_layout() {
     // Two: the Explorer half (a over b|c).
     assert!(world.ws.step_out(c).is_ok());
     assert_eq!(world.ws.desk.frame(a).union(&world.ws.desk.frame(b)).union(&world.ws.desk.frame(c)), SLOT);
-    // Three: everything; then no further.
+    // Three: everything; a further step out keeps it (and re-lays it out).
     assert!(world.ws.step_out(c).is_ok());
-    assert!(!world.ws.step_out(c).is_ok());
+    assert!(world.ws.step_out(c).is_ok());
     assert_eq!(world.cells(editor), full);
     assert_tiles(&world, &full, SLOT);
     assert_eq!(world.ws.desk.last_activated(), Some(c), "activation stays on the leaf last focused");
@@ -723,7 +723,6 @@ fn ending_leaves_a_minimized_member_alone() {
 /// in its cell by the next navigation, including "whole workspace" while the
 /// whole workspace is already shown.
 #[test]
-#[ignore = "QA finding: root()/step_out() with nothing further to show return Err(NotMember) and re-lay out nothing"]
 fn a_member_resized_by_the_user_is_relaid_out_on_the_next_step() {
     let mut world = World::new();
     let editor = world.app(SLOT);
@@ -736,20 +735,19 @@ fn a_member_resized_by_the_user_is_relaid_out_on_the_next_step() {
     assert_tiles(&world, &world.cells(editor), SLOT);
 }
 
-/// Today's behavior behind the ignored test above, pinned so a change shows.
+/// At the root, Show the whole arrangement and Step out succeed for a member.
 #[test]
-fn showing_the_whole_workspace_when_it_already_is_says_not_a_member() {
+fn showing_the_whole_workspace_when_it_already_is_succeeds() {
     let mut world = World::new();
     let editor = world.app(SLOT);
     world.split_and_open(editor, Split::SideBySide);
-    assert_eq!(world.ws.root(editor), Err(Refused::NotMember));
-    assert_eq!(world.ws.step_out(editor), Err(Refused::NotMember));
+    assert_eq!(world.ws.root(editor), Ok(()));
+    assert_eq!(world.ws.step_out(editor), Ok(()));
 }
 
 /// The first split of a window is still pending (no workspace yet); the
 /// user gives up. Nothing may stay Busy forever.
 #[test]
-#[ignore = "QA finding: end() on a window whose first split is pending is NotMember; nothing cancels it"]
 fn a_pending_first_split_can_be_given_up() {
     let mut world = World::new();
     let editor = world.app(SLOT);
