@@ -310,6 +310,8 @@ pub fn draw_ring(canvas: &mut [u8], cw: usize, ch: usize, x: f32, y: f32, size: 
 }
 
 /// The canvas area `draw_here` can touch for a tile at (x, y) of `size`.
+/// The tests check the cue against it and the sphere's bitmap.
+#[cfg(test)]
 pub fn here_bounds(x: f32, y: f32, size: f32) -> (f32, f32, f32, f32) {
     // The mask's own padding, plus rounding of its size and place.
     let r = halo_reach(size.round()).ceil() + 2.5;
