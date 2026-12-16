@@ -14,6 +14,14 @@
 //!   it; it shrinks back to its own spot when the cursor leaves. Only what
 //!   shows takes the cursor: a card under a grown preview is reached where
 //!   it peeks out, or once the preview shrinks.
+//!
+//!   With CURVED_SURFACES (the default) there's no ring: the windows' own
+//!   contents wrap onto the sphere among the icons (`surface.rs`), each a
+//!   grid of DWM thumbnails in a host window above the sphere layer (the
+//!   minimized ones, glass plates bent in software on the sphere's bitmap).
+//!   Resting on one peels it off and unrolls it flat in the middle, where
+//!   its one sharp thumbnail takes over; leaving folds it back. The sphere
+//!   doesn't turn on its own while it carries windows.
 //! - Top: a search line. Typing filters everything; Enter picks the first
 //!   match, turning the sphere to bring it forward first.
 //! - Bottom: Windows / All / Pinned filters.
@@ -52,7 +60,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows_sys::Win32::Graphics::Gdi::{
@@ -61,7 +69,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
     DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HDC, HFONT, HGDIOBJ,
     InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MoveToEx, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+    MoveToEx, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, Polyline, RoundRect, SRCCOPY, SelectObject, SetBkMode,
     SetDIBitsToDevice, SetStretchBltMode, SetTextColor, SetViewportOrgEx, StretchDIBits, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -86,6 +94,8 @@ use crate::corner::{key, send_keys};
 use crate::geom::{self, Rect, RectF, Spring, SpringRect};
 use crate::glass::{self, Mips, Pixels};
 use crate::sphere::{self, Mat3, Vec3};
+use crate::surface::{self, Grid, Patch, Tile};
+use crate::surface_raster::{self, Pyramid};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
 use crate::zoom::{self, Content};
@@ -124,6 +134,17 @@ const WINDOW_HALF: f32 = 8.0;
 /// But never so far that front icons get smaller than this (96 DPI), unless
 /// they're smaller than that at full size.
 const ICON_LEGIBLE: f32 = 56.0;
+/// Windows' own contents wrap onto the sphere among the pinned icons
+/// (`surface.rs`), and a rested-on one peels off to a flat preview in the
+/// middle. False brings back the ring of glass window cards.
+const CURVED_SURFACES: bool = true;
+/// While windows are on it, the sphere's radius as a fraction of the content
+/// area's shorter side (it shrinks back to the pinned apps' size without).
+const SURFACE_SPHERE: f32 = 0.36;
+/// A peeling surface hands over to its one sharp thumbnail this close to flat.
+const FLAT_HANDOFF: f32 = 0.995;
+/// Windows' patches and pinned icons glide to new places at this rate (1/s).
+const HOME_GLIDE: f32 = 7.0;
 /// A hovered window grows (by `zoom::Policy`) once the cursor has rested on
 /// it for FOCUS_DELAY seconds.
 const FOCUS_DELAY: f32 = 0.09;
@@ -223,6 +244,29 @@ struct WinCard {
     /// What was last sent to DWM for each thumbnail, to skip repeats.
     pushed: Option<(Rect, u8, bool)>,
     focus_pushed: Option<(Rect, u8)>,
+    /// On the sphere (CURVED_SURFACES): where its patch is gliding to and where
+    /// it is now; one DWM thumbnail per grid cell, all on `host`, and what was
+    /// last sent for each and for `host`; this frame's grid at rest and as
+    /// drawn (peeled as far as it's focused), the drawn grid's cells, and how
+    /// far its middle faces the viewer.
+    patch_to: Patch,
+    patch: Patch,
+    tiles: Vec<isize>,
+    tiles_pushed: Vec<Option<(Rect, u8, bool)>>,
+    host_pushed: Option<Rect>,
+    rest: Grid,
+    grid: Grid,
+    cells: Vec<Tile>,
+    z: f32,
+    /// A minimized window's glass tile, bent onto its patch in software.
+    pic: Option<Rc<Pyramid>>,
+}
+
+impl WinCard {
+    /// Whether DWM shows its live contents: in the ring, or on the sphere.
+    fn live(&self) -> bool {
+        self.thumb != 0 || !self.tiles.is_empty()
+    }
 }
 
 /// A pinned app on the sphere.
@@ -232,8 +276,10 @@ struct AppIcon {
     subtitle: String,
     haystack: String,
     mips: Rc<Mips>,
-    /// Position on the unit sphere before rotation.
+    /// Position on the unit sphere before rotation, and where it glides to
+    /// when windows on the sphere come and go (CURVED_SURFACES).
     home: Vec3,
+    home_to: Vec3,
     matched: bool,
     /// Its app had a window on the current desktop at opening.
     here: bool,
@@ -340,9 +386,22 @@ struct Launcher {
     /// Cards with a preview in front of the sphere, back to front: the order
     /// their focus hosts are stacked in (`sync_focus_thumbs` raises the last).
     raised: Vec<usize>,
+    /// Windows wrap onto the sphere (CURVED_SURFACES) rather than ring it;
+    /// the hover, with its patience for the trip to a peeled preview; and the
+    /// biggest the sphere gets (with windows on it).
+    surfaces: bool,
+    hover: surface::Hover<Pick>,
+    max_radius: f32,
+    /// Icons or patches are gliding to new places this frame.
+    gliding: bool,
+    /// How far patches bend onto the sphere (surface::WRAP).
+    wrap: f32,
+    /// A peeled window that lost the hover, and where the cursor was then.
+    lost: Option<(usize, (i32, i32))>,
 }
 
 /// The inputs to one picture of the sphere.
+#[derive(Default)]
 struct SphereFrame {
     rot: Mat3,
     radius: f32,
@@ -351,6 +410,10 @@ struct SphereFrame {
     fade: u8,
     /// How far the desktop cue has grown in, 255 at rest.
     here: u8,
+    /// Icons or patches are gliding to new places on the sphere, and where
+    /// the minimized windows' patches are (their bounds).
+    moving: bool,
+    patches: Vec<Rect>,
 }
 
 impl SphereFrame {
@@ -373,6 +436,9 @@ impl SphereFrame {
             && self.shown == o.shown
             && self.fade == o.fade
             && self.here == o.here
+            && !self.moving
+            && !o.moving
+            && self.patches == o.patches
     }
 }
 
@@ -470,6 +536,16 @@ fn crowded_radius(full_radius: f32, full_icon: f32, windows: usize, scale: f32) 
 /// `icon` needs: tilted and hovered icons and the hover ring included.
 fn sphere_half(radius: f32, icon: f32, scale: f32) -> f32 {
     radius * 1.08 + icon * 1.34 * ICON_HOVER / 2.0 + 14.0 * scale
+}
+
+/// The sphere's radius while it carries windows: SURFACE_SPHERE of the
+/// content area's shorter side, but never so big that its bitmap (with front
+/// icons of `icon`) leaves that area, nor smaller than `pins_radius`, its
+/// size for the pinned apps alone.
+fn surface_radius(content: RectF, pins_radius: f32, icon: f32, scale: f32) -> f32 {
+    let side = content.w.min(content.h);
+    let fits = (side / 2.0 - icon * 1.34 * ICON_HOVER / 2.0 - 14.0 * scale) / 1.08;
+    (SURFACE_SPHERE * side).min(fits).max(pins_radius)
 }
 
 /// Tile size the sphere needs: the front icon, perspective and hover included.
@@ -591,12 +667,16 @@ pub fn open_at(x: i32, y: i32) {
         .collect();
     order.sort_by_key(|w| w.0);
     let mut windows = Vec::new();
+    let registering = Instant::now();
     for (_, hwnd, ai) in order {
         let app = &apps[ai];
         let minimized = unsafe { IsIconic(hwnd) } != 0;
         let frame = win::frame_bounds(hwnd).filter(|f| !f.is_empty() && !minimized);
-        let (mut thumb, mut host) = (0isize, null_mut());
-        if frame.is_some() {
+        let (mut thumb, mut host, mut tiles) = (0isize, null_mut(), Vec::new());
+        if frame.is_some() && CURVED_SURFACES {
+            // One thumbnail per cell of its patch, all in one host window.
+            (host, tiles) = surface_tiles(layers.focus, hwnd);
+        } else if frame.is_some() {
             host = preview_host(layers.windows);
             if unsafe { DwmRegisterThumbnail(host, hwnd, &mut thumb) } != 0 {
                 thumb = 0;
@@ -604,6 +684,7 @@ pub fn open_at(x: i32, y: i32) {
                 host = null_mut();
             }
         }
+        let live = thumb != 0 || !tiles.is_empty();
         let title = win::title(hwnd);
         let shows = zoom::classify(app.program().as_deref(), app.app_id(), &title);
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
@@ -618,7 +699,7 @@ pub fn open_at(x: i32, y: i32) {
             thumb,
             src: fan::source_crop(hwnd),
             haystack: format!("{title} {subtitle}").to_lowercase(),
-            icon: if thumb == 0 { app_icon(app) } else { None },
+            icon: if live { None } else { app_icon(app) },
             title,
             subtitle,
             // The visible frame, which is also the thumbnail's source (`src`),
@@ -634,8 +715,20 @@ pub fn open_at(x: i32, y: i32) {
             focus_host: null_mut(),
             pushed: None,
             focus_pushed: None,
+            patch_to: Patch::default(),
+            patch: Patch::default(),
+            tiles_pushed: vec![None; tiles.len()],
+            tiles,
+            host_pushed: None,
+            rest: Grid::default(),
+            grid: Grid::default(),
+            cells: Vec::new(),
+            z: 0.0,
+            pic: None,
         });
     }
+    let registered: usize = windows.iter().map(|c| c.tiles.len() + (c.thumb != 0) as usize).sum();
+    log!("launcher: {registered} thumbnail(s) registered in {} us", registering.elapsed().as_micros());
 
     // Which windows are on this desktop, asked once per opening. The taskbar
     // list already leaves out cloaked windows, those on other desktops.
@@ -666,6 +759,7 @@ pub fn open_at(x: i32, y: i32) {
                 haystack: a.name.to_lowercase(),
                 mips: sphere_tile(a, px, scale),
                 home,
+                home_to: home,
                 matched: true,
                 here: here(a),
                 shown: 1.0,
@@ -692,8 +786,10 @@ pub fn open_at(x: i32, y: i32) {
     );
 
     let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
-    // Made for the full size; a crowded sphere only ever draws smaller.
-    let half = sphere_half(radius, icon_base * ICON_SCALE, scale).ceil() as i32;
+    // Made for the biggest size: a crowded sphere only ever draws smaller,
+    // and one carrying windows (CURVED_SURFACES) bigger.
+    let max_radius = if CURVED_SURFACES { surface_radius(content, radius, icon_base * ICON_SCALE, scale) } else { radius };
+    let half = sphere_half(max_radius, icon_base * ICON_SCALE, scale).ceil() as i32;
     let sphere_box = Rect {
         left: center.0 as i32 - half,
         top: center.1 as i32 - half,
@@ -749,11 +845,18 @@ pub fn open_at(x: i32, y: i32) {
         zoom: zoom::Policy::from(&settings::get()),
         recede: 1.0,
         raised: Vec::new(),
+        surfaces: CURVED_SURFACES,
+        hover: surface::Hover::new(),
+        max_radius,
+        gliding: false,
+        wrap: surface::WRAP,
+        lost: None,
     };
     launcher.relayout();
-    // Opens at the size for what's shown; only later changes spring.
+    // Opens at the size and places for what's shown; only later changes spring.
     launcher.radius = Spring::new(launcher.radius_to);
-    launcher.spin = (AUTO_SPIN * launcher.radius_to, 0.0);
+    launcher.settle_homes();
+    launcher.spin = if launcher.carrying() { (0.0, 0.0) } else { (AUTO_SPIN * launcher.radius_to, 0.0) };
     launcher.step(layers);
     LAUNCHER.with_borrow_mut(|l| *l = Some(launcher));
     hooks::set_launcher_open(true);
@@ -838,7 +941,7 @@ fn hide() {
     }
     unsafe {
         for c in &l.windows {
-            for t in [c.thumb, c.focus_thumb] {
+            for &t in c.tiles.iter().chain([c.thumb, c.focus_thumb].iter()) {
                 if t != 0 {
                     DwmUnregisterThumbnail(t);
                 }
@@ -1043,6 +1146,7 @@ fn on_move(x: i32, y: i32) {
             p.samples.push((x as f32, y as f32, now));
             l.spin = (0.0, 0.0);
             l.hovered = None;
+            l.hover = surface::Hover::new();
         }
         p.last = (x, y);
     });
@@ -1080,7 +1184,7 @@ impl Launcher {
             k @ (0x30..=0x39 | 0x41..=0x5A) => self.query.push((k as u8 as char).to_ascii_lowercase()),
             _ => return Then::Nothing,
         }
-        self.hovered = None;
+        self.forget_hover();
         self.relayout();
         Then::Nothing
     }
@@ -1104,7 +1208,7 @@ impl Launcher {
         }
         if let Some(&(f, _)) = self.bar.iter().find(|(_, r)| contains(r, x, y)) {
             self.filter = f;
-            self.hovered = None;
+            self.forget_hover();
             self.relayout();
             return Then::Nothing;
         }
@@ -1131,13 +1235,35 @@ impl Launcher {
     fn in_sphere(&self, x: i32, y: i32) -> bool {
         let r = self.sphere_radius();
         let reach = (r * 1.15).max(r * 1.04 + self.icon_px(r) * 0.5);
-        self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < reach
+        self.globe_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < reach
+    }
+
+    /// Whether there's a sphere to turn: pinned icons on it, or (CURVED_SURFACES)
+    /// windows.
+    fn globe_visible(&self) -> bool {
+        self.sphere_visible() || (self.surfaces && self.windows.iter().any(|c| c.visible))
+    }
+
+    /// Whether windows ride on the sphere (CURVED_SURFACES). It doesn't turn
+    /// on its own then: a patch drifting away while it's read or peeled from
+    /// would be no help, and every turn moves all their thumbnails, about 40
+    /// us each in DWM. Dragging and search still turn it.
+    fn carrying(&self) -> bool {
+        self.surfaces && self.windows.iter().any(|c| c.visible)
+    }
+
+    /// Forgets what's hovered (typing, filtering, dragging the sphere).
+    fn forget_hover(&mut self) {
+        self.hovered = None;
+        self.hover.clear();
     }
 
     /// Front icon size the sphere's spacing is worked out for, on a sphere of
     /// `radius`: icons scale with the sphere, from tiles made for its full size.
     fn icon_base(&self, radius: f32) -> f32 {
-        self.full_icon * radius / self.full_radius.max(1.0)
+        let k = radius / self.full_radius.max(1.0);
+        // A sphere grown to carry windows keeps its icons at their full size.
+        self.full_icon * if self.surfaces { k.min(1.0) } else { k }
     }
 
     /// Front icon size as drawn on a sphere of `radius`.
@@ -1171,6 +1297,11 @@ impl Launcher {
     fn grabs_sphere(&self, x: i32, y: i32) -> bool {
         if !self.in_sphere(x, y) {
             return false;
+        }
+        if self.surfaces {
+            // Patches turn with the sphere, so grabbing one turns it (the way to
+            // reach the ones round the back); a peeled preview doesn't.
+            return !self.windows.iter().any(|c| c.visible && c.focus.pos > 0.0 && on_cells(&c.cells, x, y, 0));
         }
         let keep = self.px(HOVER_KEEP);
         let on_card = (0..self.windows.len()).filter(|&i| self.windows[i].visible).any(|i| {
@@ -1242,13 +1373,16 @@ impl Launcher {
     }
 
     /// Puts the preview windows between the windows layer and the sphere, and
-    /// grown ones just under the chrome. Logs if any didn't take.
+    /// grown ones just under the chrome; or, for windows on the sphere
+    /// (CURVED_SURFACES), all of them over the sphere, just under the chrome.
+    /// Logs if any didn't take.
     fn order_hosts(&self, layers: Layers) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let under = if self.surfaces { layers.chrome } else { layers.sphere };
         unsafe {
             for c in &self.windows {
                 if !c.host.is_null() {
-                    SetWindowPos(c.host, layers.sphere, 0, 0, 0, 0, flags);
+                    SetWindowPos(c.host, under, 0, 0, 0, 0, flags);
                 }
             }
         }
@@ -1264,9 +1398,10 @@ impl Launcher {
             false
         };
         let hosts: Vec<HWND> = self.windows.iter().map(|c| c.host).filter(|h| !h.is_null()).collect();
-        let ok = hosts.iter().filter(|&&h| below(h, layers.sphere)).count();
+        let ok = hosts.iter().filter(|&&h| below(h, under)).count();
         if ok < hosts.len() {
-            log!("launcher: only {ok} of {} preview window(s) sit under the sphere", hosts.len());
+            let layer = if self.surfaces { "chrome" } else { "sphere" };
+            log!("launcher: only {ok} of {} preview window(s) sit under the {layer}", hosts.len());
         }
     }
 
@@ -1287,6 +1422,9 @@ impl Launcher {
 
     /// The topmost window card (see `top_card`) or front-facing icon at (x, y).
     fn hit(&self, x: i32, y: i32) -> Option<Pick> {
+        if self.surfaces {
+            return self.hit_surface(x, y, None).map(Pick::Window).or_else(|| self.hit_icon(x, y));
+        }
         let hovered = match self.hovered {
             Some(Pick::Window(i)) => Some(i),
             _ => None,
@@ -1296,6 +1434,11 @@ impl Launcher {
         if let Some(i) = top_card(&cards, hovered, self.px(HOVER_KEEP), x, y) {
             return Some(Pick::Window(i));
         }
+        self.hit_icon(x, y)
+    }
+
+    /// The frontmost pinned icon facing the viewer at (x, y).
+    fn hit_icon(&self, x: i32, y: i32) -> Option<Pick> {
         if !self.sphere_visible() {
             return None;
         }
@@ -1324,28 +1467,11 @@ impl Launcher {
         for i in 0..self.icons.len() {
             self.icons[i].matched = self.matches(&self.icons[i].haystack.clone());
         }
-        // The sphere makes room for the windows shown; `step` springs it there.
-        let shown = self.windows.iter().filter(|c| c.visible).count();
-        self.radius_to = crowded_radius(self.full_radius, self.full_icon, shown, s);
-
-        // Windows go in a compact ring around the sphere, most recent first,
-        // starting on the left; or in rows when there's no sphere or too many
-        // for a ring.
         let content = content_area(w, h, s);
-        let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
-        let aspects = vec![CARD_ASPECT; visible.len()];
-        let ring = self.sphere_visible().then(|| {
-            // Clears the icons at the sphere's rim, front-tilted and hovered ones included.
-            let hole = self.radius_to * 1.04 + self.icon_px(self.radius_to) * 0.5;
-            geom::ring_layout(&aspects, self.center, hole, content, GAP * s, CARD_MIN_H * s, CARD_MAX_H * s)
-        });
-        match ring.flatten() {
-            Some(rects) => {
-                for (&i, r) in visible.iter().zip(rects) {
-                    self.windows[i].slot = r;
-                }
-            }
-            None => self.place_in_rows(&visible, content),
+        if self.surfaces {
+            self.place_on_sphere();
+        } else {
+            self.place_around_sphere(content);
         }
 
         // Filter bar: Windows on the left, All in the middle, Pinned on the right.
@@ -1367,6 +1493,215 @@ impl Launcher {
             item(w as f32 / 2.0, Filter::All),
             item(content.right() - content.w / 4.0, Filter::Pinned),
         ];
+    }
+
+    /// The windows' slots in a ring around the sphere (or rows), and the
+    /// sphere's size making room for them.
+    fn place_around_sphere(&mut self, content: RectF) {
+        let s = self.scale;
+        // The sphere makes room for the windows shown; `step` springs it there.
+        let shown = self.windows.iter().filter(|c| c.visible).count();
+        self.radius_to = crowded_radius(self.full_radius, self.full_icon, shown, s);
+
+        // Windows go in a compact ring around the sphere, most recent first,
+        // starting on the left; or in rows when there's no sphere or too many
+        // for a ring.
+        let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
+        let aspects = vec![CARD_ASPECT; visible.len()];
+        let ring = self.sphere_visible().then(|| {
+            // Clears the icons at the sphere's rim, front-tilted and hovered ones included.
+            let hole = self.radius_to * 1.04 + self.icon_px(self.radius_to) * 0.5;
+            geom::ring_layout(&aspects, self.center, hole, content, GAP * s, CARD_MIN_H * s, CARD_MAX_H * s)
+        });
+        match ring.flatten() {
+            Some(rects) => {
+                for (&i, r) in visible.iter().zip(rects) {
+                    self.windows[i].slot = r;
+                }
+            }
+            None => self.place_in_rows(&visible, content),
+        }
+    }
+
+    /// Windows' patches and pinned icons on the sphere (CURVED_SURFACES):
+    /// where they glide to (`glide_homes`), and the sphere's size: big enough
+    /// to carry the windows shown, or the pinned apps' own size without any.
+    fn place_on_sphere(&mut self) {
+        let visible: Vec<usize> = (0..self.windows.len()).filter(|&i| self.windows[i].visible).collect();
+        self.radius_to = if visible.is_empty() { self.full_radius } else { self.max_radius };
+        let r = self.radius_to.max(1.0);
+        // An icon's half-width at the front of this sphere, hovered, with a
+        // little room, in radians (a front point is drawn 4/3 its radius out).
+        let pin_half = (self.icon_px(r) * ICON_HOVER / 2.0 + 6.0 * self.scale) / (r * 4.0 / 3.0);
+        let pins = if self.sphere_visible() { self.icons.len() } else { 0 };
+        let aspects: Vec<f32> = visible.iter().map(|&i| self.windows[i].aspect).collect();
+        let placed = surface::layout(&aspects, pins, pin_half);
+        for (&i, p) in visible.iter().zip(placed.windows) {
+            self.windows[i].patch_to = p;
+        }
+        for (ic, home) in self.icons.iter_mut().zip(placed.pins) {
+            ic.home_to = home;
+        }
+    }
+
+    /// Puts icons and patches where they're gliding to, at once.
+    fn settle_homes(&mut self) {
+        for ic in &mut self.icons {
+            ic.home = ic.home_to;
+        }
+        for c in &mut self.windows {
+            c.patch = c.patch_to;
+        }
+    }
+
+    /// Moves icons and patches on toward their new places for `dt` seconds
+    /// (at once without Animation effects). True while any is still moving.
+    fn glide_homes(&mut self, dt: f32) -> bool {
+        let k = if self.motion { 1.0 - (-dt * HOME_GLIDE).exp() } else { 1.0 };
+        let near = |a: Vec3, b: Vec3| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 1e-4;
+        let mut moving = false;
+        for ic in &mut self.icons {
+            if near(ic.home, ic.home_to) || k >= 1.0 {
+                ic.home = ic.home_to;
+            } else {
+                ic.home = surface::slerpish(ic.home, ic.home_to, k);
+                moving = true;
+            }
+        }
+        for c in &mut self.windows {
+            let (a, b) = (c.patch, c.patch_to);
+            if k >= 1.0 || near(a.home, b.home) && (a.half.0 - b.half.0).abs() + (a.half.1 - b.half.1).abs() < 1e-4 {
+                c.patch = b;
+                continue;
+            }
+            moving = true;
+            let half = (a.half.0 + (b.half.0 - a.half.0) * k, a.half.1 + (b.half.1 - a.half.1) * k);
+            c.patch = Patch { home: surface::slerpish(a.home, b.home, k), half };
+        }
+        moving
+    }
+
+    /// Where window `i` lies flat once peeled: in the middle of the sphere,
+    /// as big as the zoom policy asks for what it shows, measured from its
+    /// patch's size at the front of the sphere (its resting preview).
+    fn flat(&self, i: usize) -> RectF {
+        let c = &self.windows[i];
+        let content = content_area(self.size.0, self.size.1, self.scale);
+        let across = 2.0 * self.radius_to * 4.0 / 3.0;
+        let rest = RectF { x: 0.0, y: 0.0, w: c.patch.half.0 * across, h: c.patch.half.1 * across };
+        let grow = self.zoom.scale(c.content, rest, content);
+        surface::flat_target(c.aspect, rest.h * grow, self.center, content)
+    }
+
+    /// Each shown window's patch this frame: on the sphere as it's turned and
+    /// sized, peeled toward its flat place as far as it's focused, and cut
+    /// into the cells its thumbnails show.
+    fn shape_surfaces(&mut self) {
+        let radius = self.sphere_radius() * (0.6 + 0.4 * self.fade);
+        for i in 0..self.windows.len() {
+            if !self.windows[i].visible {
+                self.windows[i].cells.clear();
+                continue;
+            }
+            let flat = self.flat(i);
+            let c = &self.windows[i];
+            let (cols, rows) = (surface::COLS, surface::ROWS);
+            let rest = surface::grid(&c.patch, &self.rot, self.wrap, self.center, radius, cols, rows);
+            let grid = surface::peel(&rest, flat, c.focus.pos.clamp(0.0, 1.0));
+            let cells = surface::tiles(&grid, Rect::from(c.src), surface::MIN_FACING);
+            let z = sphere::apply(&self.rot, c.patch.home)[2];
+            let c = &mut self.windows[i];
+            (c.rest, c.grid, c.cells, c.z) = (rest, grid, cells, z);
+        }
+    }
+
+    /// The window whose patch or peeled preview shows at (x, y), as last
+    /// drawn, front to back: peeled previews, last raised first (the order
+    /// their hosts are stacked in); then the spot the hovered one peeled
+    /// from, which stays its own (as a grown card covers its spot), so a
+    /// cursor resting where it hovered keeps it rather than whatever its
+    /// leaving uncovers; then the patches resting on the sphere, nearest
+    /// first (they don't overlap). Where none is, the hovered one keeps the
+    /// hover HOVER_KEEP past its edge. `skip` is left out, as if not there.
+    fn hit_surface(&self, x: i32, y: i32, skip: Option<usize>) -> Option<usize> {
+        let shows = |i: usize| self.windows[i].visible && Some(i) != skip;
+        let hovered = match self.hovered {
+            Some(Pick::Window(i)) if shows(i) => Some(i),
+            _ => None,
+        };
+        let raised = self.raised.iter().rev().copied().filter(|&i| shows(i));
+        if let Some(i) = raised.clone().find(|&i| on_cells(&self.windows[i].cells, x, y, 0)) {
+            return Some(i);
+        }
+        if let Some(i) = hovered.filter(|&i| self.windows[i].focus.pos > 0.0) {
+            let spot = surface::hull(&self.windows[i].rest.outline());
+            if surface::in_hull(&spot, x as f32, y as f32, 0.0) {
+                return Some(i);
+            }
+        }
+        let mut resting: Vec<usize> = (0..self.windows.len()).filter(|&i| shows(i) && !self.raised.contains(&i)).collect();
+        resting.sort_by(|&a, &b| self.windows[b].z.total_cmp(&self.windows[a].z));
+        let exact = resting.into_iter().find(|&i| on_cells(&self.windows[i].cells, x, y, 0));
+        exact.or_else(|| hovered.filter(|&i| on_cells(&self.windows[i].cells, x, y, self.px(HOVER_KEEP))))
+    }
+
+    /// Whether (x, y) is on the way between the hovered window's patch and
+    /// its peeled preview (within their convex hull), once it's peeling.
+    fn held(&self, x: i32, y: i32) -> bool {
+        let Some(Pick::Window(i)) = self.hover.active else { return false };
+        let c = &self.windows[i];
+        if !c.visible || c.focus.pos <= 0.0 {
+            return false;
+        }
+        let f = self.flat(i);
+        let mut pts = c.rest.outline();
+        pts.extend([[f.x, f.y], [f.right(), f.y], [f.right(), f.bottom()], [f.x, f.bottom()]]);
+        surface::in_hull(&surface::hull(&pts), x as f32, y as f32, HOVER_KEEP * self.scale)
+    }
+
+    /// Sends DWM each live patch's cells (CURVED_SURFACES) and moves their
+    /// host windows, only where something changed. Once a peeled surface is
+    /// flat, its one sharp thumbnail takes over from the cells, on the same
+    /// pixels.
+    fn push_surfaces(&mut self) {
+        let opacity = (255.0 * self.fade).round() as u8;
+        let mut moves: Vec<(HWND, Rect, bool)> = Vec::new();
+        for i in 0..self.windows.len() {
+            if self.windows[i].tiles.is_empty() {
+                continue;
+            }
+            let flat = self.flat(i).to_rect();
+            let c = &mut self.windows[i];
+            let sharp = c.visible && c.focus_thumb != 0 && c.focus.pos >= FLAT_HANDOFF;
+            let host = if c.visible && !sharp { surface::tiles_bounds(&c.cells) } else { None };
+            if host != c.host_pushed {
+                moves.push((c.host, host.or(c.host_pushed).unwrap_or_default(), host.is_some()));
+                c.host_pushed = host;
+            }
+            let at = host.unwrap_or_default();
+            for (k, t) in c.cells.iter().enumerate() {
+                let shown = host.is_some() && t.shown;
+                let dest = if shown { t.dest.offset(-at.left, -at.top) } else { Rect::default() };
+                let p = (dest, opacity, shown);
+                if c.tiles_pushed[k] != Some(p) {
+                    set_thumb(c.tiles[k], dest, t.src.to_win(), opacity, shown);
+                    c.tiles_pushed[k] = Some(p);
+                    self.thumb_updates += 1;
+                }
+            }
+            if c.focus_thumb != 0 {
+                let p = (if sharp { flat } else { Rect::default() }, if sharp { opacity } else { 0 });
+                if c.focus_pushed != Some(p) {
+                    if c.focus_pushed.map(|q| q.0) != Some(p.0) {
+                        moves.push((c.focus_host, flat, sharp));
+                    }
+                    set_thumb(c.focus_thumb, sized(flat), c.src, opacity, sharp);
+                    c.focus_pushed = Some(p);
+                    self.thumb_updates += 1;
+                }
+            }
+        }
+        move_hosts(self.origin, &moves);
     }
 
     /// Rows of windows in the space beside the sphere (above and below it on
@@ -1436,7 +1771,11 @@ impl Launcher {
         self.advance(dt, (pt.x - self.origin.0, pt.y - self.origin.1), now);
 
         self.sync_focus_thumbs(layers);
-        self.push_thumbs();
+        if self.surfaces {
+            self.push_surfaces();
+        } else {
+            self.push_thumbs();
+        }
         self.render_sphere(layers.sphere);
         self.invalidate_moving(layers);
         self.frames += 1;
@@ -1464,11 +1803,13 @@ impl Launcher {
         let dragging = self.press.as_ref().is_some_and(|p| p.dragging);
         self.radius.step(self.radius_to, dt, RADIUS_FREQ, 1.0);
         self.radius.settle(self.radius_to, 0.05);
-        self.radius.pos = self.radius.pos.min(self.full_radius);
+        self.radius.pos = self.radius.pos.min(self.max_radius);
         let show_sphere = self.sphere_visible();
         if !dragging {
-            // A hidden sphere stops too, so it isn't redrawn turning out of sight.
-            let still = matches!(self.hovered, Some(Pick::App(_))) || !self.query.is_empty() || !show_sphere;
+            // A hidden sphere stops too, so it isn't redrawn turning out of sight,
+            // and one carrying windows (see `carrying`).
+            let held = matches!(self.hovered, Some(Pick::App(_)));
+            let still = held || self.carrying() || !self.query.is_empty() || !self.globe_visible();
             let target = if still { (0.0, 0.0) } else { (AUTO_SPIN * self.radius.pos, 0.0) };
             let k = 1.0 - (-dt * SPIN_EASE).exp();
             self.spin = (self.spin.0 + (target.0 - self.spin.0) * k, self.spin.1 + (target.1 - self.spin.1) * k);
@@ -1477,8 +1818,13 @@ impl Launcher {
                 self.spin = (0.0, 0.0);
             }
             self.rot = sphere::drag(&self.rot, self.spin.0 * dt, self.spin.1 * dt, self.radius.pos);
-            if let Some(Pick::App(i)) = self.selected().filter(|_| !self.query.is_empty()) {
-                let p = sphere::apply(&self.rot, self.icons[i].home);
+            let front = match self.selected().filter(|_| !self.query.is_empty()) {
+                Some(Pick::App(i)) => Some(self.icons[i].home),
+                Some(Pick::Window(i)) if self.surfaces => Some(self.windows[i].patch.home),
+                _ => None,
+            };
+            if let Some(home) = front {
+                let p = sphere::apply(&self.rot, home);
                 self.rot = sphere::mul(&sphere::toward_front(p, 1.0 - (-dt * 5.0).exp()), &self.rot);
             }
         }
@@ -1493,6 +1839,7 @@ impl Launcher {
             };
             ic.shown += (goal - ic.shown) * k;
         }
+        self.gliding = self.glide_homes(dt);
         // The sphere recedes behind a grown window, following its focus, so
         // the two move as one. Set before placing the icons, which both the
         // picture and the hit tests use. Without Animation effects it stays.
@@ -1506,8 +1853,29 @@ impl Launcher {
         }
 
         // Hover follows whatever is under the cursor now, since things move.
-        if !dragging {
+        if !dragging && self.surfaces {
+            // A preview folding back past a still cursor doesn't take it back:
+            // it only can once the cursor moves, or once it's home.
+            if let Some((k, at)) = self.lost {
+                let moved = (mx - at.0).abs().max((my - at.1).abs()) > self.px(HOVER_KEEP);
+                if moved || self.windows[k].focus.pos <= 0.0 {
+                    self.lost = None;
+                }
+            }
+            let under = self.hit_surface(mx, my, self.lost.map(|l| l.0)).map(Pick::Window);
+            let under = under.or_else(|| self.hit_icon(mx, my));
+            let before = self.hovered;
+            self.hovered = self.hover.update(under, self.held(mx, my), opened_ms / 1000.0);
+            if let Some(Pick::Window(k)) = before
+                && self.hovered != before
+                && self.windows[k].focus.pos > 0.0
+            {
+                self.lost = Some((k, (mx, my)));
+            }
+        } else if !dragging {
             self.hovered = self.hit(mx, my);
+        }
+        if !dragging {
             if self.hovered != self.hover_seen.0 {
                 self.hover_seen = (self.hovered, now);
             }
@@ -1520,7 +1888,7 @@ impl Launcher {
         // same rest, and just gone when the cursor leaves.
         let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
         for (i, c) in self.windows.iter_mut().enumerate() {
-            let grow = rested && c.visible && c.thumb != 0 && self.hovered == Some(Pick::Window(i));
+            let grow = rested && c.visible && c.live() && self.hovered == Some(Pick::Window(i));
             let to = if grow { 1.0 } else { 0.0 };
             if !c.visible {
                 c.focus = Spring::new(0.0);
@@ -1536,13 +1904,16 @@ impl Launcher {
         // front, and the hovered card goes on top once it starts growing,
         // as `sync_focus_thumbs` stacks their hosts.
         let windows = &self.windows;
-        self.raised.retain(|&i| windows[i].visible && windows[i].thumb != 0 && windows[i].focus.pos > 0.0);
+        self.raised.retain(|&i| windows[i].visible && windows[i].live() && windows[i].focus.pos > 0.0);
         if let Some(Pick::Window(i)) = self.hovered {
             let c = &self.windows[i];
-            if c.visible && c.thumb != 0 && c.focus.pos > 0.0 && self.raised.last() != Some(&i) {
+            if c.visible && c.live() && c.focus.pos > 0.0 && self.raised.last() != Some(&i) {
                 self.raised.retain(|&k| k != i);
                 self.raised.push(i);
             }
+        }
+        if self.surfaces {
+            self.shape_surfaces();
         }
     }
 
@@ -1565,7 +1936,7 @@ impl Launcher {
     /// grows behind the sphere instead.
     fn sync_focus_thumbs(&mut self, layers: Layers) {
         for (i, c) in self.windows.iter_mut().enumerate() {
-            let wanted = c.visible && c.thumb != 0 && c.focus.pos > 0.0;
+            let wanted = c.visible && c.live() && c.focus.pos > 0.0;
             if !wanted && c.focus_thumb != 0 {
                 unsafe {
                     DwmUnregisterThumbnail(c.focus_thumb);
@@ -1589,6 +1960,11 @@ impl Launcher {
         }
         let c = &mut self.windows[growing];
         unsafe {
+            if !c.tiles.is_empty() {
+                // Its patch's thumbnails peel in front of the others, under the
+                // sharp flat thumbnail they hand over to.
+                SetWindowPos(c.host, layers.chrome, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
             if c.focus_thumb != 0 {
                 DwmUnregisterThumbnail(c.focus_thumb);
             }
@@ -1613,7 +1989,6 @@ impl Launcher {
     /// hides its ring one.
     fn push_thumbs(&mut self) {
         let opacity = (255.0 * self.fade).round() as u8;
-        let (ox, oy) = self.origin;
         let mut moves: Vec<(HWND, Rect, bool)> = Vec::new();
         for i in 0..self.windows.len() {
             if self.windows[i].thumb == 0 {
@@ -1640,24 +2015,7 @@ impl Launcher {
                 self.thumb_updates += 1;
             }
         }
-        if moves.is_empty() {
-            return;
-        }
-        // One batch, so they all move in the same frame.
-        unsafe {
-            let mut batch = BeginDeferWindowPos(moves.len() as i32);
-            for &(h, r, shown) in &moves {
-                if batch.is_null() {
-                    break;
-                }
-                let show = if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-                let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | show;
-                batch = DeferWindowPos(batch, h, null_mut(), ox + r.left, oy + r.top, r.width().max(1), r.height().max(1), flags);
-            }
-            if !batch.is_null() {
-                EndDeferWindowPos(batch);
-            }
-        }
+        move_hosts(self.origin, &moves);
     }
 
     /// Draws the sphere's icons back to front and hands the pixels to DWM,
@@ -1673,39 +2031,25 @@ impl Launcher {
             shown: self.icons.iter().map(|ic| (ic.shown * 255.0).round() as u8).collect(),
             fade: (255.0 * self.fade).round() as u8,
             here: if self.icons.iter().any(|ic| ic.here) { (255.0 * self.here_t()).round() as u8 } else { 255 },
+            moving: self.gliding,
+            patches: self.painted_patches().iter().map(|&i| self.windows[i].grid.bounds().to_rect()).collect(),
         };
         if self.sphere_shown.as_ref().is_some_and(|f| f.same(&frame)) {
             return;
         }
         self.sphere_shown = Some(frame);
         self.sphere_frames += 1;
-        let (bx, by) = (self.sphere_box.left as f32, self.sphere_box.top as f32);
-        let mut order: Vec<usize> = (0..self.icons.len()).filter(|&i| self.icons[i].shown > 0.01).collect();
-        order.sort_by(|&a, &b| self.icons[a].z.total_cmp(&self.icons[b].z));
-        let rects: Vec<RectF> = order.iter().map(|&i| self.icon_rect(i)).collect();
-        let hovered = match self.hovered {
-            Some(Pick::App(i)) => Some(i),
-            _ => None,
-        };
-        let accent = accent_rgb(self.accent);
-        let (scale, fade, here_t) = (self.scale, self.fade, self.here_t());
-        let Some(surface) = self.surface.as_mut() else { return };
+        for i in self.painted_patches() {
+            if self.windows[i].pic.is_none() {
+                self.windows[i].pic = Some(Rc::new(self.patch_pic(i)));
+            }
+        }
+        let fade = self.fade;
+        let Some(mut surface) = self.surface.take() else { return };
         let (w, h) = (surface.w, surface.h);
         let canvas = surface.pixels();
         canvas.fill(0);
-        for (&i, r) in order.iter().zip(&rects) {
-            let ic = &self.icons[i];
-            let depth = (ic.z + 1.0) / 2.0;
-            let opacity = (0.30 + 0.70 * depth) * ic.shown;
-            let brightness = 0.55 + 0.45 * depth;
-            if ic.here {
-                glass::draw_here(canvas, w, h, r.x - bx, r.y - by, r.w, accent, here_t, opacity, brightness);
-            }
-            glass::draw(canvas, w, h, &ic.mips, r.x - bx, r.y - by, r.w, opacity, brightness);
-            if hovered == Some(i) {
-                glass::draw_ring(canvas, w, h, r.x - bx, r.y - by, r.w, scale, accent);
-            }
-        }
+        self.paint_sphere(canvas, w, h);
         unsafe {
             let dst = POINT { x: self.origin.0 + self.sphere_box.left, y: self.origin.1 + self.sphere_box.top };
             let size = SIZE { cx: w as i32, cy: h as i32 };
@@ -1718,14 +2062,97 @@ impl Launcher {
             };
             UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, surface.dc, &src, 0, &blend, ULW_ALPHA);
         }
+        self.surface = Some(surface);
+    }
+
+    /// Minimized windows' patches drawn on the sphere's own bitmap
+    /// (CURVED_SURFACES): shown, and at least partly facing the viewer.
+    fn painted_patches(&self) -> Vec<usize> {
+        if !self.surfaces {
+            return Vec::new();
+        }
+        (0..self.windows.len())
+            .filter(|&i| {
+                let c = &self.windows[i];
+                c.visible && !c.live() && c.cells.iter().any(|t| t.shown)
+            })
+            .collect()
+    }
+
+    /// The glass plate with its app's icon that a minimized window shows on
+    /// its patch, made once.
+    fn patch_pic(&self, i: usize) -> Pyramid {
+        let c = &self.windows[i];
+        let side = 192usize;
+        let (w, h) = if c.aspect >= 1.0 { (side, (side as f32 / c.aspect) as usize) } else { ((side as f32 * c.aspect) as usize, side) };
+        let style = glass::Style {
+            scale: side as f32 / 128.0,
+            accent: accent_rgb(self.accent),
+            under: None,
+            running: 0,
+            hot: false,
+            dim: true,
+        };
+        let radius = CARD_RADIUS * w.min(h) as f32;
+        Pyramid::new(glass::tile_rounded(w.max(8), h.max(8), c.icon.as_ref(), &style, radius))
+    }
+
+    /// Draws the sphere's icons, and minimized windows' patches, back to
+    /// front onto `canvas` (the sphere layer's bitmap, `sphere_box`).
+    fn paint_sphere(&self, canvas: &mut [u8], w: usize, h: usize) {
+        enum Item {
+            Icon(usize),
+            Patch(usize),
+        }
+        let (bx, by) = (self.sphere_box.left as f32, self.sphere_box.top as f32);
+        let mut items: Vec<(f32, Item)> = (0..self.icons.len())
+            .filter(|&i| self.icons[i].shown > 0.01)
+            .map(|i| (self.icons[i].z, Item::Icon(i)))
+            .chain(self.painted_patches().into_iter().map(|i| (self.windows[i].z, Item::Patch(i))))
+            .collect();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let hovered = match self.hovered {
+            Some(Pick::App(i)) => Some(i),
+            _ => None,
+        };
+        let accent = accent_rgb(self.accent);
+        let (scale, here_t) = (self.scale, self.here_t());
+        for (z, item) in items {
+            let depth = (z + 1.0) / 2.0;
+            let brightness = 0.55 + 0.45 * depth;
+            match item {
+                Item::Icon(i) => {
+                    let (ic, r) = (&self.icons[i], self.icon_rect(i));
+                    let opacity = (0.30 + 0.70 * depth) * ic.shown;
+                    if ic.here {
+                        glass::draw_here(canvas, w, h, r.x - bx, r.y - by, r.w, accent, here_t, opacity, brightness);
+                    }
+                    glass::draw(canvas, w, h, &ic.mips, r.x - bx, r.y - by, r.w, opacity, brightness);
+                    if hovered == Some(i) {
+                        glass::draw_ring(canvas, w, h, r.x - bx, r.y - by, r.w, scale, accent);
+                    }
+                }
+                Item::Patch(i) => {
+                    let c = &self.windows[i];
+                    let Some(pic) = c.pic.as_ref() else { continue };
+                    let mut g = c.grid.clone();
+                    for p in &mut g.pts {
+                        (p[0], p[1]) = (p[0] - bx, p[1] - by);
+                    }
+                    let opacity = 0.30 + 0.70 * depth;
+                    surface_raster::draw_mesh(canvas, w, h, pic, &g, surface::MIN_FACING, opacity, brightness);
+                }
+            }
+        }
     }
 
     /// Repaints what moved since last frame: minimized windows' tiles on the
     /// windows layer, and the hover ring and tooltip on the chrome layer.
     fn invalidate_moving(&mut self, layers: Layers) {
         let pad = self.px(10.0);
+        // On the sphere, windows have no glass card on the windows layer.
         let tiles: Vec<Rect> = (0..self.windows.len())
-            .filter(|&i| self.windows[i].visible)
+            .filter(|&i| self.windows[i].visible && !self.surfaces)
             .map(|i| inflate(self.spot(i).to_rect(), pad, pad))
             .collect();
         if tiles != self.painted_tiles {
@@ -1754,6 +2181,7 @@ impl Launcher {
     /// The on-screen rectangle of a picked thing.
     fn anchor(&self, pick: Pick) -> Rect {
         match pick {
+            Pick::Window(i) if self.surfaces => self.windows[i].grid.bounds().to_rect(),
             Pick::Window(i) => self.drawn(i),
             Pick::App(i) => self.icon_rect(i).to_rect(),
         }
@@ -1763,7 +2191,7 @@ impl Launcher {
         unsafe {
             self.paint_search(hdc);
             for (i, c) in self.windows.iter().enumerate() {
-                if c.visible {
+                if c.visible && !self.surfaces {
                     self.paint_tile(hdc, i, self.spot(i).to_rect());
                 }
             }
@@ -1872,7 +2300,9 @@ impl Launcher {
             Pick::App(i) => (&self.icons[i].title, &self.icons[i].subtitle),
         };
         unsafe {
-            if let Pick::Window(i) = pick {
+            if let (Pick::Window(i), true) = (pick, self.surfaces) {
+                self.paint_surface_ring(hdc, i);
+            } else if let Pick::Window(i) = pick {
                 // A ring, and a softer second ring outside it as a glow, with
                 // the card's corners, or the grown preview's.
                 let ring = self.px(2.0).max(2);
@@ -1914,6 +2344,88 @@ impl Launcher {
             let line = |y: i32, h: i32| Rect { left: tip.left + pad, top: y, right: tip.right - pad, bottom: y + h };
             text(hdc, self.fonts.title, TEXT, title, line(tip.top + pad, th), DT_LEFT);
             text(hdc, self.fonts.small, TEXT_DIM, subtitle, line(tip.top + pad + th, sh), DT_LEFT);
+        }
+    }
+
+    /// The hover ring round window `i` on the sphere: its patch's outline as
+    /// drawn, bent and peeling, with a softer line under it as a glow; once
+    /// it lies flat, the rounded frame of the sharp preview.
+    unsafe fn paint_surface_ring(&self, hdc: HDC, i: usize) {
+        let c = &self.windows[i];
+        let ring = self.px(2.0).max(2);
+        unsafe {
+            if c.focus.pos >= FLAT_HANDOFF && c.focus_thumb != 0 {
+                let r = self.flat(i).to_rect();
+                let (outer, inner) = (self.px(3.0) + ring, ring);
+                let rad = |grow: i32| (PREVIEW_RADIUS * self.scale + grow as f32).round() as i32;
+                round_frame(hdc, inflate(r, outer, outer), ring, rad(outer), dim(self.accent));
+                round_frame(hdc, inflate(r, inner, inner), ring, rad(inner), self.accent);
+                return;
+            }
+            let mut pts: Vec<POINT> =
+                c.grid.outline().iter().map(|p| POINT { x: p[0].round() as i32, y: p[1].round() as i32 }).collect();
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            for (width, color) in [(ring * 3, dim(self.accent)), (ring, self.accent)] {
+                let pen = CreatePen(PS_SOLID, width, color);
+                let old = SelectObject(hdc, pen);
+                Polyline(hdc, pts.as_ptr(), pts.len() as i32);
+                SelectObject(hdc, old);
+                DeleteObject(pen);
+            }
+        }
+    }
+}
+
+/// A host window over the focus layer for a window's patch, with one DWM
+/// thumbnail per cell of its grid. No thumbnails (and no host) if DWM
+/// refuses any: the window then shows its app's glass tile instead.
+fn surface_tiles(owner: HWND, hwnd: HWND) -> (HWND, Vec<isize>) {
+    let host = preview_host(owner);
+    unsafe {
+        // The patch inside is bent: Windows mustn't round its corners.
+        let square = DWMWCP_DONOTROUND as u32;
+        DwmSetWindowAttribute(host, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &square as *const u32 as *const c_void, 4);
+        let mut tiles = Vec::with_capacity(surface::COLS * surface::ROWS);
+        for _ in 0..surface::COLS * surface::ROWS {
+            let mut t = 0isize;
+            if DwmRegisterThumbnail(host, hwnd, &mut t) != 0 {
+                for t in tiles {
+                    DwmUnregisterThumbnail(t);
+                }
+                DestroyWindow(host);
+                return (null_mut(), Vec::new());
+            }
+            tiles.push(t);
+        }
+        (host, tiles)
+    }
+}
+
+/// Whether (x, y) is on one of `cells` that shows, or within `pad` of one.
+fn on_cells(cells: &[Tile], x: i32, y: i32, pad: i32) -> bool {
+    cells.iter().any(|t| t.shown && contains(&inflate(t.dest, pad, pad), x, y))
+}
+
+/// Moves (and shows or hides) preview host windows to rectangles in monitor
+/// coordinates, all in one batch so they move in the same frame.
+fn move_hosts((ox, oy): (i32, i32), moves: &[(HWND, Rect, bool)]) {
+    if moves.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut batch = BeginDeferWindowPos(moves.len() as i32);
+        for &(h, r, shown) in moves {
+            if batch.is_null() {
+                break;
+            }
+            let show = if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | show;
+            batch = DeferWindowPos(batch, h, null_mut(), ox + r.left, oy + r.top, r.width().max(1), r.height().max(1), flags);
+        }
+        if !batch.is_null() {
+            EndDeferWindowPos(batch);
         }
     }
 }
@@ -2279,6 +2791,12 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+/// Offscreen evidence for the window surfaces: renders, measurements and
+/// benchmarks, run by hand (`cargo test --release surface_ -- --ignored`).
+#[cfg(test)]
+#[path = "surface_evidence.rs"]
+mod evidence;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,7 +2866,7 @@ mod tests {
     #[test]
     fn a_still_sphere_is_not_redrawn() {
         let frame =
-            |rot: Mat3, fade: u8| SphereFrame { rot, radius: 300.0, hovered: None, shown: vec![255, 31], fade, here: 255 };
+            |rot: Mat3, fade: u8| SphereFrame { rot, radius: 300.0, hovered: None, shown: vec![255, 31], fade, here: 255, ..Default::default() };
         let a = frame(sphere::IDENTITY, 255);
         let tiny = sphere::drag(&sphere::IDENTITY, 0.01, 0.0, 400.0);
         let turned = sphere::drag(&sphere::IDENTITY, 2.0, 0.0, 400.0);
@@ -2367,6 +2885,7 @@ mod tests {
                 shown: vec![255],
                 fade: 255,
                 here: 255,
+                ..Default::default()
             };
         assert!(frame(300.0).same(&frame(300.1)));
         assert!(!frame(300.0).same(&frame(299.0)));
@@ -2376,10 +2895,10 @@ mod tests {
     fn a_hidden_sphere_is_not_redrawn() {
         let turned = sphere::drag(&sphere::IDENTITY, 40.0, 10.0, 300.0);
         let blank =
-            |rot: Mat3, radius: f32, fade: u8| SphereFrame { rot, radius, hovered: None, shown: vec![0; 2], fade, here: 255 };
+            |rot: Mat3, radius: f32, fade: u8| SphereFrame { rot, radius, hovered: None, shown: vec![0; 2], fade, here: 255, ..Default::default() };
         assert!(blank(sphere::IDENTITY, 300.0, 255).same(&blank(turned, 240.0, 200)));
         let showing =
-            SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![0, 1], fade: 255, here: 255 };
+            SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![0, 1], fade: 255, here: 255, ..Default::default() };
         assert!(!blank(sphere::IDENTITY, 300.0, 255).same(&showing), "fading out is still drawn");
     }
 
@@ -2410,9 +2929,19 @@ mod tests {
 
     /// The same on a `w` x `h` monitor at DPI `scale`; every third pin has a
     /// window on this desktop.
-    fn launcher_on((w, h): (i32, i32), scale: f32, pins: usize, windows: usize) -> Launcher {
+    fn launcher_on(monitor: (i32, i32), scale: f32, pins: usize, windows: usize) -> Launcher {
+        build(monitor, scale, pins, windows, false)
+    }
+
+    /// The same with the windows on the sphere (CURVED_SURFACES).
+    pub(super) fn surface_launcher(monitor: (i32, i32), scale: f32, pins: usize, windows: usize) -> Launcher {
+        build(monitor, scale, pins, windows, true)
+    }
+
+    fn build((w, h): (i32, i32), scale: f32, pins: usize, windows: usize, surfaces: bool) -> Launcher {
         let content = content_area(w, h, scale);
         let (radius, icon_base) = sphere_geometry(content, pins, scale);
+        let max_radius = if surfaces { surface_radius(content, radius, icon_base * ICON_SCALE, scale) } else { radius };
         let mips = Rc::new(Mips::new(Pixels { w: 8, h: 8, data: vec![0; 256] }));
         let now = Instant::now();
         let cards = (0..windows)
@@ -2437,6 +2966,16 @@ mod tests {
                     focus_host: null_mut(),
                     pushed: None,
                     focus_pushed: None,
+                    patch_to: Patch::default(),
+                    patch: Patch::default(),
+                    tiles: Vec::new(),
+                    tiles_pushed: Vec::new(),
+                    host_pushed: None,
+                    rest: Grid::default(),
+                    grid: Grid::default(),
+                    cells: Vec::new(),
+                    z: 0.0,
+                    pic: None,
                 }
             })
             .collect();
@@ -2449,6 +2988,7 @@ mod tests {
                 haystack: format!("app {n}"),
                 mips: mips.clone(),
                 home,
+                home_to: home,
                 matched: true,
                 here: n % 3 == 0,
                 shown: 1.0,
@@ -2461,7 +3001,7 @@ mod tests {
         let fonts =
             Fonts { title: null_mut(), small: null_mut(), bar: null_mut(), bar_active: null_mut(), search: null_mut() };
         let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
-        let half = sphere_half(radius, icon_base * ICON_SCALE, scale).ceil() as i32;
+        let half = sphere_half(max_radius, icon_base * ICON_SCALE, scale).ceil() as i32;
         let mut l = Launcher {
             windows: cards,
             icons,
@@ -2512,10 +3052,20 @@ mod tests {
             zoom: zoom::Policy::default(),
             recede: 1.0,
             raised: Vec::new(),
+            surfaces,
+            hover: surface::Hover::new(),
+            max_radius,
+            gliding: false,
+            wrap: surface::WRAP,
+            lost: None,
         };
         l.relayout();
         l.radius = Spring::new(l.radius_to);
+        l.settle_homes();
         l.place_icons();
+        if surfaces {
+            l.shape_surfaces();
+        }
         l
     }
 
@@ -2634,7 +3184,7 @@ mod tests {
     #[test]
     fn a_growing_desktop_cue_is_redrawn_until_it_rests() {
         let frame =
-            |here: u8| SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![255], fade: 255, here };
+            |here: u8| SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![255], fade: 255, here, ..Default::default() };
         assert!(!frame(120).same(&frame(121)));
         assert!(frame(255).same(&frame(255)), "a resting cue doesn't redraw");
         let mut l = launcher(12, 0);
@@ -3275,5 +3825,282 @@ mod tests {
         assert_eq!(l.key(VK_ESCAPE as u32), Then::Nothing);
         assert_eq!(l.query, "", "first the search");
         assert_eq!(l.key(VK_ESCAPE as u32), Then::Cancel, "then closes");
+    }
+
+    // Window surfaces on the sphere (CURVED_SURFACES).
+
+    /// A launcher with `n` windows on the sphere, live (stand-in thumbnail
+    /// ids, never sent to DWM) and of the given aspects, faded in, the sphere
+    /// still.
+    pub(super) fn live_surfaces(monitor: (i32, i32), scale: f32, pins: usize, n: usize, aspects: &[f32]) -> Launcher {
+        let mut l = surface_launcher(monitor, scale, pins, n);
+        for (i, c) in l.windows.iter_mut().enumerate() {
+            c.aspect = aspects[i % aspects.len()];
+            c.tiles = vec![1; surface::COLS * surface::ROWS];
+            c.tiles_pushed = vec![None; c.tiles.len()];
+            c.src = RECT { left: 0, top: 0, right: (900.0 * c.aspect) as i32, bottom: 900 };
+        }
+        l.relayout();
+        l.settle_homes();
+        l.opened = Instant::now() - std::time::Duration::from_secs(2);
+        l.fade = 1.0;
+        l.shape_surfaces();
+        l
+    }
+
+    /// The middle of window `i`'s patch at rest, on screen.
+    pub(super) fn patch_middle(l: &Launcher, i: usize) -> (i32, i32) {
+        let p = l.windows[i].rest.at(surface::COLS / 2, surface::ROWS / 2);
+        (p[0] as i32, p[1] as i32)
+    }
+
+    /// The front-facing window nearest the middle other than window 0 (which
+    /// sits in the middle, under every peeled preview).
+    fn side_window(l: &Launcher) -> usize {
+        (1..l.windows.len())
+            .filter(|&i| l.windows[i].z > 0.6)
+            .max_by(|&a, &b| l.windows[a].z.total_cmp(&l.windows[b].z))
+            .expect("a second window faces the viewer")
+    }
+
+    #[test]
+    fn windows_go_on_the_sphere_around_the_pins() {
+        for ((w, h), scale) in [((2560, 1440), 1.0), ((1440, 2560), 1.5), ((3440, 1440), 1.0), ((1920, 1080), 1.25)] {
+            for (pins, n) in [(12, 3), (24, 12), (40, 24)] {
+                let what = format!("{w}x{h}@{scale} {pins}/{n}");
+                let mut l = live_surfaces((w, h), scale, pins, n, &[1.6, 0.6, 1.0, 2.2]);
+                assert!(l.radius_to > l.full_radius || l.max_radius == l.full_radius, "{what}: grows to carry windows");
+                // The bitmap stays on the monitor, and the icons keep their size.
+                let b = l.sphere_box;
+                assert!(b.left >= 0 && b.top >= 0 && b.right <= w && b.bottom <= h, "{what}: {b:?}");
+                assert_eq!(l.icon_px(l.radius_to), l.full_icon * ICON_SCALE, "{what}");
+                // The most recent window faces the viewer; pins keep their apps.
+                assert!(l.windows[0].z > 0.99, "{what}");
+                assert!(l.icons.iter().enumerate().all(|(i, ic)| ic.app == i));
+                // No front icon sits on a front patch.
+                for ic in l.icons.iter().filter(|ic| ic.z > 0.3) {
+                    let r = RectF { x: ic.x - ic.size / 2.0, y: ic.y - ic.size / 2.0, w: ic.size, h: ic.size };
+                    let (cx, cy) = r.center();
+                    for c in l.windows.iter().filter(|c| c.z > 0.3) {
+                        assert!(!on_cells(&c.cells, cx as i32, cy as i32, 0), "{what}: an icon on a window");
+                    }
+                }
+                // Pinned only: the sphere goes back to the pinned apps' size.
+                l.filter = Filter::Pinned;
+                l.relayout();
+                assert_eq!(l.radius_to, l.full_radius, "{what}");
+            }
+        }
+    }
+
+    /// Rest on a window to one side: it peels toward the middle. Carry the
+    /// cursor to the middle at a normal pace, crossing the window in the
+    /// middle and the gaps on the way: the hover never leaves it, so the
+    /// preview never folds back. It lies flat in the middle at the policy's
+    /// size, and clicks there pick it. Leave: it folds back onto its patch.
+    #[test]
+    fn a_patch_peels_to_the_middle_and_the_cursor_can_follow() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 8, &[1.6, 0.6, 1.0]);
+        let mut t = Instant::now();
+        let b = side_window(&l);
+        let from = patch_middle(&l, b);
+        let rest = l.windows[b].rest.clone();
+        run(&mut l, &mut t, from, 0.15, |_| {});
+        let rot = l.rot;
+        assert_eq!(l.hovered, Some(Pick::Window(b)));
+        assert!(l.windows[b].focus.pos > 0.0, "peeling");
+        let to = (l.center.0 as i32, l.center.1 as i32);
+        let steps = 36; // 0.3 s
+        for k in 1..=steps {
+            let f = k as f32 / steps as f32;
+            let at = (from.0 + ((to.0 - from.0) as f32 * f) as i32, from.1 + ((to.1 - from.1) as f32 * f) as i32);
+            run(&mut l, &mut t, at, 1.0 / 120.0, |l| {
+                assert_eq!(l.hovered, Some(Pick::Window(b)), "lost the hover at {at:?}");
+            });
+        }
+        run(&mut l, &mut t, to, 0.6, |l| assert_eq!(l.hovered, Some(Pick::Window(b))));
+        let turned = l.rot.iter().flatten().zip(rot.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(turned < 2e-3, "the sphere held still while a window was under the cursor: {turned}");
+        let c = &l.windows[b];
+        assert_eq!(c.focus.pos, 1.0);
+        let flat = l.flat(b);
+        assert_eq!(surface::tiles_bounds(&c.cells), Some(flat.to_rect()), "flat, exactly where the sharp preview goes");
+        assert!((flat.center().0 - l.center.0).abs() < 1.0 && (flat.center().1 - l.center.1).abs() < 1.0);
+        let content = content_area(l.size.0, l.size.1, l.scale);
+        assert!(flat.w * flat.h >= 0.6 * content.w * content.h * 0.99 || flat.h >= content.h - 1.0, "readable size");
+        assert_eq!(l.raised, vec![b]);
+        assert_eq!(click(&mut l, to), Then::Pick(Pick::Window(b)), "the preview is what's clicked");
+        // Window 0's own patch is under the preview: covered, so not picked.
+        assert_eq!(l.hit(patch_middle(&l, 0).0, patch_middle(&l, 0).1), Some(Pick::Window(b)));
+
+        // Away: it folds back onto the very patch it came from.
+        run(&mut l, &mut t, (2, 2), 0.02, |_| {});
+        let mut last = 1.0;
+        let mut landed = None;
+        run(&mut l, &mut t, (2, 2), 0.8, |l| {
+            let c = &l.windows[b];
+            assert!(c.focus.pos <= last + 0.02, "folds back without bouncing out again");
+            if c.focus.pos == 0.0 && landed.is_none() {
+                assert_eq!(c.grid, c.rest, "back on its patch");
+                landed = Some(c.rest.at(0, 0));
+            }
+            last = c.focus.pos;
+        });
+        assert_eq!(l.windows[b].focus.pos, 0.0);
+        assert!(l.raised.is_empty());
+        // The sphere doesn't turn on its own with windows on it, so it's back
+        // where it came from.
+        let moved = (landed.unwrap()[0] - rest.at(0, 0)[0]).abs();
+        // (Give or take the turn of the first frame or two, before the hover.)
+        assert!(moved < 6.0, "{moved}");
+    }
+
+    /// With one window peeled in the middle: a window outside its path takes
+    /// the hover at once, and the first folds back without the two trading
+    /// places. Inside the path, something else takes it only after a rest.
+    #[test]
+    fn retargeting_from_a_peeled_preview() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 24, 8, &[1.6, 0.6, 1.0]);
+        let mut t = Instant::now();
+        let b = side_window(&l);
+        let from = patch_middle(&l, b);
+
+        // Mid-peel, jump onto the window in the middle, which b's preview is
+        // on its way to cover: the hover changes at most once (to window 0
+        // after the rest, or never because the preview got there first),
+        // never back and forth, and always to what's on top.
+        run(&mut l, &mut t, from, 0.13, |_| {});
+        let f = l.windows[b].focus.pos;
+        assert!(f > 0.05 && f < 0.9, "mid-peel: {f}");
+        let on_0 = patch_middle(&l, 0);
+        assert!(l.held(on_0.0, on_0.1), "the middle window is on the way");
+        let mut seen = Vec::new();
+        run(&mut l, &mut t, on_0, 0.5, |l| seen.push(l.hovered));
+        let changes = seen.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(changes <= 1, "{seen:?}");
+        if let Some(k) = seen.iter().position(|h| *h != Some(Pick::Window(b))) {
+            assert!(k as f32 / 120.0 >= surface::RETARGET_DWELL - 0.01, "not before the rest: frame {k}");
+        }
+        assert_eq!(*seen.last().unwrap(), l.hit(on_0.0, on_0.1), "ends on what shows there");
+
+        run(&mut l, &mut t, from, 0.15, |_| {});
+        let mid = (l.center.0 as i32, l.center.1 as i32);
+        run(&mut l, &mut t, mid, 0.6, |_| {});
+        assert_eq!(l.hovered, Some(Pick::Window(b)));
+        assert_eq!(l.windows[b].focus.pos, 1.0);
+
+        // A readable preview covers the sphere, so a neighbor is reached by
+        // leaving the preview: it folds back at once, and the neighbor takes
+        // the hover as soon as it shows again. b never comes back.
+        let flat = l.flat(b).to_rect();
+        let outside = (flat.right + 30, l.center.1 as i32);
+        let d = (1..l.windows.len())
+            .filter(|&i| i != b)
+            .max_by(|&p, &q| l.windows[p].z.total_cmp(&l.windows[q].z))
+            .unwrap();
+        let on_d = patch_middle(&l, d);
+        let mut hovers = Vec::new();
+        let mut uncovered = None;
+        let mut frame = 0;
+        run(&mut l, &mut t, outside, 0.6, |l| {
+            hovers.push(l.hovered);
+            frame += 1;
+            if uncovered.is_none() && l.hit(on_d.0, on_d.1) == Some(Pick::Window(d)) {
+                uncovered = Some(frame);
+            }
+        });
+        assert!(hovers.iter().all(|h| h.is_none()), "{hovers:?}");
+        let uncovered = uncovered.expect("folding back uncovers d");
+        println!("b's preview uncovers d {:.0} ms after the cursor leaves it", uncovered as f32 / 0.12);
+        assert!(uncovered as f32 / 120.0 < 0.3);
+        hovers.clear();
+        run(&mut l, &mut t, on_d, 0.8, |l| hovers.push(l.hovered));
+        assert!(!hovers.contains(&Some(Pick::Window(b))), "b doesn't come back: {hovers:?}");
+        let got = hovers.iter().position(|h| *h == Some(Pick::Window(d))).expect("d takes the hover");
+        assert!(hovers[got..].iter().all(|h| *h == Some(Pick::Window(d))), "and keeps it: {d} {hovers:?}");
+        println!("from b's flat preview to d: hovered {:.0} ms after arriving", got as f32 / 0.12);
+        assert!(got as f32 / 120.0 < 0.35, "{got} frames");
+        assert_eq!(l.windows[b].focus.pos, 0.0);
+        assert_eq!(l.windows[d].focus.pos, 1.0);
+    }
+
+    #[test]
+    fn rear_patches_hide_and_turning_the_sphere_brings_them_round() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 20, &[1.6]);
+        let back = (0..20).find(|&i| l.windows[i].z < -0.5).expect("a window round the back");
+        assert!(l.windows[back].cells.iter().all(|t| !t.shown), "nothing of it shows");
+        let (x, y) = patch_middle(&l, back);
+        assert_ne!(l.hit(x, y), Some(Pick::Window(back)));
+        // Drag it round to the front.
+        let p = sphere::apply(&l.rot, l.windows[back].patch.home);
+        l.rot = sphere::mul(&sphere::toward_front(p, 1.0), &l.rot);
+        l.shape_surfaces();
+        assert!(l.windows[back].cells.iter().all(|t| t.shown));
+        let (x, y) = patch_middle(&l, back);
+        assert_eq!(l.hit(x, y), Some(Pick::Window(back)));
+        // Grabbing a resting patch turns the sphere (that's how to get round
+        // the back); a peeled preview doesn't.
+        assert!(l.grabs_sphere(x, y));
+    }
+
+    #[test]
+    fn search_turns_a_window_to_the_front_and_keys_work_as_before() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 20, &[1.6]);
+        let mut t = Instant::now();
+        let back = (0..20).find(|&i| l.windows[i].z < -0.5).unwrap();
+        for ch in format!("win {back}").chars() {
+            let vk = if ch == ' ' { VK_SPACE as u32 } else { ch.to_ascii_uppercase() as u32 };
+            assert_eq!(l.key(vk), Then::Nothing);
+        }
+        run(&mut l, &mut t, (2, 2), 1.5, |_| {});
+        assert!(l.windows[back].z > 0.95, "turned to the front: {}", l.windows[back].z);
+        assert_eq!(l.key(VK_RETURN as u32), Then::Pick(Pick::Window(back)));
+        assert_eq!(l.key(VK_ESCAPE as u32), Then::Nothing);
+        assert_eq!(l.query, "");
+        assert_eq!(l.key(VK_ESCAPE as u32), Then::Cancel);
+    }
+
+    #[test]
+    fn reduced_motion_peels_and_moves_without_travel() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 6, &[1.6]);
+        l.motion = false;
+        let mut t = Instant::now();
+        let b = side_window(&l);
+        let at = patch_middle(&l, b);
+        let mut seen = Vec::new();
+        run(&mut l, &mut t, at, 0.2, |l| seen.push(l.windows[b].focus.pos));
+        assert!(seen.iter().all(|&f| f == 0.0 || f == 1.0), "no in-between: {seen:?}");
+        assert_eq!(*seen.last().unwrap(), 1.0);
+        assert_eq!(surface::tiles_bounds(&l.windows[b].cells), Some(l.flat(b).to_rect()));
+        // Filtering moves the pins straight to their new places.
+        l.filter = Filter::Pinned;
+        l.relayout();
+        run(&mut l, &mut t, (2, 2), 1.0 / 120.0, |_| {});
+        assert!(l.icons.iter().all(|ic| ic.home == ic.home_to));
+    }
+
+    #[test]
+    fn minimized_windows_bend_onto_the_sphere_and_never_peel() {
+        let mut l = surface_launcher((2560, 1440), 1.0, 12, 3);
+        l.opened = Instant::now() - std::time::Duration::from_secs(2);
+        let mut t = Instant::now();
+        l.shape_surfaces();
+        assert_eq!(l.painted_patches(), vec![0, 1, 2].into_iter().filter(|&i| l.windows[i].cells.iter().any(|c| c.shown)).collect::<Vec<_>>());
+        assert!(l.painted_patches().contains(&0));
+        let at = patch_middle(&l, 0);
+        run(&mut l, &mut t, at, 0.4, |_| {});
+        assert_eq!(l.hovered, Some(Pick::Window(0)));
+        assert_eq!(l.windows[0].focus.pos, 0.0, "nothing live to peel");
+        assert_eq!(click(&mut l, at), Then::Pick(Pick::Window(0)));
+    }
+
+    #[test]
+    fn a_patch_glide_redraws_the_sphere_until_it_rests() {
+        let a = SphereFrame { shown: vec![255], fade: 255, here: 255, ..Default::default() };
+        let gliding = SphereFrame { moving: true, ..SphereFrame { shown: vec![255], fade: 255, here: 255, ..Default::default() } };
+        assert!(!a.same(&gliding));
+        let moved = SphereFrame { patches: vec![Rect { left: 1, top: 0, right: 9, bottom: 9 }], ..Default::default() };
+        let b = SphereFrame { patches: vec![Rect { left: 0, top: 0, right: 9, bottom: 9 }], ..Default::default() };
+        assert!(!SphereFrame { shown: vec![1], ..moved }.same(&SphereFrame { shown: vec![1], ..b }));
     }
 }
