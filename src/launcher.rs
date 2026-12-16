@@ -1198,8 +1198,9 @@ fn on_right_click(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     if cmd >= workspace_menu::FIRST_ID {
-        // Closed first, so the windows it arranges show.
-        hide();
+        // Closed first, so the windows it arranges show, giving the focus
+        // back to where it was; the command may then move it.
+        cancel();
         if let Some(Err(r)) = workspace_menu::run(window, &spaces, cmd) {
             workspace::tell(window, r);
         }
