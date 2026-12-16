@@ -1301,7 +1301,7 @@ impl Launcher {
         if self.surfaces {
             // Patches turn with the sphere, so grabbing one turns it (the way to
             // reach the ones round the back); a peeled preview doesn't.
-            return !self.windows.iter().any(|c| c.visible && c.focus.pos > 0.0 && on_cells(&c.cells, x, y, 0));
+            return !matches!(self.pick_surface(x, y, None), Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0);
         }
         let keep = self.px(HOVER_KEEP);
         let on_card = (0..self.windows.len()).filter(|&i| self.windows[i].visible).any(|i| {
@@ -1423,7 +1423,7 @@ impl Launcher {
     /// The topmost window card (see `top_card`) or front-facing icon at (x, y).
     fn hit(&self, x: i32, y: i32) -> Option<Pick> {
         if self.surfaces {
-            return self.hit_surface(x, y, None).map(Pick::Window).or_else(|| self.hit_icon(x, y));
+            return self.pick_surface(x, y, None);
         }
         let hovered = match self.hovered {
             Some(Pick::Window(i)) => Some(i),
@@ -1615,34 +1615,42 @@ impl Launcher {
         }
     }
 
-    /// The window whose patch or peeled preview shows at (x, y), as last
-    /// drawn, front to back: peeled previews, last raised first (the order
-    /// their hosts are stacked in); then the spot the hovered one peeled
-    /// from, which stays its own (as a grown card covers its spot), so a
-    /// cursor resting where it hovered keeps it rather than whatever its
-    /// leaving uncovers; then the patches resting on the sphere, nearest
-    /// first (they don't overlap). Where none is, the hovered one keeps the
-    /// hover HOVER_KEEP past its edge. `skip` is left out, as if not there.
-    fn hit_surface(&self, x: i32, y: i32, skip: Option<usize>) -> Option<usize> {
-        let shows = |i: usize| self.windows[i].visible && Some(i) != skip;
-        let hovered = match self.hovered {
-            Some(Pick::Window(i)) if shows(i) => Some(i),
-            _ => None,
-        };
-        let raised = self.raised.iter().rev().copied().filter(|&i| shows(i));
-        if let Some(i) = raised.clone().find(|&i| on_cells(&self.windows[i].cells, x, y, 0)) {
-            return Some(i);
+    /// What shows at (x, y) on the sphere as last drawn (CURVED_SURFACES),
+    /// front to back as the layers stack: peeled previews, last raised first
+    /// (their hosts are on top); then the live patches resting on the sphere
+    /// (their hosts are over the sphere layer, and they don't overlap); then
+    /// the sphere layer itself, pinned icons and minimized windows' plates,
+    /// in the order it's painted. Exact: no margin, and nothing for a spot a
+    /// patch has left. `skip` is left out, as if not there. Clicks and drags
+    /// go by this; the hover adds its own patience (`advance`).
+    fn pick_surface(&self, x: i32, y: i32, skip: Option<usize>) -> Option<Pick> {
+        let shows = |i: usize| self.windows[i].visible && self.windows[i].live() && Some(i) != skip;
+        let on = |i: usize| on_cells(&self.windows[i].cells, x, y, 0);
+        if let Some(i) = self.raised.iter().rev().copied().find(|&i| shows(i) && on(i)) {
+            return Some(Pick::Window(i));
         }
-        if let Some(i) = hovered.filter(|&i| self.windows[i].focus.pos > 0.0) {
-            let spot = surface::hull(&self.windows[i].rest.outline());
-            if surface::in_hull(&spot, x as f32, y as f32, 0.0) {
-                return Some(i);
+        if let Some(i) = (0..self.windows.len()).find(|&i| shows(i) && !self.raised.contains(&i) && on(i)) {
+            return Some(Pick::Window(i));
+        }
+        self.sphere_items().into_iter().rev().map(|(_, p)| p).find(|&p| match p {
+            Pick::Window(i) => Some(i) != skip && on(i),
+            Pick::App(i) => {
+                let ic = &self.icons[i];
+                ic.matched && ic.z >= -0.1 && ic.shown >= 0.5 && self.icon_rect(i).contains(x as f32, y as f32)
             }
-        }
-        let mut resting: Vec<usize> = (0..self.windows.len()).filter(|&i| shows(i) && !self.raised.contains(&i)).collect();
-        resting.sort_by(|&a, &b| self.windows[b].z.total_cmp(&self.windows[a].z));
-        let exact = resting.into_iter().find(|&i| on_cells(&self.windows[i].cells, x, y, 0));
-        exact.or_else(|| hovered.filter(|&i| on_cells(&self.windows[i].cells, x, y, self.px(HOVER_KEEP))))
+        })
+    }
+
+    /// What the sphere layer paints, back to front, with its depth: pinned
+    /// icons (`Pick::App`) and minimized windows' plates (`Pick::Window`).
+    fn sphere_items(&self) -> Vec<(f32, Pick)> {
+        let mut items: Vec<(f32, Pick)> = (0..self.icons.len())
+            .filter(|&i| self.icons[i].shown > 0.01)
+            .map(|i| (self.icons[i].z, Pick::App(i)))
+            .chain(self.painted_patches().into_iter().map(|i| (self.windows[i].z, Pick::Window(i))))
+            .collect();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        items
     }
 
     /// Whether (x, y) is on the way between the hovered window's patch and
@@ -1854,16 +1862,22 @@ impl Launcher {
 
         // Hover follows whatever is under the cursor now, since things move.
         if !dragging && self.surfaces {
-            // A preview folding back past a still cursor doesn't take it back:
-            // it only can once the cursor moves, or once it's home.
-            if let Some((k, at)) = self.lost {
-                let moved = (mx - at.0).abs().max((my - at.1).abs()) > self.px(HOVER_KEEP);
-                if moved || self.windows[k].focus.pos <= 0.0 {
-                    self.lost = None;
-                }
+            // A preview folding back past a still cursor doesn't take it back,
+            // even once it's home: only once the cursor moves. Otherwise
+            // anything its leaving uncovered could trade the hover with it
+            // for as long as the cursor rests there.
+            if self.lost.is_some_and(|(_, at)| (mx - at.0).abs().max((my - at.1).abs()) > self.px(HOVER_KEEP)) {
+                self.lost = None;
             }
-            let under = self.hit_surface(mx, my, self.lost.map(|l| l.0)).map(Pick::Window);
-            let under = under.or_else(|| self.hit_icon(mx, my));
+            // What shows under the cursor; where nothing does, the hovered
+            // window keeps the hover HOVER_KEEP past its edge. Passing over
+            // something else on the way to a peeled preview takes the hover
+            // only after RETARGET_DWELL (`held`).
+            let keep = match self.hovered {
+                Some(Pick::Window(i)) if self.windows[i].visible && on_cells(&self.windows[i].cells, mx, my, self.px(HOVER_KEEP)) => self.hovered,
+                _ => None,
+            };
+            let under = self.pick_surface(mx, my, self.lost.map(|l| l.0)).or(keep);
             let before = self.hovered;
             self.hovered = self.hover.update(under, self.held(mx, my), opened_ms / 1000.0);
             if let Some(Pick::Window(k)) = before
@@ -2100,17 +2114,8 @@ impl Launcher {
     /// Draws the sphere's icons, and minimized windows' patches, back to
     /// front onto `canvas` (the sphere layer's bitmap, `sphere_box`).
     fn paint_sphere(&self, canvas: &mut [u8], w: usize, h: usize) {
-        enum Item {
-            Icon(usize),
-            Patch(usize),
-        }
         let (bx, by) = (self.sphere_box.left as f32, self.sphere_box.top as f32);
-        let mut items: Vec<(f32, Item)> = (0..self.icons.len())
-            .filter(|&i| self.icons[i].shown > 0.01)
-            .map(|i| (self.icons[i].z, Item::Icon(i)))
-            .chain(self.painted_patches().into_iter().map(|i| (self.windows[i].z, Item::Patch(i))))
-            .collect();
-        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let items = self.sphere_items();
         let hovered = match self.hovered {
             Some(Pick::App(i)) => Some(i),
             _ => None,
@@ -2121,7 +2126,7 @@ impl Launcher {
             let depth = (z + 1.0) / 2.0;
             let brightness = 0.55 + 0.45 * depth;
             match item {
-                Item::Icon(i) => {
+                Pick::App(i) => {
                     let (ic, r) = (&self.icons[i], self.icon_rect(i));
                     let opacity = (0.30 + 0.70 * depth) * ic.shown;
                     if ic.here {
@@ -2132,7 +2137,7 @@ impl Launcher {
                         glass::draw_ring(canvas, w, h, r.x - bx, r.y - by, r.w, scale, accent);
                     }
                 }
-                Item::Patch(i) => {
+                Pick::Window(i) => {
                     let c = &self.windows[i];
                     let Some(pic) = c.pic.as_ref() else { continue };
                     let mut g = c.grid.clone();
@@ -4102,5 +4107,129 @@ mod tests {
         let moved = SphereFrame { patches: vec![Rect { left: 1, top: 0, right: 9, bottom: 9 }], ..Default::default() };
         let b = SphereFrame { patches: vec![Rect { left: 0, top: 0, right: 9, bottom: 9 }], ..Default::default() };
         assert!(!SphereFrame { shown: vec![1], ..moved }.same(&SphereFrame { shown: vec![1], ..b }));
+    }
+
+    /// A pinned icon hidden right under window `b`'s resting patch, which a
+    /// peel uncovers (the layout never puts one there; this makes one).
+    fn pin_under(l: &mut Launcher, b: usize) {
+        // The smallest preview the settings allow, so the patch's own spot
+        // isn't inside where it flattens (a readable one covers the sphere).
+        l.zoom = zoom::Policy { strength: 0.5, media_readable: false };
+        l.icons[0].home = l.windows[b].patch.home;
+        l.icons[0].home_to = l.windows[b].patch.home;
+        l.place_icons();
+    }
+
+    /// Steps until window `b` has peeled off point `at` but isn't flat yet.
+    fn peel_off(l: &mut Launcher, t: &mut Instant, b: usize, at: (i32, i32)) {
+        for _ in 0..120 {
+            run(l, t, at, 1.0 / 120.0, |_| {});
+            let c = &l.windows[b];
+            if c.focus.pos > 0.0 && !on_cells(&c.cells, at.0, at.1, 0) {
+                assert!(c.focus.pos < 1.0);
+                return;
+            }
+        }
+        panic!("never left {at:?}");
+    }
+
+    /// Mid-peel, a click where the patch was picks what shows there now: an
+    /// uncovered icon, or nothing on empty sphere. Never the window that left.
+    #[test]
+    fn a_click_mid_peel_picks_what_shows_where_the_patch_left() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 8, &[1.6, 0.6, 1.0]);
+        let mut t = Instant::now();
+        let b = side_window(&l);
+        pin_under(&mut l, b);
+        let at = patch_middle(&l, b);
+        assert_eq!(l.hit(at.0, at.1), Some(Pick::Window(b)), "at rest the patch covers the icon");
+        // Hovered, it keeps the hover a little past its edge, but a click
+        // there, on bare sphere, picks nothing.
+        run(&mut l, &mut t, at, 1.0 / 120.0, |_| {});
+        assert_eq!(l.hovered, Some(Pick::Window(b)));
+        let edge = surface::tiles_bounds(&l.windows[b].cells).unwrap();
+        let past = (edge.right + l.px(HOVER_KEEP) / 2, (edge.top + edge.bottom) / 2);
+        assert_eq!(l.hit(past.0, past.1), None);
+        run(&mut l, &mut t, past, 1.0 / 120.0, |_| {});
+        assert_eq!(l.hovered, Some(Pick::Window(b)), "the hover stays");
+        assert_eq!(click(&mut l, past), Then::Nothing, "the click doesn't");
+        peel_off(&mut l, &mut t, b, at);
+        assert_eq!(l.hit(at.0, at.1), Some(Pick::App(0)));
+        assert!(l.grabs_sphere(at.0, at.1), "an icon, not a preview: a drag turns the sphere");
+        assert_eq!(click(&mut l, at), Then::Pick(Pick::App(0)));
+
+        // Somewhere else the patch left that's bare sphere.
+        let rest = surface::hull(&l.windows[b].rest.outline());
+        let r = l.windows[b].rest.bounds().to_rect();
+        let empty = (r.top..r.bottom)
+            .step_by(4)
+            .flat_map(|y| (r.left..r.right).step_by(4).map(move |x| (x, y)))
+            .find(|&(x, y)| surface::in_hull(&rest, x as f32, y as f32, -4.0) && l.hit(x, y).is_none())
+            .expect("the peel left some bare sphere");
+        assert!(l.in_sphere(empty.0, empty.1));
+        assert_eq!(click(&mut l, empty), Then::Nothing, "nothing there: no pick, and it doesn't close");
+    }
+
+    /// Resting where the patch was, on the icon its peel uncovered: the icon
+    /// takes the hover after RETARGET_DWELL, and keeps it while the window
+    /// folds back over the still cursor. No trading back and forth.
+    #[test]
+    fn resting_on_what_a_peel_uncovers_takes_the_hover_and_keeps_it() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 8, &[1.6, 0.6, 1.0]);
+        // Without Animation effects, so the sphere doesn't recede: receding
+        // carries the icon out from under a still cursor within the dwell.
+        l.motion = false;
+        let mut t = Instant::now();
+        let b = side_window(&l);
+        pin_under(&mut l, b);
+        let at = patch_middle(&l, b);
+        let mut seen = Vec::new();
+        run(&mut l, &mut t, at, 2.5, |l| seen.push((l.hovered, l.hit(at.0, at.1))));
+        assert_eq!(seen[0].0, Some(Pick::Window(b)));
+        let shows = seen.iter().position(|s| s.1 == Some(Pick::App(0))).expect("the peel uncovers the icon");
+        let took = seen.iter().position(|s| s.0 == Some(Pick::App(0))).expect("the icon takes the hover");
+        let waited = (took - shows) as f32 / 120.0;
+        assert!(waited >= surface::RETARGET_DWELL - 0.01 && waited < surface::RETARGET_DWELL + 0.05, "{waited}");
+        assert!(seen[took..].iter().all(|s| s.0 == Some(Pick::App(0))), "keeps it");
+        assert_eq!(l.windows[b].focus.pos, 0.0, "the window went home");
+        // Moving the cursor lets what shows take it again.
+        let near = (at.0 + l.px(HOVER_KEEP) + 2, at.1);
+        run(&mut l, &mut t, near, 0.05, |_| {});
+        assert_eq!(l.hovered, l.hit(near.0, near.1));
+    }
+
+    /// Picking goes by paint order: a live window's host is over the sphere
+    /// layer whatever the depth; on the sphere layer, a minimized window's
+    /// plate and an icon go by depth, the one painted last on top.
+    #[test]
+    fn picking_follows_paint_order_between_hosts_plates_and_icons() {
+        let mut l = live_surfaces((2560, 1440), 1.0, 12, 8, &[1.6, 0.6, 1.0]);
+        let b = side_window(&l);
+        let m = (0..8).filter(|&i| i != b && l.windows[i].z > 0.3 && l.windows[i].z < 0.95).max_by(|&p, &q| l.windows[p].z.total_cmp(&l.windows[q].z)).unwrap();
+        l.windows[m].tiles.clear();
+        l.windows[m].tiles_pushed.clear();
+        l.shape_surfaces();
+        assert!(l.painted_patches().contains(&m), "minimized: painted on the sphere layer");
+        let (on_b, on_m) = (patch_middle(&l, b), patch_middle(&l, m));
+        let front = sphere::apply(&transpose(&l.rot), [0.0, 0.0, 1.0]);
+        let toward = |home: Vec3, k: f32| surface::slerpish(home, front, k);
+        // An icon just in front of the live patch: still under its host.
+        l.icons[1].home = toward(l.windows[b].patch.home, 0.02);
+        // One just behind the plate, and one just in front of it.
+        l.icons[2].home = toward(l.windows[m].patch.home, -0.02);
+        l.place_icons();
+        assert!(l.icons[1].z > l.windows[b].z);
+        assert_eq!(l.hit(on_b.0, on_b.1), Some(Pick::Window(b)));
+        assert_eq!(l.hit(on_m.0, on_m.1), Some(Pick::Window(m)), "the plate is painted over the icon behind it");
+        l.icons[2].home = toward(l.windows[m].patch.home, 0.02);
+        l.place_icons();
+        assert_eq!(l.hit(on_m.0, on_m.1), Some(Pick::App(2)), "the icon in front is painted over the plate");
+        let items = l.sphere_items();
+        let pos = |p: Pick| items.iter().position(|it| it.1 == p).unwrap();
+        assert!(pos(Pick::App(2)) > pos(Pick::Window(m)));
+    }
+
+    fn transpose(m: &Mat3) -> Mat3 {
+        [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]]
     }
 }
