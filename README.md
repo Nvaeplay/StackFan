@@ -38,7 +38,9 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   everything on the taskbar:
   - the pinned apps as glossy glass icons on a sphere in the middle. Drag to
     spin it (it keeps spinning when let go); it turns slowly on its own and
-    stops under the cursor. A pill under an icon means the app is running.
+    stops under the cursor. A pill under an icon means the app is running;
+    a soft glow all around it means the app has a window on the current
+    desktop.
     The sphere is sized for the number of pinned apps, and shrinks a little
     to make room when many windows are shown (never so far that icons get
     hard to read). Searching or filtering springs it to the size for what's

@@ -142,8 +142,8 @@ const RADIUS_FREQ: f32 = 14.0;
 const HOVER_KEEP: f32 = 6.0;
 /// Movement before a press becomes a drag instead of a click.
 const DRAG_SLOP: f32 = 5.0;
-/// Pins whose app has a window on the current desktop show a cue that grows
-/// out of their pill this long after opening, over HERE_MS; it then rests.
+/// Pins whose app has a window on the current desktop glow all around; the
+/// glow fades in this long after opening, over HERE_MS, then rests.
 const HERE_DELAY_MS: f32 = 120.0;
 const HERE_MS: f32 = 600.0;
 /// While open, how often to check the virtual desktop hasn't been switched.
@@ -212,10 +212,8 @@ struct AppIcon {
     /// Position on the unit sphere before rotation.
     home: Vec3,
     matched: bool,
-    /// Its app had a window on the current desktop at opening, and how many
-    /// windows it has: 1, or 2 for several.
+    /// Its app had a window on the current desktop at opening.
     here: bool,
-    running: usize,
     /// Current opacity, easing toward 1 (matched) or faint.
     shown: f32,
     /// This frame: center, size and depth (-1 back to 1 front).
@@ -627,7 +625,6 @@ pub fn open_at(x: i32, y: i32) {
                 home,
                 matched: true,
                 here: here(a),
-                running: a.windows.len().min(2),
                 shown: 1.0,
                 x: 0.0,
                 y: 0.0,
@@ -1510,11 +1507,10 @@ impl Launcher {
             let depth = (ic.z + 1.0) / 2.0;
             let opacity = (0.30 + 0.70 * depth) * ic.shown;
             let brightness = 0.55 + 0.45 * depth;
-            glass::draw(canvas, w, h, &ic.mips, r.x - bx, r.y - by, r.w, opacity, brightness);
             if ic.here {
-                let (x, y) = (r.x - bx, r.y - by);
-                glass::draw_here(canvas, w, h, x, y, r.w, ic.running, accent, here_t, opacity, brightness);
+                glass::draw_here(canvas, w, h, r.x - bx, r.y - by, r.w, accent, here_t, opacity, brightness);
             }
+            glass::draw(canvas, w, h, &ic.mips, r.x - bx, r.y - by, r.w, opacity, brightness);
             if hovered == Some(i) {
                 glass::draw_ring(canvas, w, h, r.x - bx, r.y - by, r.w, scale, accent);
             }
@@ -2137,7 +2133,6 @@ mod tests {
                 home,
                 matched: true,
                 here: n % 3 == 0,
-                running: 1,
                 shown: 1.0,
                 x: 0.0,
                 y: 0.0,
@@ -2365,12 +2360,13 @@ mod tests {
                             let side = ic.size * ICON_HOVER;
                             let r = RectF { x: ic.x - side / 2.0, y: ic.y - side / 2.0, w: side, h: side };
                             let pad = 8.0 * scale;
-                            let (_, _, cx1, cy1) = glass::here_bounds(r.x, r.y, r.w, 2);
+                            let (cx0, cy0, cx1, cy1) = glass::here_bounds(r.x, r.y, r.w);
                             let b = l.sphere_box;
+                            let (left, top) = ((r.x - pad).min(cx0), (r.y - pad).min(cy0));
                             let (right, bottom) = ((r.right() + pad).max(cx1), (r.bottom() + pad).max(cy1));
                             assert!(
-                                r.x - pad >= b.left as f32
-                                    && r.y - pad >= b.top as f32
+                                left >= b.left as f32
+                                    && top >= b.top as f32
                                     && right <= b.right as f32
                                     && bottom <= b.bottom as f32,
                                 "{what} clipped"
@@ -2478,11 +2474,10 @@ mod tests {
                     let (x, y) = (ic.x - size / 2.0 - b.left as f32, ic.y - size / 2.0 - b.top as f32);
                     let depth = (ic.z + 1.0) / 2.0;
                     let (opacity, brightness) = (0.30 + 0.70 * depth, 0.55 + 0.45 * depth);
-                    glass::draw(&mut canvas, bw, bh, &tiles[i], x, y, size, opacity, brightness);
                     if grown && i % 3 == 0 {
-                        let running = 1 + (i % 6 == 0) as usize;
-                        glass::draw_here(&mut canvas, bw, bh, x, y, size, running, accent, 1.0, opacity, brightness);
+                        glass::draw_here(&mut canvas, bw, bh, x, y, size, accent, 1.0, opacity, brightness);
                     }
+                    glass::draw(&mut canvas, bw, bh, &tiles[i], x, y, size, opacity, brightness);
                 }
                 panels.push((bw, bh, canvas));
             }
