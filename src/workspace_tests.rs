@@ -417,3 +417,19 @@ fn waiting_for_the_first_split_can_be_given_up() {
     assert_eq!(ws.on_opened(id, opened(fm)), Err(Refused::Gone));
     assert!(ws.split(app, Split::TopBottom).is_ok(), "not busy any more");
 }
+
+#[test]
+fn a_layout_that_cant_fit_minimum_sizes_is_refused_and_left_as_it_was() {
+    let (mut ws, app, fm) = setup();
+    split_with(&mut ws, app, Split::SideBySide, fm);
+    // The app can't be narrower than 700: framed, it fills the zone anyway,
+    // while the file manager stays behind it, overlapping, as a hidden member.
+    ws.desk.get_mut(app).min = (700, 0);
+    ws.desk.get_mut(fm).min = (450, 0);
+    assert_eq!(ws.focus(fm), Ok(()));
+    assert_eq!(frame(&ws, fm), r(960, 0, 1920, 1040));
+    // Whole again: 700 + 450 > 960 can't fit; refused, and left as it was.
+    assert_eq!(ws.root(fm), Err(Refused::TooSmall));
+    assert_eq!(frame(&ws, fm), r(960, 0, 1920, 1040));
+    assert!(ws.is_member(fm), "still arranged; End is always there");
+}

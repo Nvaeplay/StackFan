@@ -432,7 +432,8 @@ impl<D: Desk> Workspaces<D> {
     fn apply(&mut self, i: usize) -> Result<(), Refused> {
         let floor = self.spaces[i].members.first().map_or((0, 0), |m| self.floor(m.win));
         let mut before: Vec<(Win, Place)> = Vec::new();
-        for attempt in 0..2 {
+        let mut shown: Vec<(Win, Rect)> = Vec::new();
+        for _ in 0..2 {
             let s = &self.spaces[i];
             let min = |l: LeafId| {
                 let m = s.by_leaf(l).map_or((0, 0), |m| m.min);
@@ -470,16 +471,18 @@ impl<D: Desk> Workspaces<D> {
                 self.stack_view(i, &cells);
                 return Ok(());
             }
-            if attempt == 1 {
-                break;
-            }
+            shown = cells;
         }
-        // Still too big after laying out again with the sizes they kept.
-        let s = &self.spaces[i];
-        let frames: Vec<Rect> = s.members.iter().filter(|m| self.movable(m.win)).filter_map(|m| Some(self.desk.place_of(m.win)?.frame)).collect();
-        let inside = frames.iter().all(|f| f.intersect(&s.root) == *f);
+        // Still bigger than their cells after laying out again with the sizes
+        // they kept: fine as long as the shown windows (members hidden behind
+        // a zoomed-in view don't count) stay inside the spot and apart.
+        let root = self.spaces[i].root;
+        let frames: Vec<Rect> =
+            shown.iter().filter(|c| self.movable(c.0)).filter_map(|c| Some(self.desk.place_of(c.0)?.frame)).collect();
+        let inside = frames.iter().all(|f| f.intersect(&root) == *f);
         let apart = frames.iter().enumerate().all(|(a, fa)| frames[a + 1..].iter().all(|fb| fa.intersect(fb).is_empty()));
         if inside && apart {
+            self.stack_view(i, &shown);
             return Ok(());
         }
         crate::log!("workspace: the windows don't fit their cells at their minimum sizes; putting everything back");
