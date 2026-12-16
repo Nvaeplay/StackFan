@@ -25,6 +25,8 @@ mod hud;
 mod launcher;
 mod log;
 mod osd;
+#[allow(dead_code)] // Until the launcher uses it.
+mod pin_motion;
 mod previews;
 mod quicknote;
 mod recognizer;
