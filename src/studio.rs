@@ -495,7 +495,7 @@ fn scroll_by(delta: i32) {
 
 /// Windows' "Animation effects" setting (Settings > Accessibility > Visual
 /// effects); off means no glide or slide.
-fn motion_enabled() -> bool {
+pub(crate) fn motion_enabled() -> bool {
     let mut on: i32 = 1;
     let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
     ok == 0 || on != 0

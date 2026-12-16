@@ -82,7 +82,7 @@ use crate::glass::{self, Mips, Pixels};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
-use crate::{fan, hooks, log, stack};
+use crate::{desktop, fan, hooks, log, stack};
 
 // Layout, at 96 DPI.
 const MARGIN: f32 = 40.0;
@@ -92,8 +92,9 @@ const CARD_MAX_H: f32 = 230.0;
 const SEARCH_W: f32 = 440.0;
 const SEARCH_H: f32 = 40.0;
 const BAR_H: f32 = 44.0;
-/// Shell icons are loaded at this size (pixels) and scaled down into the tiles.
-const ICON_SOURCE: i32 = 128;
+/// Shell icons are loaded at this size (pixels) and scaled down into the
+/// tiles, big enough for the largest front tiles' artwork.
+const ICON_SOURCE: i32 = 256;
 /// Largest and smallest sphere radius, as a fraction of the content area's
 /// smaller side. Between them the radius follows the number of pinned apps.
 const SPHERE_RADIUS: f32 = 0.30;
@@ -114,6 +115,10 @@ const FOCUS_MIN_GROW: f32 = 1.25;
 const FOCUS_DELAY: f32 = 0.09;
 /// Hovered icons grow by this factor.
 const ICON_HOVER: f32 = 1.12;
+/// Pinned icons are drawn this much bigger than the size the sphere's
+/// spacing is worked out for (`sphere_geometry`'s icon size), which still
+/// sets the radius, its limits and how far windows shrink it.
+const ICON_SCALE: f32 = 1.5;
 
 // Motion.
 const FADE_MS: f32 = 160.0;
@@ -137,6 +142,14 @@ const RADIUS_FREQ: f32 = 14.0;
 const HOVER_KEEP: f32 = 6.0;
 /// Movement before a press becomes a drag instead of a click.
 const DRAG_SLOP: f32 = 5.0;
+/// Pins whose app has a window on the current desktop show a cue that grows
+/// out of their pill this long after opening, over HERE_MS; it then rests.
+const HERE_DELAY_MS: f32 = 120.0;
+const HERE_MS: f32 = 600.0;
+/// While open, how often to check the virtual desktop hasn't been switched.
+const DESKTOP_CHECK_MS: u128 = 300;
+/// Windows asked about for that check, at most.
+const DESKTOP_WITNESSES: usize = 6;
 
 // Not in the windows-sys modules this crate enables.
 const MK_SHIFT: u32 = 0x0004;
@@ -199,6 +212,10 @@ struct AppIcon {
     /// Position on the unit sphere before rotation.
     home: Vec3,
     matched: bool,
+    /// Its app had a window on the current desktop at opening, and how many
+    /// windows it has: 1, or 2 for several.
+    here: bool,
+    running: usize,
     /// Current opacity, easing toward 1 (matched) or faint.
     shown: f32,
     /// This frame: center, size and depth (-1 back to 1 front).
@@ -287,6 +304,13 @@ struct Launcher {
     busy: f32,
     sphere_frames: u32,
     thumb_updates: u32,
+    /// Windows' Animation effects are on: the desktop cue grows in, else it
+    /// just shows.
+    motion: bool,
+    /// Windows that were on the current desktop at opening, or weren't, and
+    /// when that was last checked. If any changes, the desktop was switched.
+    witnesses: Vec<(HWND, bool)>,
+    desktop_checked: Instant,
 }
 
 /// The inputs to one picture of the sphere.
@@ -296,6 +320,8 @@ struct SphereFrame {
     hovered: Option<usize>,
     shown: Vec<u8>,
     fade: u8,
+    /// How far the desktop cue has grown in, 255 at rest.
+    here: u8,
 }
 
 impl SphereFrame {
@@ -317,6 +343,7 @@ impl SphereFrame {
             && self.hovered == o.hovered
             && self.shown == o.shown
             && self.fade == o.fade
+            && self.here == o.here
     }
 }
 
@@ -429,7 +456,7 @@ pub fn warm() {
     let m = Rect::from(mi.rcMonitor);
     let (_, base) = sphere_geometry(content_area(m.width(), m.height(), scale), apps.len(), scale);
     for app in &apps {
-        sphere_tile(app, tile_px(base), scale);
+        sphere_tile(app, tile_px(base * ICON_SCALE), scale);
     }
     log!("launcher: {} pinned app tile(s) ready in {} ms", apps.len(), started.elapsed().as_millis());
 }
@@ -441,11 +468,12 @@ pub fn probe() {
         let name = if app.pinned { app.name.clone() } else { app.program().unwrap_or_else(|| "(unknown)".into()) };
         let icon = app.icon_source.as_deref().is_some_and(|s| shell_icon(s, ICON_SOURCE).is_some());
         log!(
-            "probe: {:2}. {} \"{}\" windows={} icon={} launch={}",
+            "probe: {:2}. {} \"{}\" windows={} here={} icon={} launch={}",
             i + 1,
             if app.pinned { "pinned " } else { "running" },
             name,
             app.windows.len(),
+            desktop::any_here(app.windows.iter().map(|&w| desktop::on_current(w))),
             icon,
             app.launch.is_some()
         );
@@ -568,9 +596,19 @@ pub fn open_at(x: i32, y: i32) {
         });
     }
 
+    // Which windows are on this desktop, asked once per opening. The taskbar
+    // list already leaves out cloaked windows, those on other desktops.
+    let asked = Instant::now();
+    let membership: HashMap<HWND, Option<bool>> =
+        apps.iter().flat_map(|a| a.windows.iter()).map(|&h| (h, desktop::on_current(h))).collect();
+    let here = |a: &App| desktop::any_here(a.windows.iter().map(|h| membership[h]));
+    let mut witnesses: Vec<(HWND, bool)> = membership.iter().filter_map(|(&h, &m)| Some((h, m?))).collect();
+    witnesses.sort_by_key(|&(_, m)| !m);
+    witnesses.truncate(DESKTOP_WITNESSES);
+
     let pinned: Vec<usize> = (0..apps.len()).filter(|&i| apps[i].pinned).collect();
     let (radius, icon_base) = sphere_geometry(content, pinned.len(), scale);
-    let px = tile_px(icon_base);
+    let px = tile_px(icon_base * ICON_SCALE);
     let icons: Vec<AppIcon> = pinned
         .iter()
         .zip(sphere::points(pinned.len()))
@@ -588,6 +626,8 @@ pub fn open_at(x: i32, y: i32) {
                 mips: sphere_tile(a, px, scale),
                 home,
                 matched: true,
+                here: here(a),
+                running: a.windows.len().min(2),
                 shown: 1.0,
                 x: 0.0,
                 y: 0.0,
@@ -600,11 +640,19 @@ pub fn open_at(x: i32, y: i32) {
         log!("launcher: nothing on the taskbar");
         return;
     }
-    log!("launcher: {} window(s), {} pinned app(s)", windows.len(), icons.len());
+    log!(
+        "launcher: {} window(s), {} pinned app(s), {} with a window on this desktop ({} of {} window(s) unknown, {} us)",
+        windows.len(),
+        icons.len(),
+        icons.iter().filter(|ic| ic.here).count(),
+        membership.values().filter(|m| m.is_none()).count(),
+        membership.len(),
+        asked.elapsed().as_micros()
+    );
 
     let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
     // Made for the full size; a crowded sphere only ever draws smaller.
-    let half = sphere_half(radius, icon_base, scale).ceil() as i32;
+    let half = sphere_half(radius, icon_base * ICON_SCALE, scale).ceil() as i32;
     let sphere_box = Rect {
         left: center.0 as i32 - half,
         top: center.1 as i32 - half,
@@ -654,6 +702,9 @@ pub fn open_at(x: i32, y: i32) {
         busy: 0.0,
         sphere_frames: 0,
         thumb_updates: 0,
+        motion: crate::studio::motion_enabled(),
+        witnesses,
+        desktop_checked: now,
     };
     launcher.relayout();
     // Opens at the size for what's shown; only later changes spring.
@@ -887,11 +938,18 @@ fn invalidate_all() {
 
 fn tick() {
     let Some(layers) = LAYERS.get() else { return };
-    LAUNCHER.with_borrow_mut(|l| {
-        if let Some(l) = l.as_mut() {
-            l.step(layers);
-        }
+    let switched = LAUNCHER.with_borrow_mut(|l| {
+        let Some(l) = l.as_mut() else { return false };
+        l.step(layers);
+        l.desktop_switched(layers)
     });
+    if switched {
+        // What it shows belongs to the desktop left behind, so close; the
+        // next opening shows this one. Focus isn't handed back: that would
+        // switch back to the window's desktop.
+        log!("launcher: closed, the virtual desktop was switched");
+        hide();
+    }
 }
 
 /// Which of `cards` (index, drawn rectangle, focus) is on top at (x, y).
@@ -1008,13 +1066,40 @@ impl Launcher {
     }
 
     fn in_sphere(&self, x: i32, y: i32) -> bool {
-        self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < self.radius.pos * 1.15
+        let r = self.radius.pos;
+        let reach = (r * 1.15).max(r * 1.04 + self.icon_px(r) * 0.5);
+        self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < reach
     }
 
-    /// Front icon size on a sphere of `radius`: icons scale with the sphere,
-    /// from tiles made for its full size.
+    /// Front icon size the sphere's spacing is worked out for, on a sphere of
+    /// `radius`: icons scale with the sphere, from tiles made for its full size.
     fn icon_base(&self, radius: f32) -> f32 {
         self.full_icon * radius / self.full_radius.max(1.0)
+    }
+
+    /// Front icon size as drawn on a sphere of `radius`.
+    fn icon_px(&self, radius: f32) -> f32 {
+        self.icon_base(radius) * ICON_SCALE
+    }
+
+    /// How far the desktop cue has grown in, 0 to 1.
+    fn here_t(&self) -> f32 {
+        if !self.motion {
+            return 1.0;
+        }
+        crate::geom::clamp01((self.opened.elapsed().as_secs_f32() * 1000.0 - HERE_DELAY_MS) / HERE_MS)
+    }
+
+    /// Whether the virtual desktop was switched since opening, checked every
+    /// DESKTOP_CHECK_MS: the launcher's own windows got cloaked, or a window
+    /// that was on the desktop no longer is (or the other way round).
+    fn desktop_switched(&mut self, layers: Layers) -> bool {
+        if self.desktop_checked.elapsed().as_millis() < DESKTOP_CHECK_MS {
+            return false;
+        }
+        self.desktop_checked = Instant::now();
+        win::is_cloaked(layers.backdrop)
+            || self.witnesses.iter().any(|&(h, was)| desktop::on_current(h).is_some_and(|now| now != was))
     }
 
     /// Whether a press at (x, y) can start spinning the sphere: on it, and on
@@ -1126,7 +1211,7 @@ impl Launcher {
         let aspects: Vec<f32> = visible.iter().map(|&i| self.windows[i].aspect).collect();
         let ring = self.sphere_visible().then(|| {
             // Clears the icons at the sphere's rim, front-tilted and hovered ones included.
-            let hole = self.radius_to * 1.04 + self.icon_base(self.radius_to) * 0.5;
+            let hole = self.radius_to * 1.04 + self.icon_px(self.radius_to) * 0.5;
             geom::ring_layout(&aspects, self.center, hole, content, GAP * s, CARD_MIN_H * s, CARD_MAX_H * s)
         });
         match ring.flatten() {
@@ -1167,7 +1252,7 @@ impl Launcher {
         let regions: Vec<RectF> = if !self.sphere_visible() {
             vec![content]
         } else {
-            let half = sphere_half(self.radius_to, self.icon_base(self.radius_to), s);
+            let half = sphere_half(self.radius_to, self.icon_px(self.radius_to), s);
             let (cx, cy) = self.center;
             let b = RectF { x: cx - half, y: cy - half, w: 2.0 * half, h: 2.0 * half }.inflate(GAP * s);
             let (side_w, side_h) = ((content.w - b.w) / 2.0, (content.h - b.h) / 2.0);
@@ -1249,8 +1334,6 @@ impl Launcher {
             }
         }
         let k = 1.0 - (-dt * 8.0).exp();
-        let radius = self.radius.pos * (0.6 + 0.4 * self.fade);
-        let icon_base = self.icon_base(self.radius.pos);
         for ic in &mut self.icons {
             let goal = if show_sphere && (ic.matched || self.query.is_empty()) {
                 1.0
@@ -1260,10 +1343,8 @@ impl Launcher {
                 0.0
             };
             ic.shown += (goal - ic.shown) * k;
-            let p = sphere::apply(&self.rot, ic.home);
-            let (ox, oy, f) = sphere::project(p, radius);
-            (ic.x, ic.y, ic.size, ic.z) = (self.center.0 + ox, self.center.1 + oy, icon_base * f / 1.34, p[2]);
         }
+        self.place_icons();
 
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
@@ -1311,6 +1392,18 @@ impl Launcher {
                     SetLayeredWindowAttributes(h, KEY, alpha.1, LWA_COLORKEY | LWA_ALPHA);
                 }
             }
+        }
+    }
+
+    /// Where each icon is this frame: turned with the sphere, in perspective,
+    /// and drawn ICON_SCALE times the size the spacing is worked out for.
+    fn place_icons(&mut self) {
+        let radius = self.radius.pos * (0.6 + 0.4 * self.fade);
+        let icon_px = self.icon_px(self.radius.pos);
+        for ic in &mut self.icons {
+            let p = sphere::apply(&self.rot, ic.home);
+            let (ox, oy, f) = sphere::project(p, radius);
+            (ic.x, ic.y, ic.size, ic.z) = (self.center.0 + ox, self.center.1 + oy, icon_px * f / 1.34, p[2]);
         }
     }
 
@@ -1391,6 +1484,7 @@ impl Launcher {
             },
             shown: self.icons.iter().map(|ic| (ic.shown * 255.0).round() as u8).collect(),
             fade: (255.0 * self.fade).round() as u8,
+            here: if self.icons.iter().any(|ic| ic.here) { (255.0 * self.here_t()).round() as u8 } else { 255 },
         };
         if self.sphere_shown.as_ref().is_some_and(|f| f.same(&frame)) {
             return;
@@ -1406,7 +1500,7 @@ impl Launcher {
             _ => None,
         };
         let accent = accent_rgb(self.accent);
-        let (scale, fade) = (self.scale, self.fade);
+        let (scale, fade, here_t) = (self.scale, self.fade, self.here_t());
         let Some(surface) = self.surface.as_mut() else { return };
         let (w, h) = (surface.w, surface.h);
         let canvas = surface.pixels();
@@ -1417,6 +1511,10 @@ impl Launcher {
             let opacity = (0.30 + 0.70 * depth) * ic.shown;
             let brightness = 0.55 + 0.45 * depth;
             glass::draw(canvas, w, h, &ic.mips, r.x - bx, r.y - by, r.w, opacity, brightness);
+            if ic.here {
+                let (x, y) = (r.x - bx, r.y - by);
+                glass::draw_here(canvas, w, h, x, y, r.w, ic.running, accent, here_t, opacity, brightness);
+            }
             if hovered == Some(i) {
                 glass::draw_ring(canvas, w, h, r.x - bx, r.y - by, r.w, scale, accent);
             }
@@ -1938,7 +2036,8 @@ mod tests {
 
     #[test]
     fn a_still_sphere_is_not_redrawn() {
-        let frame = |rot: Mat3, fade: u8| SphereFrame { rot, radius: 300.0, hovered: None, shown: vec![255, 31], fade };
+        let frame =
+            |rot: Mat3, fade: u8| SphereFrame { rot, radius: 300.0, hovered: None, shown: vec![255, 31], fade, here: 255 };
         let a = frame(sphere::IDENTITY, 255);
         let tiny = sphere::drag(&sphere::IDENTITY, 0.01, 0.0, 400.0);
         let turned = sphere::drag(&sphere::IDENTITY, 2.0, 0.0, 400.0);
@@ -1950,7 +2049,14 @@ mod tests {
     #[test]
     fn a_resizing_sphere_is_redrawn() {
         let frame =
-            |radius: f32| SphereFrame { rot: sphere::IDENTITY, radius, hovered: None, shown: vec![255], fade: 255 };
+            |radius: f32| SphereFrame {
+                rot: sphere::IDENTITY,
+                radius,
+                hovered: None,
+                shown: vec![255],
+                fade: 255,
+                here: 255,
+            };
         assert!(frame(300.0).same(&frame(300.1)));
         assert!(!frame(300.0).same(&frame(299.0)));
     }
@@ -1959,9 +2065,10 @@ mod tests {
     fn a_hidden_sphere_is_not_redrawn() {
         let turned = sphere::drag(&sphere::IDENTITY, 40.0, 10.0, 300.0);
         let blank =
-            |rot: Mat3, radius: f32, fade: u8| SphereFrame { rot, radius, hovered: None, shown: vec![0, 0], fade };
+            |rot: Mat3, radius: f32, fade: u8| SphereFrame { rot, radius, hovered: None, shown: vec![0; 2], fade, here: 255 };
         assert!(blank(sphere::IDENTITY, 300.0, 255).same(&blank(turned, 240.0, 200)));
-        let showing = SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![0, 1], fade: 255 };
+        let showing =
+            SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![0, 1], fade: 255, here: 255 };
         assert!(!blank(sphere::IDENTITY, 300.0, 255).same(&showing), "fading out is still drawn");
     }
 
@@ -1987,7 +2094,12 @@ mod tests {
     /// A launcher on a 2560x1440 monitor with `pins` pinned apps and
     /// `windows` minimized windows (no DWM thumbnails), titled "win 0" and on.
     fn launcher(pins: usize, windows: usize) -> Launcher {
-        let (w, h, scale) = (2560, 1440, 1.0);
+        launcher_on((2560, 1440), 1.0, pins, windows)
+    }
+
+    /// The same on a `w` x `h` monitor at DPI `scale`; every third pin has a
+    /// window on this desktop.
+    fn launcher_on((w, h): (i32, i32), scale: f32, pins: usize, windows: usize) -> Launcher {
         let content = content_area(w, h, scale);
         let (radius, icon_base) = sphere_geometry(content, pins, scale);
         let mips = Rc::new(Mips::new(Pixels { w: 8, h: 8, data: vec![0; 256] }));
@@ -2024,6 +2136,8 @@ mod tests {
                 mips: mips.clone(),
                 home,
                 matched: true,
+                here: n % 3 == 0,
+                running: 1,
                 shown: 1.0,
                 x: 0.0,
                 y: 0.0,
@@ -2034,7 +2148,7 @@ mod tests {
         let fonts =
             Fonts { title: null_mut(), small: null_mut(), bar: null_mut(), bar_active: null_mut(), search: null_mut() };
         let center = (content.x + content.w / 2.0, content.y + content.h / 2.0);
-        let half = sphere_half(radius, icon_base, scale).ceil() as i32;
+        let half = sphere_half(radius, icon_base * ICON_SCALE, scale).ceil() as i32;
         let mut l = Launcher {
             windows: cards,
             icons,
@@ -2079,16 +2193,20 @@ mod tests {
             busy: 0.0,
             sphere_frames: 0,
             thumb_updates: 0,
+            motion: true,
+            witnesses: Vec::new(),
+            desktop_checked: now,
         };
         l.relayout();
         l.radius = Spring::new(l.radius_to);
+        l.place_icons();
         l
     }
 
     /// Cards clear the sphere they were laid out around: no card comes inside
     /// its icons' reach.
     fn cards_clear_the_sphere(l: &Launcher) {
-        let reach = l.radius_to * 1.04 + l.icon_base(l.radius_to) * 0.5;
+        let reach = l.radius_to * 1.04 + l.icon_px(l.radius_to) * 0.5;
         for c in l.windows.iter().filter(|c| c.visible) {
             let s = c.slot;
             let nx = l.center.0.clamp(s.x, s.right());
@@ -2170,7 +2288,7 @@ mod tests {
             last = l.radius.pos;
         }
         assert_eq!(l.radius.pos, l.full_radius, "settles within a second");
-        let half = sphere_half(l.full_radius, l.full_icon, l.scale);
+        let half = sphere_half(l.full_radius, l.icon_px(l.full_radius), l.scale);
         assert!(half <= l.sphere_box.width() as f32 / 2.0 + 1.0, "bitmap fits the full sphere");
     }
 
@@ -2195,5 +2313,202 @@ mod tests {
         assert!(l.grabs_sphere(cx, cy));
         // Off the sphere never grabs.
         assert!(!l.grabs_sphere(2, 2));
+    }
+
+    #[test]
+    fn a_growing_desktop_cue_is_redrawn_until_it_rests() {
+        let frame =
+            |here: u8| SphereFrame { rot: sphere::IDENTITY, radius: 300.0, hovered: None, shown: vec![255], fade: 255, here };
+        assert!(!frame(120).same(&frame(121)));
+        assert!(frame(255).same(&frame(255)), "a resting cue doesn't redraw");
+        let mut l = launcher(12, 0);
+        l.motion = false;
+        assert_eq!(l.here_t(), 1.0, "without Animation effects it shows at rest at once");
+        l.motion = true;
+        l.opened = Instant::now() - std::time::Duration::from_millis((HERE_DELAY_MS + HERE_MS) as u64 + 50);
+        assert_eq!(l.here_t(), 1.0, "and it ends");
+    }
+
+    /// The sphere's pinned icons as drawn, against what the same sphere drew
+    /// before ICON_SCALE: front and back, with and without windows around it,
+    /// on wide and portrait monitors at three DPIs, sphere turned several ways.
+    /// `cargo test pinned_icons_are -- --nocapture` prints the table.
+    #[test]
+    fn pinned_icons_are_half_again_as_big_and_fit() {
+        let monitors = [(2560, 1440), (3440, 1440), (1440, 2560), (1080, 1920)];
+        for &(w, h) in &monitors {
+            for scale in [1.0, 1.5, 2.0] {
+                for (pins, windows) in [(12, 0), (12, 20), (40, 0), (40, 12), (40, 40)] {
+                    let mut l = launcher_on((w, h), scale, pins, windows);
+                    // The sphere's size doesn't change with the bigger icons.
+                    let (full, base) = sphere_geometry(content_area(w, h, scale), pins, scale);
+                    let shown = l.windows.iter().filter(|c| c.visible).count();
+                    assert_eq!((l.full_radius, l.full_icon), (full, base));
+                    assert_eq!(l.radius_to, crowded_radius(full, base, shown, scale));
+                    let tile = tile_px(l.icon_px(l.full_radius)) as f32;
+                    let mut sizes = (f32::MAX, 0f32);
+                    let mut nearest = f32::MAX;
+                    for turn in 0..6 {
+                        l.rot = sphere::drag(&sphere::IDENTITY, turn as f32 * 97.0, turn as f32 * 41.0, l.radius.pos);
+                        l.place_icons();
+                        let radius = l.radius.pos;
+                        for (i, ic) in l.icons.iter().enumerate() {
+                            let (_, _, f) = sphere::project(sphere::apply(&l.rot, ic.home), radius);
+                            let old = l.icon_base(l.radius.pos) * f / 1.34;
+                            let what = format!("{w}x{h}@{scale} {pins}/{windows}: icon {i}");
+                            let grown = ic.size / old;
+                            assert!((grown - ICON_SCALE).abs() < 1e-4 && ICON_SCALE >= 1.5, "{what}: {grown}x");
+                            sizes = (sizes.0.min(ic.size), sizes.1.max(ic.size));
+                            // Crisp: the tile is never drawn bigger than made, hovered included.
+                            assert!(ic.size * ICON_HOVER <= tile + 0.5, "tile {tile} for {}", ic.size);
+                            // Hovered, with its ring and the desktop cue, it stays on the sphere's bitmap.
+                            let side = ic.size * ICON_HOVER;
+                            let r = RectF { x: ic.x - side / 2.0, y: ic.y - side / 2.0, w: side, h: side };
+                            let pad = 8.0 * scale;
+                            let (_, _, cx1, cy1) = glass::here_bounds(r.x, r.y, r.w, 2);
+                            let b = l.sphere_box;
+                            let (right, bottom) = ((r.right() + pad).max(cx1), (r.bottom() + pad).max(cy1));
+                            assert!(
+                                r.x - pad >= b.left as f32
+                                    && r.y - pad >= b.top as f32
+                                    && right <= b.right as f32
+                                    && bottom <= b.bottom as f32,
+                                "{what} clipped"
+                            );
+                            if ic.z > 0.3 {
+                                for (j, o) in l.icons.iter().enumerate() {
+                                    if j != i && o.z > 0.3 {
+                                        nearest = nearest.min((ic.x - o.x).hypot(ic.y - o.y) / ic.size.max(o.size));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The bitmap stays on the monitor.
+                    let b = l.sphere_box;
+                    assert!(b.left >= 0 && b.top >= 0 && b.right <= w && b.bottom <= h, "{w}x{h}@{scale} {pins}: {b:?}");
+                    let reach = l.radius_to * 1.04 + l.icon_px(l.radius_to) * 0.5;
+                    let inside = l.windows.iter().filter(|c| c.visible).filter(|c| {
+                        let s = c.slot;
+                        let (nx, ny) = (l.center.0.clamp(s.x, s.right()), l.center.1.clamp(s.y, s.bottom()));
+                        (nx - l.center.0).hypot(ny - l.center.1) < reach - 1.0
+                    });
+                    // A 1080x1920 monitor at 200% (540x960 at 96 DPI) has too little room
+                    // around the sphere for many cards, at any icon size: they overflow
+                    // their rows onto it.
+                    let inside = inside.count();
+                    let tiny = (w, h, scale) == (1080, 1920, 2.0);
+                    assert!(inside == 0 || tiny, "{w}x{h}@{scale} {pins}/{windows}: {inside} card(s) on the sphere");
+                    // Hover reaches the bigger icon's corner: the frontmost icon.
+                    let front = (0..l.icons.len()).max_by(|&a, &b| l.icons[a].z.total_cmp(&l.icons[b].z)).unwrap();
+                    l.hovered = Some(Pick::App(front));
+                    let r = l.icon_rect(front);
+                    assert_eq!(l.hit((r.x + 2.0) as i32, (r.y + 2.0) as i32), Some(Pick::App(front)));
+                    println!(
+                        "{w}x{h} @{scale}: {pins} pins, {windows} windows: radius {:.0}, icons {:.0}-{:.0} px \
+                         (were {:.0}-{:.0}), tile {tile}, nearest front neighbor {nearest:.2} icon widths, \
+                         {inside} card(s) over icons",
+                        l.radius.pos,
+                        sizes.0,
+                        sizes.1,
+                        sizes.0 / 1.5,
+                        sizes.1 / 1.5
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws a 40-pin sphere offscreen as it was and as it is now (pinned
+    /// icons ICON_SCALE bigger, every third with the desktop cue at rest),
+    /// from synthetic icons, to judge crowding and sharpness:
+    /// `SPHERE_SHEET=out.bmp cargo test sphere_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn sphere_sheet() {
+        let Ok(path) = std::env::var("SPHERE_SHEET") else { return };
+        let accent = [0.0, 0.47, 0.84];
+        let icon = |n: usize| {
+            let hue = n as f32 * 0.61;
+            let c = [(hue.sin() * 0.5 + 0.5) * 255.0, ((hue + 2.1).sin() * 0.5 + 0.5) * 255.0, ((hue + 4.2).sin() * 0.5 + 0.5) * 255.0];
+            let mut data = vec![0u8; 256 * 256 * 4];
+            for y in 0..256 {
+                for x in 0..256 {
+                    let d = (x as f32 - 127.5).hypot(y as f32 - 127.5);
+                    let a = (100.0 - d).clamp(0.0, 1.0);
+                    // A ring with a notch, so blur and scaling show.
+                    let ring = if (60.0..80.0).contains(&d) && x > 120 { 0.2 } else { 1.0 };
+                    let o = (y * 256 + x) * 4;
+                    data[o..o + 4].copy_from_slice(&[(c[2] * a * ring) as u8, (c[1] * a * ring) as u8, (c[0] * a * ring) as u8, (255.0 * a) as u8]);
+                }
+            }
+            Pixels { w: 256, h: 256, data }
+        };
+        let monitors = [((2560, 1440), 1.0), ((1440, 2560), 1.5)];
+        let mut panels = Vec::new();
+        for &((w, h), scale) in &monitors {
+            for grown in [false, true] {
+                let mut l = launcher_on((w, h), scale, 40, 12);
+                let k = if grown { 1.0 } else { 1.0 / ICON_SCALE };
+                let px = tile_px(l.icon_px(l.full_radius) * k);
+                let tiles: Vec<Mips> = (0..40)
+                    .map(|n| {
+                        let running = (n % 3 == 0) as usize + (n % 6 == 0) as usize;
+                        let style = glass::Style {
+                            scale: px as f32 / 128.0,
+                            accent,
+                            under: None,
+                            running,
+                            hot: false,
+                            dim: running == 0,
+                        };
+                        Mips::new(glass::tile(px, px, Some(&icon(n)), &style))
+                    })
+                    .collect();
+                l.rot = sphere::drag(&sphere::IDENTITY, 60.0, 25.0, l.radius.pos);
+                l.place_icons();
+                let b = l.sphere_box;
+                let (bw, bh) = (b.width() as usize, b.height() as usize);
+                let mut canvas: Vec<u8> = [17u8, 14, 12, 255].iter().copied().cycle().take(bw * bh * 4).collect();
+                let mut order: Vec<usize> = (0..40).collect();
+                order.sort_by(|&a, &c| l.icons[a].z.total_cmp(&l.icons[c].z));
+                for i in order {
+                    let ic = &l.icons[i];
+                    let size = ic.size * k;
+                    let (x, y) = (ic.x - size / 2.0 - b.left as f32, ic.y - size / 2.0 - b.top as f32);
+                    let depth = (ic.z + 1.0) / 2.0;
+                    let (opacity, brightness) = (0.30 + 0.70 * depth, 0.55 + 0.45 * depth);
+                    glass::draw(&mut canvas, bw, bh, &tiles[i], x, y, size, opacity, brightness);
+                    if grown && i % 3 == 0 {
+                        let running = 1 + (i % 6 == 0) as usize;
+                        glass::draw_here(&mut canvas, bw, bh, x, y, size, running, accent, 1.0, opacity, brightness);
+                    }
+                }
+                panels.push((bw, bh, canvas));
+            }
+        }
+        // Side by side, top-aligned.
+        let (w, h) = (panels.iter().map(|p| p.0 + 20).sum::<usize>(), panels.iter().map(|p| p.1).max().unwrap());
+        let mut out = vec![0u8; w * h * 4];
+        let mut left = 0;
+        for (pw, ph, px) in &panels {
+            for y in 0..*ph {
+                out[(y * w + left) * 4..(y * w + left + pw) * 4].copy_from_slice(&px[y * pw * 4..(y + 1) * pw * 4]);
+            }
+            left += pw + 20;
+        }
+        let mut file = Vec::new();
+        file.extend(b"BM");
+        file.extend(((54 + out.len()) as u32).to_le_bytes());
+        file.extend([0u8; 4]);
+        file.extend(54u32.to_le_bytes());
+        file.extend(40u32.to_le_bytes());
+        file.extend((w as i32).to_le_bytes());
+        file.extend((-(h as i32)).to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(32u16.to_le_bytes());
+        file.extend([0u8; 24]);
+        file.extend(&out);
+        std::fs::write(&path, file).unwrap();
     }
 }

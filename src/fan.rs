@@ -112,6 +112,33 @@ enum Item {
     Card(usize),
 }
 
+/// A thumbnail's properties as DWM gets them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ThumbProps {
+    dest: Rect,
+    src: Rect,
+    opacity: u8,
+    visible: bool,
+}
+
+impl ThumbProps {
+    fn new(dest: RectF, src: RECT, opacity: f32) -> ThumbProps {
+        ThumbProps {
+            dest: dest.to_rect(),
+            src: Rect::from(src),
+            opacity: opacity.round().clamp(0.0, 255.0) as u8,
+            visible: opacity >= 1.0,
+        }
+    }
+}
+
+/// A registered thumbnail and what DWM last accepted for it.
+struct Thumb {
+    item: Item,
+    id: isize,
+    pushed: Option<ThumbProps>,
+}
+
 struct Card {
     info: WinInfo,
     /// Part of the source window to show: its visible frame, without invisible borders.
@@ -193,7 +220,12 @@ struct Fan {
     last_tick: Instant,
     /// Thumbnail stacking order (bottom to top) and the registered handles.
     order: Vec<Item>,
-    thumbs: Vec<(Item, isize)>,
+    thumbs: Vec<Thumb>,
+    /// Backdrop alpha last set, so an unchanged one isn't sent again.
+    backdrop_shown: Option<u8>,
+    /// Frames pushed to DWM and thumbnail updates sent, for the log.
+    pushes: u32,
+    thumb_updates: u32,
     scale: f32,
     font: HFONT,
     accent: COLORREF,
@@ -326,6 +358,9 @@ pub fn open_at(x: i32, y: i32) {
             last_tick: now,
             order: Vec::new(),
             thumbs: Vec::new(),
+            backdrop_shown: None,
+            pushes: 0,
+            thumb_updates: 0,
             scale,
             font,
             accent: accent_color(),
@@ -481,8 +516,9 @@ fn finish(layers: Layers, selected: Option<usize>) {
             }
             None => {}
         }
-        for &(_, id) in &fan.thumbs {
-            DwmUnregisterThumbnail(id);
+        log!("fan: {} frame(s) pushed, {} thumbnail update(s)", fan.pushes, fan.thumb_updates);
+        for t in &fan.thumbs {
+            DwmUnregisterThumbnail(t.id);
         }
         for h in [layers.chrome, layers.cards, layers.backdrop] {
             ShowWindow(h, SW_HIDE);
@@ -695,8 +731,8 @@ impl Fan {
             return;
         }
         unsafe {
-            for (_, id) in self.thumbs.drain(..) {
-                DwmUnregisterThumbnail(id);
+            for t in self.thumbs.drain(..) {
+                DwmUnregisterThumbnail(t.id);
             }
             for &item in &order {
                 let src = match item {
@@ -705,35 +741,44 @@ impl Fan {
                 };
                 let mut id = 0isize;
                 if DwmRegisterThumbnail(dest, src, &mut id) == 0 {
-                    self.thumbs.push((item, id));
+                    self.thumbs.push(Thumb { item, id, pushed: None });
                 }
             }
         }
         self.order = order;
     }
 
-    fn push_to_dwm(&self, layers: Layers) {
+    /// Sends DWM what changed this frame: only thumbnails whose place,
+    /// opacity or visibility differ from what it last accepted, and the
+    /// backdrop alpha if it moved. The overlays are repainted as before.
+    fn push_to_dwm(&mut self, layers: Layers) {
+        let (cards, anchor, lid_src, lid_opacity) = (&self.cards, self.anchor, self.lid_src, self.lid_opacity);
+        let props = |item: Item| match item {
+            Item::Lid => ThumbProps::new(anchor, lid_src, lid_opacity),
+            Item::Card(i) => ThumbProps::new(cards[i].shown, cards[i].src, cards[i].opacity),
+        };
+        self.thumb_updates += push_changed(&mut self.thumbs, props, |id, p| {
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_RECTSOURCE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: p.dest.to_win(),
+                rcSource: p.src.to_win(),
+                opacity: p.opacity,
+                fVisible: p.visible as _,
+                fSourceClientAreaOnly: 0,
+            };
+            unsafe { DwmUpdateThumbnailProperties(id, &props) >= 0 }
+        }) as u32;
+        self.pushes += 1;
         unsafe {
-            for &(item, id) in &self.thumbs {
-                let (rect, src, opacity) = match item {
-                    Item::Lid => (self.anchor, self.lid_src, self.lid_opacity),
-                    Item::Card(i) => (self.cards[i].shown, self.cards[i].src, self.cards[i].opacity),
-                };
-                let props = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION
-                        | DWM_TNP_RECTSOURCE
-                        | DWM_TNP_OPACITY
-                        | DWM_TNP_VISIBLE
-                        | DWM_TNP_SOURCECLIENTAREAONLY,
-                    rcDestination: rect.to_rect().to_win(),
-                    rcSource: src,
-                    opacity: opacity.round().clamp(0.0, 255.0) as u8,
-                    fVisible: (opacity >= 1.0) as _,
-                    fSourceClientAreaOnly: 0,
-                };
-                DwmUpdateThumbnailProperties(id, &props);
+            let alpha = self.backdrop_alpha.round() as u8;
+            if self.backdrop_shown != Some(alpha) {
+                let ok = SetLayeredWindowAttributes(layers.backdrop, 0, alpha, LWA_ALPHA) != 0;
+                self.backdrop_shown = ok.then_some(alpha);
             }
-            SetLayeredWindowAttributes(layers.backdrop, 0, self.backdrop_alpha.round() as u8, LWA_ALPHA);
             let canvas = self.canvas.to_win();
             InvalidateRect(layers.cards, &canvas, 0);
             InvalidateRect(layers.chrome, &canvas, 0);
@@ -892,6 +937,26 @@ pub(crate) fn source_crop(hwnd: HWND) -> RECT {
 
 /// Eases `v` toward `goal` by fraction `k`, snapping once within `eps`.
 /// Returns whether it moved.
+/// Sends each thumbnail's properties with `send` where they differ from what
+/// it last accepted. A refused update isn't remembered, so it's sent again
+/// next time. Returns how many were sent.
+fn push_changed(
+    thumbs: &mut [Thumb],
+    props: impl Fn(Item) -> ThumbProps,
+    mut send: impl FnMut(isize, &ThumbProps) -> bool,
+) -> usize {
+    let mut sent = 0;
+    for t in thumbs {
+        let p = props(t.item);
+        if t.pushed == Some(p) {
+            continue;
+        }
+        sent += 1;
+        t.pushed = send(t.id, &p).then_some(p);
+    }
+    sent
+}
+
 fn approach(v: &mut f32, goal: f32, k: f32, eps: f32) -> bool {
     if *v == goal {
         return false;
@@ -1034,5 +1099,91 @@ unsafe extern "system" fn chrome_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thumbs(n: usize) -> Vec<Thumb> {
+        let mut v = vec![Thumb { item: Item::Lid, id: 100, pushed: None }];
+        v.extend((0..n).map(|i| Thumb { item: Item::Card(i), id: i as isize + 1, pushed: None }));
+        v
+    }
+
+    fn card(i: usize, dx: f32, opacity: f32) -> ThumbProps {
+        let r = RectF { x: 10.0 + i as f32 * 200.0 + dx, y: 20.0, w: 180.0, h: 120.0 };
+        ThumbProps::new(r, RECT { left: 0, top: 0, right: 800, bottom: 600 }, opacity)
+    }
+
+    fn lid() -> ThumbProps {
+        let r = RectF { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        ThumbProps::new(r, RECT { left: 0, top: 0, right: 800, bottom: 600 }, 60.0)
+    }
+
+    fn resting(item: Item) -> ThumbProps {
+        match item {
+            Item::Card(i) => card(i, 0.0, 255.0),
+            Item::Lid => lid(),
+        }
+    }
+
+    #[test]
+    fn only_the_changed_card_is_sent_again() {
+        let mut t = thumbs(5);
+        assert_eq!(push_changed(&mut t, resting, |_, _| true), 6);
+        // Card 2 lifts by a few pixels; nothing else moves.
+        let lifted = |item| match item {
+            Item::Card(2) => card(2, 3.4, 255.0),
+            other => resting(other),
+        };
+        let mut sent = Vec::new();
+        let n = push_changed(&mut t, lifted, |id, _| {
+            sent.push(id);
+            true
+        });
+        assert_eq!((n, sent), (1, vec![3]));
+        // The same frame again sends nothing.
+        assert_eq!(push_changed(&mut t, lifted, |_, _| true), 0);
+    }
+
+    #[test]
+    fn subpixel_motion_that_rounds_the_same_is_not_sent() {
+        let mut t = thumbs(1);
+        push_changed(&mut t, resting, |_, _| true);
+        let nudged = |item| match item {
+            Item::Card(i) => card(i, 0.2, 254.8),
+            other => resting(other),
+        };
+        assert_eq!(push_changed(&mut t, nudged, |_, _| true), 0);
+    }
+
+    #[test]
+    fn a_refused_update_is_tried_again() {
+        let mut t = thumbs(2);
+        assert_eq!(push_changed(&mut t, resting, |id, _| id != 2), 3);
+        let mut sent = Vec::new();
+        let n = push_changed(&mut t, resting, |id, _| {
+            sent.push(id);
+            true
+        });
+        assert_eq!((n, sent), (1, vec![2]));
+    }
+
+    #[test]
+    fn newly_registered_thumbnails_are_all_sent() {
+        let mut t = thumbs(3);
+        push_changed(&mut t, resting, |_, _| true);
+        // Restacking registers every thumbnail again under new handles.
+        let mut t = thumbs(3);
+        assert_eq!(push_changed(&mut t, resting, |_, _| true), 4);
+    }
+
+    #[test]
+    fn a_faded_out_card_is_hidden() {
+        let p = card(0, 0.0, 0.6);
+        assert!(!p.visible);
+        assert_eq!(p.opacity, 1);
     }
 }
