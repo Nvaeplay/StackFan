@@ -10,7 +10,10 @@
 //!   hugs the sphere (more rings and smaller cards when there are many). They
 //!   spring out from where the windows really are, then hold still. Resting
 //!   the cursor on one grows it toward the sphere, in front of it, big enough
-//!   to read; it shrinks back to its own spot when the cursor leaves.
+//!   to read (how big: `zoom.rs`), while the sphere recedes a little behind
+//!   it; it shrinks back to its own spot when the cursor leaves, or on Esc.
+//!   A neighbor's own spot under a grown preview still takes the hover, so
+//!   the next card is always one move away.
 //! - Top: a search line. Typing filters everything; Enter picks the first
 //!   match, turning the sphere to bring it forward first.
 //! - Bottom: Windows / All / Pinned filters.
@@ -85,7 +88,8 @@ use crate::glass::{self, Mips, Pixels};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
 use crate::win::{self, rgb, wide};
-use crate::{desktop, fan, hooks, log, stack};
+use crate::zoom::{self, Content};
+use crate::{desktop, fan, hooks, log, settings, stack};
 
 // Layout, at 96 DPI.
 const MARGIN: f32 = 40.0;
@@ -120,11 +124,12 @@ const WINDOW_HALF: f32 = 8.0;
 /// But never so far that front icons get smaller than this (96 DPI), unless
 /// they're smaller than that at full size.
 const ICON_LEGIBLE: f32 = 56.0;
-/// A hovered window grows to about this height (96 DPI), and by at least
-/// FOCUS_MIN_GROW, once the cursor has rested on it for FOCUS_DELAY seconds.
-const FOCUS_H: f32 = 420.0;
-const FOCUS_MIN_GROW: f32 = 1.25;
+/// A hovered window grows (by `zoom::Policy`) once the cursor has rested on
+/// it for FOCUS_DELAY seconds.
 const FOCUS_DELAY: f32 = 0.09;
+/// While a window is grown, the sphere behind it is drawn up to this much
+/// smaller, following the grown card's focus. The windows' slots don't move.
+const SPHERE_RECEDE: f32 = 0.06;
 /// Hovered icons grow by this factor.
 const ICON_HOVER: f32 = 1.12;
 /// Pinned icons are drawn this much bigger than the size the sphere's
@@ -207,6 +212,8 @@ struct WinCard {
     visible: bool,
     /// 0 at its spot, 1 grown in front of the sphere.
     focus: Spring,
+    /// What it shows, from cheap hints at opening; sets how far it grows.
+    content: Content,
     /// A second thumbnail, in front of the sphere, while it's grown at all.
     focus_thumb: isize,
     /// The small windows that show the thumbnails with rounded corners (see
@@ -325,6 +332,13 @@ struct Launcher {
     /// when that was last checked. If any changes, the desktop was switched.
     witnesses: Vec<(HWND, bool)>,
     desktop_checked: Instant,
+    /// How far rested-on windows grow, from the settings at opening.
+    zoom: zoom::Policy,
+    /// The sphere's size this frame as a fraction of `radius`: just under 1
+    /// while a window is grown in front of it (SPHERE_RECEDE).
+    recede: f32,
+    /// A grown card Esc shrank back; it stays small until the hover moves on.
+    dismissed: Option<usize>,
 }
 
 /// The inputs to one picture of the sphere.
@@ -590,6 +604,7 @@ pub fn open_at(x: i32, y: i32) {
             }
         }
         let title = win::title(hwnd);
+        let shows = zoom::classify(app.program().as_deref(), app.app_id(), &title);
         let subtitle = if app.pinned { app.name.clone() } else { app.program().unwrap_or_default() };
         let subtitle = if minimized { format!("{subtitle} · minimized") } else { subtitle };
         // Live windows fly out from where they really are; minimized ones from the center.
@@ -605,11 +620,14 @@ pub fn open_at(x: i32, y: i32) {
             icon: if thumb == 0 { app_icon(app) } else { None },
             title,
             subtitle,
-            aspect: frame.map_or(1.0, |f| (f.width() as f32 / f.height() as f32).clamp(0.5, 2.6)),
+            // The visible frame, which is also the thumbnail's source (`src`),
+            // so the preview shows the whole window unstretched.
+            aspect: frame.map_or(1.0, |f| (f.width() as f32 / f.height().max(1) as f32).clamp(0.05, 20.0)),
             slot: home,
             motion: SpringRect::new(home),
             visible: true,
             focus: Spring::new(0.0),
+            content: shows,
             focus_thumb: 0,
             host,
             focus_host: null_mut(),
@@ -662,8 +680,9 @@ pub fn open_at(x: i32, y: i32) {
         return;
     }
     log!(
-        "launcher: {} window(s), {} pinned app(s), {} with a window on this desktop ({} of {} window(s) unknown, {} us)",
+        "launcher: {} window(s) ({} photo/video), {} pinned app(s), {} with a window on this desktop ({} of {} window(s) unknown, {} us)",
         windows.len(),
+        windows.iter().filter(|c| c.content == Content::Media).count(),
         icons.len(),
         icons.iter().filter(|ic| ic.here).count(),
         membership.values().filter(|m| m.is_none()).count(),
@@ -726,6 +745,9 @@ pub fn open_at(x: i32, y: i32) {
         motion: crate::studio::motion_enabled(),
         witnesses,
         desktop_checked: now,
+        zoom: zoom::Policy::from(&settings::get()),
+        recede: 1.0,
+        dismissed: None,
     };
     launcher.relayout();
     // Opens at the size for what's shown; only later changes spring.
@@ -854,6 +876,11 @@ pub fn on_key(vk: u32) {
     let then = LAUNCHER.with_borrow_mut(|l| {
         let Some(l) = l.as_mut() else { return Then::Nothing };
         match vk as u16 {
+            // The first Esc shrinks a grown preview back.
+            VK_ESCAPE if l.zoomed().is_some() => {
+                l.dismissed = l.zoomed();
+                return Then::Nothing;
+            }
             VK_ESCAPE if l.query.is_empty() => return Then::Cancel,
             VK_ESCAPE => l.query.clear(),
             VK_BACK => {
@@ -983,20 +1010,25 @@ fn tick() {
     }
 }
 
-/// Which of `cards` (index, drawn rectangle, focus) is on top at (x, y).
-/// Grown cards are drawn in front, so they're tried first: the hovered one,
-/// then any still shrinking, biggest first, then the rest. The hovered card
-/// also keeps the hover `keep` pixels past its edge, so a card moving under a
-/// still cursor (springing into place, or shrinking back) doesn't flicker in
-/// and out.
-fn top_card(cards: &[(usize, Rect, f32)], hovered: Option<usize>, keep: i32, x: i32, y: i32) -> Option<usize> {
-    let rank = |&(i, _, focus): &(usize, Rect, f32)| focus + if hovered == Some(i) { 10.0 } else { 0.0 };
-    let mut order: Vec<&(usize, Rect, f32)> = cards.iter().collect();
+/// Which of `cards` (index, own spot, drawn rectangle, focus) takes the
+/// cursor at (x, y). A card's own spot comes first, even under another
+/// card's grown preview: a big preview covers its neighbors, and they must
+/// stay one move away. Elsewhere grown cards are drawn in front, so they're
+/// tried next: the hovered one, then any still shrinking, biggest first, then
+/// the rest. The hovered card also keeps the hover `keep` pixels past its
+/// edge, so a card moving under a still cursor (springing into place, or
+/// shrinking back) doesn't flicker in and out.
+///
+/// That can't loop: a card that takes the hover keeps it on its own spot,
+/// where the cursor is, however anything grows, and one that loses it
+/// shrinks inside its grown rectangle, away from a cursor that left it.
+fn top_card(cards: &[(usize, Rect, Rect, f32)], hovered: Option<usize>, keep: i32, x: i32, y: i32) -> Option<usize> {
+    let pad = |i: usize, r: Rect| if hovered == Some(i) { inflate(r, keep, keep) } else { r };
+    let rank = |&(i, _, _, focus): &(usize, Rect, Rect, f32)| focus + if hovered == Some(i) { 10.0 } else { 0.0 };
+    let mut order: Vec<&(usize, Rect, Rect, f32)> = cards.iter().collect();
     order.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
-    order
-        .into_iter()
-        .find(|&&(i, r, _)| contains(&if hovered == Some(i) { inflate(r, keep, keep) } else { r }, x, y))
-        .map(|&(i, _, _)| i)
+    let on_spot = order.iter().find(|&&&(i, spot, _, _)| contains(&pad(i, spot), x, y));
+    on_spot.or_else(|| order.iter().find(|&&&(i, _, drawn, _)| contains(&pad(i, drawn), x, y))).map(|&&(i, ..)| i)
 }
 
 fn contains(r: &Rect, x: i32, y: i32) -> bool {
@@ -1096,8 +1128,13 @@ impl Launcher {
         self.filter != Filter::Windows && !self.icons.is_empty()
     }
 
+    /// The sphere's radius as drawn this frame, receded or not.
+    fn sphere_radius(&self) -> f32 {
+        self.radius.pos * self.recede
+    }
+
     fn in_sphere(&self, x: i32, y: i32) -> bool {
-        let r = self.radius.pos;
+        let r = self.sphere_radius();
         let reach = (r * 1.15).max(r * 1.04 + self.icon_px(r) * 0.5);
         self.sphere_visible() && (x as f32 - self.center.0).hypot(y as f32 - self.center.1) < reach
     }
@@ -1173,7 +1210,8 @@ impl Launcher {
     /// that grew it stays on it.
     fn drawn(&self, i: usize) -> Rect {
         let spot = self.spot(i);
-        let f = self.windows[i].focus.pos.clamp(0.0, 1.05);
+        // Not past 1: the spring's overshoot would carry it out of bounds.
+        let f = self.windows[i].focus.pos.clamp(0.0, 1.0);
         if f <= 0.0 {
             return spot.to_rect();
         }
@@ -1189,16 +1227,27 @@ impl Launcher {
         fit(self.windows[i].aspect, room)
     }
 
-    /// Where card `i`'s preview grows to: in front of the sphere, big enough to read.
+    /// Where card `i`'s preview grows to: in front of the sphere, as big as
+    /// the zoom policy asks for what it shows, whole, and between the search
+    /// line and the filter bar.
     fn grown(&self, i: usize) -> RectF {
         let content = content_area(self.size.0, self.size.1, self.scale);
-        let want = (FOCUS_H * self.scale).min(content.h * 0.6);
-        geom::focus_rect(self.inner(i), want, FOCUS_MIN_GROW, self.center, content)
+        let inner = self.inner(i);
+        let grow = self.zoom.scale(self.windows[i].content, inner, content);
+        geom::focus_rect(inner, grow, self.center, content)
+    }
+
+    /// The card grown or growing under the cursor, unless Esc shrank it.
+    fn zoomed(&self) -> Option<usize> {
+        match self.hovered {
+            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.dismissed != Some(i) => Some(i),
+            _ => None,
+        }
     }
 
     /// Where card `i`'s live preview is this frame, growing or not.
     fn preview(&self, i: usize) -> Rect {
-        let f = self.windows[i].focus.pos.clamp(0.0, 1.05);
+        let f = self.windows[i].focus.pos.clamp(0.0, 1.0);
         if f <= 0.0 {
             return self.inner(i).to_rect();
         }
@@ -1246,9 +1295,9 @@ impl Launcher {
             Some(Pick::Window(i)) => Some(i),
             _ => None,
         };
-        let cards: Vec<(usize, Rect, f32)> = (0..self.windows.len())
+        let cards: Vec<(usize, Rect, Rect, f32)> = (0..self.windows.len())
             .filter(|&i| self.windows[i].visible)
-            .map(|i| (i, self.drawn(i), self.windows[i].focus.pos))
+            .map(|i| (i, self.spot(i).to_rect(), self.drawn(i), self.windows[i].focus.pos))
             .collect();
         if let Some(i) = top_card(&cards, hovered, self.px(HOVER_KEEP), x, y) {
             return Some(Pick::Window(i));
@@ -1388,8 +1437,33 @@ impl Launcher {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
-        self.fade =
-            crate::geom::ease_out_cubic(crate::geom::clamp01(self.opened.elapsed().as_secs_f32() * 1000.0 / FADE_MS));
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut pt) };
+        self.advance(dt, (pt.x - self.origin.0, pt.y - self.origin.1), now);
+
+        self.sync_focus_thumbs(layers);
+        self.push_thumbs();
+        self.render_sphere(layers.sphere);
+        self.invalidate_moving(layers);
+        self.frames += 1;
+        self.busy += now.elapsed().as_secs_f32();
+        let alpha = ((BACKDROP_ALPHA * self.fade).round() as u8, (255.0 * self.fade).round() as u8);
+        if self.alpha_shown != Some(alpha) {
+            self.alpha_shown = Some(alpha);
+            unsafe {
+                SetLayeredWindowAttributes(layers.backdrop, 0, alpha.0, LWA_ALPHA);
+                for h in [layers.windows, layers.focus, layers.chrome] {
+                    SetLayeredWindowAttributes(h, KEY, alpha.1, LWA_COLORKEY | LWA_ALPHA);
+                }
+            }
+        }
+    }
+
+    /// Moves everything on by `dt` seconds with the cursor at (mx, my) in
+    /// monitor coordinates, at `now`: no drawing and no calls to Windows.
+    fn advance(&mut self, dt: f32, (mx, my): (i32, i32), now: Instant) {
+        let opened_ms = now.duration_since(self.opened).as_secs_f32() * 1000.0;
+        self.fade = crate::geom::ease_out_cubic(crate::geom::clamp01(opened_ms / FADE_MS));
 
         // The sphere: drift toward the idle spin, or stop under the cursor, or
         // turn the search match to the front.
@@ -1425,11 +1499,12 @@ impl Launcher {
             };
             ic.shown += (goal - ic.shown) * k;
         }
+        // The sphere recedes behind a grown window, following its focus, so
+        // the two move as one. Set before placing the icons, which both the
+        // picture and the hit tests use. Without Animation effects it stays.
+        let focus = self.windows.iter().filter(|c| c.visible).map(|c| c.focus.pos.clamp(0.0, 1.0)).fold(0.0, f32::max);
+        self.recede = if self.motion { 1.0 - SPHERE_RECEDE * focus } else { 1.0 };
         self.place_icons();
-
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut pt) };
-        let (mx, my) = (pt.x - self.origin.0, pt.y - self.origin.1);
 
         // Windows spring toward their slots.
         for c in &mut self.windows {
@@ -1442,36 +1517,31 @@ impl Launcher {
             if self.hovered != self.hover_seen.0 {
                 self.hover_seen = (self.hovered, now);
             }
-        }
-
-        // The hovered live preview grows once the cursor rests on it; the rest
-        // shrink back to their own spots, which never moved.
-        let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
-        for (i, c) in self.windows.iter_mut().enumerate() {
-            let grow = rested && c.visible && c.thumb != 0 && self.hovered == Some(Pick::Window(i));
-            let to = if grow { 1.0 } else { 0.0 };
-            if c.visible {
-                c.focus.step(to, dt, FOCUS_FREQ, FOCUS_DAMP);
-                c.focus.settle(to, 0.002);
-            } else {
-                c.focus = Spring::new(0.0);
+            if self.dismissed.is_some_and(|d| self.hovered != Some(Pick::Window(d))) {
+                self.dismissed = None;
             }
         }
 
-        self.sync_focus_thumbs(layers);
-        self.push_thumbs();
-        self.render_sphere(layers.sphere);
-        self.invalidate_moving(layers);
-        self.frames += 1;
-        self.busy += now.elapsed().as_secs_f32();
-        let alpha = ((BACKDROP_ALPHA * self.fade).round() as u8, (255.0 * self.fade).round() as u8);
-        if self.alpha_shown != Some(alpha) {
-            self.alpha_shown = Some(alpha);
-            unsafe {
-                SetLayeredWindowAttributes(layers.backdrop, 0, alpha.0, LWA_ALPHA);
-                for h in [layers.windows, layers.focus, layers.chrome] {
-                    SetLayeredWindowAttributes(h, KEY, alpha.1, LWA_COLORKEY | LWA_ALPHA);
-                }
+        // The hovered live preview grows once the cursor rests on it; the rest
+        // shrink back to their own spots, which never moved. An interrupted
+        // spring turns around from where it is, at the speed it had. Without
+        // Animation effects the preview is just there, full size, after the
+        // same rest, and just gone when the cursor leaves.
+        let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
+        for (i, c) in self.windows.iter_mut().enumerate() {
+            let grow = rested
+                && c.visible
+                && c.thumb != 0
+                && self.hovered == Some(Pick::Window(i))
+                && self.dismissed != Some(i);
+            let to = if grow { 1.0 } else { 0.0 };
+            if !c.visible {
+                c.focus = Spring::new(0.0);
+            } else if !self.motion {
+                c.focus = Spring::new(to);
+            } else {
+                c.focus.step(to, dt, FOCUS_FREQ, FOCUS_DAMP);
+                c.focus.settle(to, 0.002);
             }
         }
     }
@@ -1479,8 +1549,8 @@ impl Launcher {
     /// Where each icon is this frame: turned with the sphere, in perspective,
     /// and drawn ICON_SCALE times the size the spacing is worked out for.
     fn place_icons(&mut self) {
-        let radius = self.radius.pos * (0.6 + 0.4 * self.fade);
-        let icon_px = self.icon_px(self.radius.pos);
+        let radius = self.sphere_radius() * (0.6 + 0.4 * self.fade);
+        let icon_px = self.icon_px(self.radius.pos) * self.recede;
         for ic in &mut self.icons {
             let p = sphere::apply(&self.rot, ic.home);
             let (ox, oy, f) = sphere::project(p, radius);
@@ -1592,7 +1662,7 @@ impl Launcher {
     fn render_sphere(&mut self, hwnd: HWND) {
         let frame = SphereFrame {
             rot: self.rot,
-            radius: self.radius.pos,
+            radius: self.sphere_radius(),
             hovered: match self.hovered {
                 Some(Pick::App(i)) => Some(i),
                 _ => None,
@@ -1823,9 +1893,18 @@ impl Launcher {
             let (tw, th) = measure(self.fonts.title, title);
             let (sw, sh) = measure(self.fonts.small, subtitle);
             let (bw, bh) = (tw.max(sw) + 2 * pad, th + sh + 2 * pad);
+            // Inside the bottom of a preview grown too big for either, so it
+            // never covers the search line.
             let below = r.bottom + self.px(8.0);
             let limit = self.bar.first().map_or(self.size.1, |b| b.1.top);
-            let top = if below + bh > limit { r.top - self.px(8.0) - bh } else { below };
+            let above = r.top - self.px(8.0) - bh;
+            let top = if below + bh <= limit {
+                below
+            } else if above >= self.search.bottom + self.px(4.0) {
+                above
+            } else {
+                r.bottom - self.px(12.0) - bh
+            };
             let left = ((r.left + r.right) / 2 - bw / 2).clamp(self.px(8.0), self.size.0 - bw - self.px(8.0));
             let tip = Rect { left, top, right: left + bw, bottom: top + bh };
             round_fill(hdc, tip, self.px(6.0), TIP_BG);
@@ -2206,30 +2285,31 @@ mod tests {
     }
 
     #[test]
-    fn grown_card_owns_the_neighbor_it_covers() {
-        // Card 1 grew over part of card 0.
-        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(50, 0, 400, 300), 1.0)];
-        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(1));
-        // Left of the grown card, the neighbor is still reachable.
-        assert_eq!(top_card(&cards, Some(1), 6, 20, 50), Some(0));
+    fn a_neighbor_under_a_grown_card_stays_reachable() {
+        // Card 1 (spot 120..220) grew over card 0 (spot 0..100) and beyond.
+        let cards = [(0, r(0, 0, 100, 100), r(0, 0, 100, 100), 0.0), (1, r(120, 0, 220, 100), r(-50, 0, 400, 300), 1.0)];
+        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(0), "on the neighbor's own spot");
+        assert_eq!(top_card(&cards, Some(1), 6, 75, 200), Some(1), "elsewhere the grown card is on top");
+        assert_eq!(top_card(&cards, Some(1), 6, 110, 50), Some(1), "between the spots too");
     }
 
     #[test]
     fn shrinking_card_stays_in_front_until_it_is_back() {
-        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(50, 0, 300, 200), 0.4)];
-        assert_eq!(top_card(&cards, None, 6, 75, 50), Some(1));
+        let cards = [(0, r(0, 0, 100, 100), r(0, 0, 100, 100), 0.0), (1, r(150, 0, 300, 200), r(50, 0, 300, 200), 0.4)];
+        assert_eq!(top_card(&cards, None, 6, 110, 50), Some(1));
     }
 
     #[test]
     fn hovered_card_wins_over_a_shrinking_one() {
-        let cards = [(0, r(0, 0, 300, 300), 0.6), (1, r(100, 100, 400, 400), 0.2)];
+        let cards = [(0, r(0, 0, 50, 50), r(0, 0, 300, 300), 0.6), (1, r(350, 350, 400, 400), r(100, 100, 400, 400), 0.2)];
         assert_eq!(top_card(&cards, Some(1), 6, 150, 150), Some(1));
         assert_eq!(top_card(&cards, None, 6, 150, 150), Some(0));
     }
 
     #[test]
     fn hover_is_kept_a_little_past_the_edge() {
-        let cards = [(0, r(0, 0, 100, 100), 0.0), (1, r(200, 0, 300, 100), 0.0)];
+        let at_rest = |i, b: Rect| (i, b, b, 0.0);
+        let cards = [at_rest(0, r(0, 0, 100, 100)), at_rest(1, r(200, 0, 300, 100))];
         assert_eq!(top_card(&cards, Some(0), 6, 104, 50), Some(0));
         assert_eq!(top_card(&cards, None, 6, 104, 50), None);
         assert_eq!(top_card(&cards, Some(0), 6, 196, 50), None, "the margin is only for the hovered card");
@@ -2343,6 +2423,7 @@ mod tests {
                     motion: SpringRect::new(home),
                     visible: true,
                     focus: Spring::new(0.0),
+                    content: Content::Unknown,
                     focus_thumb: 0,
                     host: null_mut(),
                     focus_host: null_mut(),
@@ -2420,6 +2501,9 @@ mod tests {
             motion: true,
             witnesses: Vec::new(),
             desktop_checked: now,
+            zoom: zoom::Policy::default(),
+            recede: 1.0,
+            dismissed: None,
         };
         l.relayout();
         l.radius = Spring::new(l.radius_to);
@@ -2787,5 +2871,278 @@ mod tests {
         let tall = fit(0.5, r);
         assert_eq!((tall.y, tall.w, tall.h), (20.0, 50.0, 100.0));
         assert_eq!(tall.x, 45.0);
+    }
+
+    // Focus zoom.
+
+    /// A launcher whose `n` windows have live previews (a stand-in thumbnail
+    /// id, never sent to DWM) of the given aspects, resting in their slots,
+    /// opened long enough ago to be faded in.
+    fn zoom_launcher(monitor: (i32, i32), scale: f32, n: usize, aspects: &[f32]) -> Launcher {
+        let mut l = launcher_on(monitor, scale, 24, n);
+        for (i, c) in l.windows.iter_mut().enumerate() {
+            c.aspect = aspects[i % aspects.len()];
+            c.thumb = 1;
+        }
+        l.relayout();
+        for c in &mut l.windows {
+            c.motion = SpringRect::new(c.slot);
+        }
+        l.opened = Instant::now() - std::time::Duration::from_secs(2);
+        l
+    }
+
+    /// Runs `l` for `secs` at 120 frames a second with the cursor at `at`,
+    /// calling `each` after every frame.
+    fn run(l: &mut Launcher, t: &mut Instant, at: (i32, i32), secs: f32, mut each: impl FnMut(&Launcher)) {
+        let dt = 1.0 / 120.0;
+        for _ in 0..(secs / dt).round() as usize {
+            *t += std::time::Duration::from_secs_f32(dt);
+            l.advance(dt, at, *t);
+            each(l);
+        }
+    }
+
+    fn center_of(r: RectF) -> (i32, i32) {
+        ((r.x + r.w / 2.0) as i32, (r.y + r.h / 2.0) as i32)
+    }
+
+    /// Every window grows as big as the policy asks: 60% of the usable area
+    /// or twice its resting preview, whichever is bigger, capped only at the
+    /// biggest whole fit between the search line and the filter bar. Wide,
+    /// portrait and ultrawide monitors at 100-200% DPI, windows from 1:20 to
+    /// 20:1. `cargo test zoom_sizes -- --nocapture` prints the sizes.
+    #[test]
+    fn zoom_sizes_read_at_sixty_percent_or_twice_within_bounds() {
+        let aspects = [1.6, 16.0 / 9.0, 0.5625, 1.0, 0.3, 4.0, 0.05, 20.0];
+        let monitors =
+            [((2560, 1440), 1.0), ((1920, 1080), 1.25), ((3840, 2160), 1.5), ((3840, 2160), 2.0), ((3440, 1440), 1.0), ((1440, 2560), 1.5), ((1080, 1920), 1.0)];
+        println!("{:>13} {:>5} {:>6} {:>13} {:>13} {:>6} {:>6}  limit", "monitor", "dpi", "aspect", "resting", "grown", "scale", "area");
+        for &((w, h), scale) in &monitors {
+            let l = zoom_launcher((w, h), scale, aspects.len(), &aspects);
+            let usable = content_area(w, h, scale);
+            for i in 0..l.windows.len() {
+                let what = format!("{w}x{h}@{scale} aspect {}", l.windows[i].aspect);
+                let (rest, grown) = (l.inner(i), l.grown(i));
+                let s = grown.w / rest.w;
+                let share = grown.w * grown.h / (usable.w * usable.h);
+                let fit = zoom::fit_scale(rest, usable);
+                // Whole, unstretched, inside the usable area, over its own spot.
+                assert!((grown.h / rest.h - s).abs() < 1e-3 * s, "{what}: uniform");
+                assert!(grown.x >= usable.x - 0.5 && grown.right() <= usable.right() + 0.5, "{what}: {grown:?}");
+                assert!(grown.y >= usable.y - 0.5 && grown.bottom() <= usable.bottom() + 0.5, "{what}: {grown:?}");
+                // Over its own picture; its own spot keeps the hover anyway.
+                assert!(grown.x <= rest.x + 0.5 && grown.right() >= rest.right() - 0.5, "{what}: covers its preview");
+                assert!(grown.y <= rest.y + 0.5 && grown.bottom() >= rest.bottom() - 0.5, "{what}: covers its preview");
+                let search = RectF::from(l.search);
+                assert!(grown.y >= search.bottom(), "{what}: search line stays clear");
+                let bar_top = l.bar.iter().map(|b| b.1.top).min().unwrap() as f32;
+                assert!(grown.bottom() <= bar_top, "{what}: filter bar stays clear");
+                // As big as asked, or as big as fits.
+                let asked = zoom::READABLE_MIN.max((zoom::READABLE_AREA / (rest.w * rest.h / (usable.w * usable.h))).sqrt());
+                let limit = if asked >= fit - 1e-3 {
+                    assert!((s - fit).abs() < 1e-3 * fit, "{what}: largest fit, got {s} of {fit}");
+                    "fit"
+                } else if asked > zoom::READABLE_MIN {
+                    assert!((share - zoom::READABLE_AREA).abs() < 2e-3, "{what}: 60% of the area, got {share}");
+                    "60%"
+                } else {
+                    assert!((s - zoom::READABLE_MIN).abs() < 1e-3, "{what}: 2x, got {s}");
+                    "2x"
+                };
+                println!(
+                    "{:>13} {:>5} {:>6.2} {:>13} {:>13} {:>6.2} {:>5.1}%  {limit}",
+                    format!("{w}x{h}"),
+                    format!("{}%", (scale * 100.0) as i32),
+                    l.windows[i].aspect,
+                    format!("{:.0}x{:.0}", rest.w, rest.h),
+                    format!("{:.0}x{:.0}", grown.w, grown.h),
+                    s,
+                    share * 100.0
+                );
+            }
+        }
+    }
+
+    /// The size comes from the live preview inside the card, not the card's
+    /// glass around it: a wide window in a squarer card is measured by its
+    /// own (smaller) picture.
+    #[test]
+    fn zoom_measures_the_preview_not_the_card() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 3, &[3.0]);
+        let usable = content_area(2560, 1440, 1.0);
+        let (card, rest, grown) = (l.spot(0), l.inner(0), l.grown(0));
+        assert!(rest.w * rest.h < card.w * card.h * 0.6, "the preview is well inside its card");
+        let share = grown.w * grown.h / (usable.w * usable.h);
+        assert!((share - zoom::READABLE_AREA).abs() < 2e-3, "60% of the area: {share}");
+        let from_card = (zoom::READABLE_AREA * usable.w * usable.h / (card.w * card.h)).sqrt();
+        assert!(grown.w / rest.w > from_card * 1.2, "measuring the glass would grow it less");
+        // Media: 1.6 times the preview.
+        l.windows[0].content = Content::Media;
+        assert!((l.grown(0).w / rest.w - zoom::MEDIA_SCALE).abs() < 1e-3);
+    }
+
+    /// Detail, media and unknown windows side by side, with the settings
+    /// read the way `settings::load` reads them.
+    #[test]
+    fn zoom_follows_content_and_the_saved_settings() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 3, &[1.6]);
+        let kinds = [Content::Detail, Content::Media, Content::Unknown];
+        for (c, k) in l.windows.iter_mut().zip(kinds) {
+            c.content = k;
+        }
+        let grow = |l: &Launcher, i: usize| l.grown(i).w / l.inner(i).w;
+        let readable = grow(&l, 0);
+        assert!(readable > 4.0, "small cards read big: {readable}");
+        assert!((grow(&l, 1) - 1.6).abs() < 1e-3, "media glances");
+        assert_eq!(grow(&l, 2), readable, "unknown reads");
+
+        l.zoom = zoom::Policy::from(&settings::parse("launcher.zoom = 0.75\nlauncher.media_zoom = readable\n"));
+        assert!((grow(&l, 0) - readable * 0.75).abs() < 1e-2, "strength 0.75");
+        assert!((grow(&l, 1) - grow(&l, 0)).abs() < 1e-3, "media reads too when asked");
+        l.zoom = zoom::Policy::from(&settings::parse("# an older file\ngesture.hud = true\n"));
+        assert_eq!(l.zoom, zoom::Policy::default());
+        assert_eq!(grow(&l, 0), readable);
+    }
+
+    /// Rest on a card: it grows and the sphere recedes. Move to the next card
+    /// while it's still growing: the hover goes there at once, the first card
+    /// turns around from where it was, and the next grows. Leave: everything
+    /// settles exactly where it started, and a still sphere isn't redrawn.
+    #[test]
+    fn hover_retargets_mid_motion_and_the_sphere_returns() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let mut t = Instant::now();
+        let base_radius = l.radius.pos;
+        let (a, b) = (0, 1);
+        let on_a = center_of(l.spot(a));
+        let on_b = center_of(l.spot(b));
+
+        // Fully grown, A covers B's spot.
+        assert!(contains(&l.grown(a).to_rect(), on_b.0, on_b.1), "the layout puts B under A's preview");
+        // Rest on A, then move to B mid-growth.
+        run(&mut l, &mut t, on_a, 0.16, |_| {});
+        assert_eq!(l.hovered, Some(Pick::Window(a)));
+        let mid = l.windows[a].focus;
+        assert!(mid.pos > 0.2 && mid.pos < 0.98 && mid.vel > 0.0, "still growing: {mid:?}");
+        assert!(l.recede < 1.0 && l.recede > 1.0 - SPHERE_RECEDE - 1e-3);
+        let mut last = (mid.pos, l.recede);
+        let mut first = true;
+        run(&mut l, &mut t, on_b, 1.0, |l| {
+            assert_eq!(l.hovered, Some(Pick::Window(b)), "B takes the hover at once, even under A");
+            let pos = l.windows[a].focus.pos;
+            if first {
+                // Same spring, same speed: one frame moves it a frame's worth.
+                assert!((pos - last.0).abs() < mid.vel / 120.0 * 1.5 + 1e-3, "{pos} after {}", last.0);
+                first = false;
+            }
+            assert!((l.recede - last.1).abs() < 0.01, "the sphere eases, never jumps");
+            last = (pos, l.recede);
+        });
+        assert_eq!(l.windows[a].focus.pos, 0.0, "A is back");
+        assert_eq!(l.windows[b].focus.pos, 1.0, "B is grown");
+        assert!((l.recede - (1.0 - SPHERE_RECEDE)).abs() < 1e-6);
+
+        // Off B's spot onto its grown preview: still B.
+        let grown = l.grown(b);
+        let spots: Vec<Rect> = (0..l.windows.len()).map(|i| l.spot(i).to_rect()).collect();
+        let free = (0..40)
+            .flat_map(|k| (0..40).map(move |j| (k, j)))
+            .map(|(k, j)| ((grown.x + grown.w * (k as f32 + 0.5) / 40.0) as i32, (grown.y + grown.h * (j as f32 + 0.5) / 40.0) as i32))
+            .find(|&(x, y)| !spots.iter().any(|s| contains(&inflate(*s, 8, 8), x, y)))
+            .expect("some of B's preview is over no card");
+        run(&mut l, &mut t, free, 0.3, |l| assert_eq!(l.hovered, Some(Pick::Window(b))));
+
+        // Leave for empty space: all the way back.
+        let away = (2, 2);
+        run(&mut l, &mut t, away, 0.8, |_| {});
+        assert_eq!(l.hovered, None);
+        assert!(l.windows.iter().all(|c| c.focus == Spring::new(0.0)));
+        assert_eq!(l.recede, 1.0);
+        assert_eq!(l.sphere_radius(), base_radius);
+        // The icons as placed are the unreceded ones (the sphere has turned
+        // meanwhile, so compare with a fresh placement at the same turn).
+        let sizes: Vec<f32> = l.icons.iter().map(|ic| ic.size).collect();
+        let front = l.icons.iter().map(|ic| ic.z).fold(-1.0, f32::max);
+        l.recede = 1.0;
+        l.place_icons();
+        assert_eq!(sizes, l.icons.iter().map(|ic| ic.size).collect::<Vec<_>>(), "icons back to their size");
+        assert!(front > 0.8);
+        l.render_sphere(null_mut());
+        assert_eq!(l.sphere_shown.as_ref().unwrap().radius, base_radius, "drawn at its own size again");
+        // With the idle spin held still, a settled focus asks for no redraw.
+        let drawn = l.sphere_frames;
+        l.advance(0.0, away, t);
+        l.render_sphere(null_mut());
+        assert_eq!(l.sphere_frames, drawn, "nothing moves, nothing redraws");
+    }
+
+    /// The receded sphere is the one drawn and the one hit-tested, and its
+    /// windows' slots don't move.
+    #[test]
+    fn a_receded_sphere_draws_and_hits_the_same() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let slots: Vec<RectF> = l.windows.iter().map(|c| c.slot).collect();
+        l.windows[0].focus = Spring::new(1.0);
+        let mut t = Instant::now();
+        run(&mut l, &mut t, (2, 2), 1.0 / 120.0, |_| {});
+        assert!((l.recede - (1.0 - SPHERE_RECEDE)).abs() < 1e-6);
+        l.render_sphere(null_mut());
+        let frame = l.sphere_shown.as_ref().unwrap();
+        assert_eq!(frame.radius, l.radius.pos * l.recede, "drawn receded");
+        let reach = |r: f32| (r * 1.15).max(r * 1.04 + l.icon_px(r) * 0.5);
+        let edge = (l.center.0 + reach(l.radius.pos) * 0.97, l.center.1);
+        assert!(!l.in_sphere(edge.0 as i32, edge.1 as i32), "its edge comes in with it");
+        let front = (0..l.icons.len()).filter(|&i| l.icons[i].z > 0.3).collect::<Vec<_>>();
+        assert!(!front.is_empty());
+        for i in front {
+            let (x, y) = center_of(l.icon_rect(i));
+            if (0..l.windows.len()).any(|k| contains(&l.drawn(k), x, y)) {
+                continue;
+            }
+            assert_eq!(l.hit(x, y), Some(Pick::App(i)), "icon {i} is hit where it's drawn");
+        }
+        assert_eq!(l.windows.iter().map(|c| c.slot).collect::<Vec<_>>(), slots, "slots stay");
+    }
+
+    /// With Windows' Animation effects off, the preview is full size as soon
+    /// as the cursor has rested, gone as soon as it leaves, and the sphere
+    /// never moves.
+    #[test]
+    fn reduced_motion_shows_the_full_preview_without_travel() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        l.motion = false;
+        let mut t = Instant::now();
+        let on = center_of(l.spot(0));
+        run(&mut l, &mut t, on, FOCUS_DELAY * 0.5, |l| assert_eq!(l.windows[0].focus.pos, 0.0));
+        let mut seen = Vec::new();
+        run(&mut l, &mut t, on, FOCUS_DELAY, |l| {
+            seen.push(l.windows[0].focus.pos);
+            assert_eq!(l.recede, 1.0, "no sphere pulse");
+        });
+        assert!(seen.iter().all(|&f| f == 0.0 || f == 1.0), "no in-between sizes: {seen:?}");
+        assert_eq!(l.windows[0].focus.pos, 1.0, "full size after the rest");
+        assert_eq!(l.drawn(0), l.grown(0).to_rect());
+        run(&mut l, &mut t, (2, 2), 1.0 / 120.0, |_| {});
+        assert_eq!(l.windows[0].focus.pos, 0.0, "gone at once");
+        assert_eq!(l.recede, 1.0);
+    }
+
+    /// Esc shrinks a grown preview and it stays small while the cursor stays;
+    /// moving on and back grows it again.
+    #[test]
+    fn esc_shrinks_a_grown_preview_until_the_hover_moves() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let mut t = Instant::now();
+        let (on_a, on_b) = (center_of(l.spot(0)), center_of(l.spot(1)));
+        run(&mut l, &mut t, on_a, 0.3, |_| {});
+        assert_eq!(l.zoomed(), Some(0));
+        l.dismissed = l.zoomed(); // what Esc does
+        run(&mut l, &mut t, on_a, 1.0, |_| {});
+        assert_eq!((l.windows[0].focus.pos, l.zoomed()), (0.0, None), "shrunk, so the next Esc closes");
+        assert_eq!(l.hovered, Some(Pick::Window(0)), "still hovered, for a click");
+        run(&mut l, &mut t, on_b, 0.05, |_| {});
+        run(&mut l, &mut t, on_a, 1.0, |_| {});
+        assert_eq!(l.windows[0].focus.pos, 1.0, "grows again");
     }
 }

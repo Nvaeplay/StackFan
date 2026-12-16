@@ -60,6 +60,11 @@ impl App {
         let name = file_name(exe);
         Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string())
     }
+
+    /// The app's ID (AppUserModelID), when it has one.
+    pub fn app_id(&self) -> Option<&str> {
+        self.aumid.as_deref()
+    }
 }
 
 fn apps_folder(aumid: &str) -> String {

@@ -9,11 +9,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
+    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_RBUTTONUP,
 };
 
 use crate::WM_APP_TRAY;
+use crate::settings::{self, MediaZoom};
 use crate::win::wide;
 
 const ID_LOG: usize = 1;
@@ -23,6 +24,11 @@ const ID_RECORD: usize = 4;
 const ID_QUICK_NOTE: usize = 5;
 const ID_STUDIO: usize = 6;
 const ID_RELOAD: usize = 7;
+const ID_MEDIA_READABLE: usize = 8;
+/// "Launcher preview size": one item per entry of ZOOM_PRESETS, from here on.
+const ID_ZOOM: usize = 20;
+/// Launcher zoom strengths offered in the menu (`launcher.zoom`).
+const ZOOM_PRESETS: [(&str, f32); 3] = [("Readable (default)", 1.0), ("Medium", 0.75), ("Small", 0.5)];
 const TIP: &str = "StackFan: draw a circle over a window to fan out what's beneath it";
 const TIP_OFF: &str = "StackFan: fan gesture off (circle counter-clockwise to turn it on)";
 
@@ -102,6 +108,8 @@ fn show_menu(hwnd: HWND) {
         let count = crate::gestures::active().len();
         AppendMenuW(menu, MF_STRING, ID_STUDIO, wide(&format!("Gesture Studio… ({count})")).as_ptr());
         AppendMenuW(menu, MF_STRING, ID_RECORD, wide("Record a gesture…").as_ptr());
+        let zoom = zoom_menu();
+        AppendMenuW(menu, MF_POPUP, zoom as usize, wide("Launcher preview size").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LOG, wide("Open log folder").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -112,13 +120,21 @@ fn show_menu(hwnd: HWND) {
         // Without this the menu won't close when the user clicks elsewhere.
         SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
-        DestroyMenu(menu);
+        DestroyMenu(menu); // and the submenu with it
         match cmd as usize {
             ID_FAN_GESTURE => crate::toggle_fan_gesture(hwnd, pt.x, pt.y),
             ID_RECORD => crate::recorder::start(),
             ID_QUICK_NOTE => crate::quicknote::open(),
             ID_STUDIO => crate::studio::open(),
             ID_RELOAD => crate::reload(hwnd),
+            ID_MEDIA_READABLE => {
+                let mut s = settings::get();
+                s.media_zoom = if s.media_zoom == MediaZoom::Readable { MediaZoom::Glance } else { MediaZoom::Readable };
+                settings::set(s);
+            }
+            id if (ID_ZOOM..ID_ZOOM + ZOOM_PRESETS.len()).contains(&id) => {
+                settings::set(settings::Settings { zoom: ZOOM_PRESETS[id - ID_ZOOM].1, ..settings::get() });
+            }
             ID_LOG => {
                 let dir = wide(&crate::log::data_dir().to_string_lossy());
                 ShellExecuteW(null_mut(), wide("open").as_ptr(), dir.as_ptr(), null(), null(), SW_SHOWNORMAL);
@@ -128,5 +144,31 @@ fn show_menu(hwnd: HWND) {
             }
             _ => {}
         }
+    }
+}
+
+/// The "Launcher preview size" submenu: how far a window the cursor rests on
+/// in the launcher grows, and whether photos and video get that size too. The
+/// next opening of the launcher uses it. A strength set by hand in
+/// settings.txt that isn't one of the presets shows as a checked, grayed line.
+unsafe fn zoom_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
+    let s = settings::get();
+    unsafe {
+        let menu = CreatePopupMenu();
+        let mut preset = false;
+        for (n, (label, zoom)) in ZOOM_PRESETS.iter().enumerate() {
+            let on = (s.zoom - zoom).abs() < 0.005;
+            preset |= on;
+            AppendMenuW(menu, MF_STRING | if on { MF_CHECKED } else { 0 }, ID_ZOOM + n, wide(label).as_ptr());
+        }
+        if !preset {
+            let label = format!("Custom (x{:.2}, from settings.txt)", s.zoom);
+            AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let check = if s.media_zoom == MediaZoom::Readable { MF_CHECKED } else { 0 };
+        let label = "Photos and video at readable size too";
+        AppendMenuW(menu, MF_STRING | check, ID_MEDIA_READABLE, wide(label).as_ptr());
+        menu
     }
 }
