@@ -9,10 +9,14 @@ arrangement, end it. No file manager is opened, and only the test windows can
 move. A WinEvent hook records every move of the test windows, so each step's
 frames are measured here, independently of StackFan's own log.
 
-    python scripts/workspace_harness.py path\\to\\stackfan.exe [--out results.json]
+    python scripts/workspace_harness.py path\\to\\stackfan.exe [--out results.json] [--offscreen]
 
-The test windows briefly appear on screen. StackFan's log and settings for
-this run go to a temporary folder, not %LOCALAPPDATA%\\StackFan.
+The test windows briefly appear on screen and may take the focus. With
+`--offscreen` the whole run happens on a separate, never-shown Win32 desktop
+instead: same calls, nothing on screen, no focus taken. DWM doesn't draw that
+desktop, so frames there are window rectangles (invisible borders included),
+and virtual-desktop checks answer "don't know". StackFan's log and settings
+for this run go to a temporary folder, not %LOCALAPPDATA%\\StackFan.
 """
 
 import json
@@ -25,7 +29,57 @@ import time
 sys.path.insert(0, os.path.dirname(__file__))
 import keep_size_harness as ks  # noqa: E402  (window helpers, WinEvent trace)
 
+import ctypes  # noqa: E402
+from ctypes import wintypes as wt  # noqa: E402
+
 user32 = ks.user32
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def frame(hwnd):
+    """The DWM visible frame, or the window rectangle where DWM doesn't draw."""
+    r = wt.RECT()
+    hr = ks.dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), ks.DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(r), ctypes.sizeof(r))
+    return ks.rect(r) if hr == 0 and (r.right - r.left) > 0 else ks.window_rect(hwnd)
+
+
+ks.frame = frame  # the trace and window setup measure the same way
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR), ("lpTitle", wt.LPWSTR),
+                ("dwX", wt.DWORD), ("dwY", wt.DWORD), ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD),
+                ("dwXCountChars", wt.DWORD), ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
+                ("lpReserved2", ctypes.c_void_p), ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE),
+                ("hStdError", wt.HANDLE)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE), ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD)]
+
+
+def run_offscreen(argv):
+    """Runs this script again (without --offscreen) on a new hidden desktop and waits for it."""
+    user32.CreateDesktopW.restype = wt.HANDLE
+    name = "StackFanHarness%d" % os.getpid()
+    desk = user32.CreateDesktopW(name, None, None, 0, 0x10000000, None)  # GENERIC_ALL
+    if not desk:
+        raise OSError(ctypes.get_last_error(), "CreateDesktopW")
+    si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW), lpDesktop="WinSta0\\" + name)
+    pi = PROCESS_INFORMATION()
+    cmd = subprocess.list2cmdline([sys.executable, __file__, *[a for a in argv if a != "--offscreen"]])
+    ok = kernel32.CreateProcessW(None, ctypes.create_unicode_buffer(cmd), None, None, False, 0x08000000, None, None,
+                                 ctypes.byref(si), ctypes.byref(pi))  # CREATE_NO_WINDOW
+    if not ok:
+        raise OSError(ctypes.get_last_error(), "CreateProcessW")
+    kernel32.WaitForSingleObject(pi.hProcess, 120000)
+    code = wt.DWORD()
+    kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(pi.hProcess)
+    kernel32.CloseHandle(pi.hThread)
+    user32.CloseDesktop(desk)
+    return code.value
 
 
 def work_area():
@@ -40,6 +94,17 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--child":
         ks.child(json.loads(sys.argv[2]))
         return
+    if "--offscreen" in sys.argv:
+        if "--out" not in sys.argv:
+            sys.exit("--offscreen needs --out (the hidden run has no console)")
+        code = run_offscreen(sys.argv[1:])
+        out = sys.argv[sys.argv.index("--out") + 1]
+        with open(out, encoding="utf-8") as f:
+            result = json.load(f)
+        for k, v in result["checks"].items():
+            print(("PASS " if v else "FAIL ") + k)
+        print("\n".join(result["log"]))
+        sys.exit(code)
     exe = sys.argv[1]
     out_path = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else None
     ks.user32.SetProcessDpiAwarenessContext(ks.PER_MONITOR_AWARE_V2)
@@ -105,7 +170,7 @@ def main():
         "no test window was closed": all(alive.values()),
         "every step was carried out": not any("-> Some(Err" in l or "no enabled item" in l for l in log),
     }
-    result = {"zone": zone, "before": before, "after": after, "paths": path, "checks": checks,
+    result = {"desktop": "hidden" if not user32.GetForegroundWindow() else "shown", "zone": zone, "before": before, "after": after, "paths": path, "checks": checks,
               "elapsed_s": round(elapsed, 2), "log": [l for l in log if "workspace" in l], "moves": moves}
     text = json.dumps(result, indent=1)
     if out_path:
