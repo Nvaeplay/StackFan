@@ -119,6 +119,33 @@ fn main() {
         swap::swap_or_probe(from, to, std::env::args().any(|a| a == "--dry-run"));
         return;
     }
+    // `--pick TARGET CARD [--keep-size]`: what clicking a card in the fan does,
+    // for window handles given in decimal, without the fan. `--restore-place
+    // HWND` puts a window back where it was before StackFan first moved it.
+    // `--stack HWND` logs the windows the fan would show over it.
+    // Used by scripts/keep_size_harness.py.
+    let args: Vec<String> = std::env::args().collect();
+    let hwnd_after = |flag: &str, n: usize| -> Option<windows_sys::Win32::Foundation::HWND> {
+        let i = args.iter().position(|a| a == flag)?;
+        Some(args.get(i + 1 + n)?.parse::<isize>().ok()? as _)
+    };
+    if let (Some(target), Some(card)) = (hwnd_after("--pick", 0), hwnd_after("--pick", 1)) {
+        let pick = if args.iter().any(|a| a == "--keep-size") { stack::Pick::KeepSize } else { stack::Pick::TakePlace };
+        stack::bring_forward(card, target, pick);
+        let focused = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(card) } != 0;
+        log!("pick ({pick:?}): \"{}\" (focused={focused})", win::title(card));
+        return;
+    }
+    if let Some(target) = hwnd_after("--stack", 0) {
+        for w in stack::stack_beneath(target, usize::MAX) {
+            log!("stack: {} \"{}\" frame={:?}", w.hwnd as isize, w.title, w.frame);
+        }
+        return;
+    }
+    if let Some(hwnd) = hwnd_after("--restore-place", 0) {
+        log!("restore-place: \"{}\" restored={}", win::title(hwnd), stack::restore_place(hwnd));
+        return;
+    }
     if std::env::args().any(|a| a == "--probe") {
         stack::probe();
         return;

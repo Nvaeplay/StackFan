@@ -505,7 +505,7 @@ fn finish(layers: Layers, selected: Option<usize>) {
         match selected {
             Some(i) => {
                 let card = &fan.cards[i];
-                stack::place_like(card.info.hwnd, fan.target);
+                stack::bring_forward(card.info.hwnd, fan.target, stack::Pick::TakePlace);
                 // Allowed because the click on a card made this process the foreground one.
                 let focused = SetForegroundWindow(card.info.hwnd) != 0;
                 log!("selected \"{}\" (focused={focused})", card.info.title);
