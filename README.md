@@ -1,9 +1,10 @@
 # StackFan
 
 Circle the mouse twice over a window and the windows stacked beneath
-it fan out as live previews. Click one and it comes to the front, taking the size
-and position of the window you circled. Built for FancyZones layouts, where
-several windows share one zone.
+it fan out as live previews. Click one and it comes to the front at its own size
+and position. Shift-click it to have it take the size and position of the window
+you circled instead, as for FancyZones layouts where several windows share one
+zone.
 
 ## Using it
 

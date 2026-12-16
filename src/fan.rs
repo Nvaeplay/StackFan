@@ -52,6 +52,8 @@ use crate::win::{self, rgb, wide};
 use crate::{hooks, log};
 
 const MAX_CARDS: usize = 7;
+/// The Shift bit in a mouse message's wparam.
+const MK_SHIFT: usize = 0x0004;
 
 // Animation timing, in milliseconds.
 const OPEN_MS: f32 = 320.0;
@@ -234,6 +236,9 @@ struct Fan {
 thread_local! {
     static LAYERS: Cell<Option<Layers>> = const { Cell::new(None) };
     static FAN: RefCell<Option<Fan>> = const { RefCell::new(None) };
+    /// How the card being picked comes forward: Shift held on the click makes it
+    /// take the circled window's place; otherwise it keeps its own size.
+    static PICK: Cell<stack::Pick> = const { Cell::new(stack::Pick::KeepSize) };
 }
 
 /// Creates the (hidden) overlay windows. Call once on the UI thread.
@@ -505,10 +510,11 @@ fn finish(layers: Layers, selected: Option<usize>) {
         match selected {
             Some(i) => {
                 let card = &fan.cards[i];
-                stack::bring_forward(card.info.hwnd, fan.target, stack::Pick::TakePlace);
+                let pick = PICK.get();
+                stack::bring_forward(card.info.hwnd, fan.target, pick);
                 // Allowed because the click on a card made this process the foreground one.
                 let focused = SetForegroundWindow(card.info.hwnd) != 0;
-                log!("selected \"{}\" (focused={focused})", card.info.title);
+                log!("selected \"{}\" ({pick:?}, focused={focused})", card.info.title);
             }
             // Hand focus back to the target if a click on the backdrop took it.
             None if ours => {
@@ -1068,6 +1074,7 @@ unsafe extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_LBUTTONUP => {
             let (x, y) = win::point_from_lparam(lparam);
+            PICK.set(if wparam & MK_SHIFT != 0 { stack::Pick::TakePlace } else { stack::Pick::KeepSize });
             on_release(x, y);
             // After on_release: releasing sends WM_CAPTURECHANGED, which needs the fan state.
             if unsafe { GetCapture() } == hwnd {

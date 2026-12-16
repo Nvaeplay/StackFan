@@ -1,8 +1,9 @@
 //! StackFan: mouse-driven desktop tools.
 //!
 //! - Circle twice over a window to fan out the windows stacked beneath it;
-//!   click one to bring it forward in that window's place. Three
-//!   counter-clockwise circles turn this gesture off or back on.
+//!   click one to bring it forward at its own size, or Shift-click it to put
+//!   it in that window's place. Three counter-clockwise circles turn this
+//!   gesture off or back on.
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
 //!   its bottom-right corner for a quick note on the current desktop.
 //! - Record your own mouse gestures (tray menu) and give them an action, such
