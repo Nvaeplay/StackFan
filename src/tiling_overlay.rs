@@ -31,6 +31,9 @@ pub const STRIP_CLASS: &str = "StackFanTilingTabs";
 
 const ACCENT: COLORREF = rgb(56, 132, 255);
 const ACCENT_EDGE: COLORREF = rgb(160, 200, 255);
+/// A drop that can't fit: the window it was meant for, in red.
+const REFUSED: COLORREF = rgb(196, 43, 28);
+const REFUSED_EDGE: COLORREF = rgb(255, 150, 140);
 const STRIP_BG: COLORREF = rgb(32, 32, 36);
 const TAB_BG: COLORREF = rgb(52, 52, 58);
 const TAB_ACTIVE: COLORREF = rgb(56, 132, 255);
@@ -65,6 +68,9 @@ struct Press {
 thread_local! {
     static HINST: Cell<HINSTANCE> = const { Cell::new(null_mut()) };
     static HIGHLIGHT: Cell<HWND> = const { Cell::new(null_mut()) };
+    static HIGHLIGHT_KIND: Cell<Mark> = const { Cell::new(Mark::Slot) };
+    /// The outline of the area a pair grows to, when it grows.
+    static AREA: Cell<HWND> = const { Cell::new(null_mut()) };
     /// Group id -> its strip.
     static STRIPS: RefCell<HashMap<u32, Strip>> = RefCell::new(HashMap::new());
     static PRESS: RefCell<Option<Press>> = const { RefCell::new(None) };
@@ -95,8 +101,33 @@ fn highlight() -> HWND {
     h
 }
 
+/// What the highlight marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// The slot a release gives the dragged window (blue).
+    Slot,
+    /// A window the dragged one can't dock onto there (red).
+    Refused,
+}
+
 /// Shows the slot a release would give the dragged window.
 pub fn show_highlight(r: Rect) {
+    show_mark(r, Mark::Slot);
+}
+
+/// Shows that a drop there can't fit.
+pub fn show_refused(r: Rect) {
+    show_mark(r, Mark::Refused);
+}
+
+/// What the highlight shows now (tests).
+#[cfg(test)]
+pub fn mark() -> Option<Mark> {
+    highlight_rect().map(|_| HIGHLIGHT_KIND.get())
+}
+
+fn show_mark(r: Rect, kind: Mark) {
+    HIGHLIGHT_KIND.set(kind);
     let h = highlight();
     unsafe {
         SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -105,6 +136,7 @@ pub fn show_highlight(r: Rect) {
 }
 
 pub fn hide_highlight() {
+    hide_area();
     let h = HIGHLIGHT.get();
     if !h.is_null() {
         unsafe { ShowWindow(h, SW_HIDE) };
@@ -129,12 +161,16 @@ unsafe extern "system" fn highlight_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
-            let edge = CreateSolidBrush(ACCENT_EDGE);
+            let (fill_c, edge_c) = match HIGHLIGHT_KIND.get() {
+                Mark::Slot => (ACCENT, ACCENT_EDGE),
+                Mark::Refused => (REFUSED, REFUSED_EDGE),
+            };
+            let edge = CreateSolidBrush(edge_c);
             FillRect(hdc, &rc, edge);
             DeleteObject(edge);
             let b = (4 * GetDpiForWindow(hwnd).max(96) as i32) / 96;
             let inner = RECT { left: rc.left + b, top: rc.top + b, right: rc.right - b, bottom: rc.bottom - b };
-            let fill = CreateSolidBrush(ACCENT);
+            let fill = CreateSolidBrush(fill_c);
             FillRect(hdc, &inner, fill);
             DeleteObject(fill);
             EndPaint(hwnd, &ps);
@@ -307,4 +343,46 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Outlines the area a pair of windows grows to (it's bigger than the window
+/// it docks onto), so the growth is plain to see before the release.
+pub fn show_area(r: Rect) {
+    let mut h = AREA.get();
+    unsafe {
+        if h.is_null() || IsWindow(h) == 0 {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            h = CreateWindowExW(ex, wide(HIGHLIGHT_CLASS).as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), HINST.get(), null());
+            SetLayeredWindowAttributes(h, 0, 200, LWA_ALPHA);
+            AREA.set(h);
+        }
+        // A frame: the window's region is the rect less its inside.
+        use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, RGN_DIFF, SetWindowRgn};
+        let b = (3 * GetDpiForWindow(h).max(96) as i32) / 96;
+        let (w, hh) = (r.width(), r.height());
+        let outer = CreateRectRgn(0, 0, w, hh);
+        let inner = CreateRectRgn(b, b, w - b, hh - b);
+        CombineRgn(outer, outer, inner, RGN_DIFF);
+        DeleteObject(inner);
+        SetWindowRgn(h, outer, 1);
+        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(h, null(), 0);
+    }
+}
+
+pub fn hide_area() {
+    let h = AREA.get();
+    if !h.is_null() {
+        unsafe { ShowWindow(h, SW_HIDE) };
+    }
+}
+
+/// Where the growth outline is (tests).
+#[cfg(test)]
+pub fn area_rect() -> Option<Rect> {
+    let h = AREA.get();
+    if h.is_null() || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) } == 0 {
+        return None;
+    }
+    win::window_rect(h)
 }

@@ -155,6 +155,15 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   at once and a blue highlight shows the slot yours will take; let go to dock
   it there. Keep moving instead, or press Esc, and everything goes back. Passing
   over windows without pausing is an ordinary drag.
+  - **Sizes:** before anything is offered, both windows are asked their own
+    minimum size (`WM_GETMINMAXINFO`), so the highlight never promises a slot
+    a window can't take. If the two don't fit in the target's frame, the pair
+    grows just enough, toward the side you dock on and inside the work area;
+    a blue outline shows the grown area before you let go. If they can't fit
+    at all, the target turns red and a note says what would fit instead (the
+    other edges, or a pause in the middle for tabs); letting go there is an
+    ordinary drop. A window that turns out bigger than it said teaches its
+    minimum on that axis only.
   - **Split again:** dock onto any docked window's edge, as deep as you like.
     Near the outer edge of an arrangement (24 px in) docks along all of it, so
     with a full-screen arrangement the edge of the display docks too. The very
@@ -260,6 +269,11 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
 
 ## Known limits
 
+- Tiling: a split needs room for both windows' minimums, e.g. two Arke
+  windows (720x480 logical px times Arke's interface scale) side by side need
+  twice that width plus the gap in physical px; on a 1920x1080 screen at 150%
+  neither split fits, and tabs are offered instead. A window already docked in
+  an arrangement doesn't make the arrangement grow; only a new pair grows.
 - Tiling: arrangements aren't saved; after a restart the windows stay where they
   are, floating. A monitor or DPI change doesn't re-lay out an arrangement (drag
   a window or step in/out to refresh it). Apps that move their window with their

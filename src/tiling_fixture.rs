@@ -35,8 +35,21 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const MIN_W: &str = "StackFanTest_MinW";
 const MIN_H: &str = "StackFanTest_MinH";
+/// A minimum the window enforces without reporting it in WM_GETMINMAXINFO
+/// (some apps clamp in WM_WINDOWPOSCHANGING instead).
+const HIDDEN_W: &str = "StackFanTest_HiddenMinW";
+const HIDDEN_H: &str = "StackFanTest_HiddenMinH";
 
 unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING {
+        let (w, h) = unsafe { (GetPropW(hwnd, wide(HIDDEN_W).as_ptr()) as i32, GetPropW(hwnd, wide(HIDDEN_H).as_ptr()) as i32) };
+        let wp = unsafe { &mut *(lparam as *mut windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPOS) };
+        if wp.flags & windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE == 0 {
+            wp.cx = wp.cx.max(w);
+            wp.cy = wp.cy.max(h);
+        }
+        return 0;
+    }
     if msg == WM_GETMINMAXINFO {
         let (w, h) = unsafe { (GetPropW(hwnd, wide(MIN_W).as_ptr()) as i32, GetPropW(hwnd, wide(MIN_H).as_ptr()) as i32) };
         let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
@@ -64,7 +77,7 @@ fn on_hidden_desktop(name: &str, f: impl FnOnce(&mut Fx) + Send + 'static) {
         win::register_class(hinst, "StackFanTilingTestWindow", Some(test_proc), null_mut());
         tiling::set_test_mode();
         tiling::init(hinst);
-        let mut fx = Fx { windows: Vec::new(), now: 10_000, work: primary_work_area() };
+        let mut fx = Fx { windows: Vec::new(), now: 10_000, work: primary_work_area(), desk: name.clone() };
         f(&mut fx);
         tiling::reset_here();
         for w in fx.windows.drain(..) {
@@ -92,6 +105,8 @@ struct Fx {
     windows: Vec<isize>,
     now: u32,
     work: Rect,
+    /// The hidden desktop's name, for windows of other processes.
+    desk: String,
 }
 
 fn frame(h: isize) -> Rect {
@@ -133,10 +148,19 @@ impl Fx {
         h
     }
 
+    /// A minimum window size (whole window, as WM_GETMINMAXINFO has it) the window reports.
     fn set_min(&self, h: isize, w: i32, hh: i32) {
         unsafe {
             SetPropW(h as HWND, wide(MIN_W).as_ptr(), w as isize as _);
             SetPropW(h as HWND, wide(MIN_H).as_ptr(), hh as isize as _);
+        }
+    }
+
+    /// A minimum window size the window enforces but doesn't report.
+    fn set_hidden_min(&self, h: isize, w: i32, hh: i32) {
+        unsafe {
+            SetPropW(h as HWND, wide(HIDDEN_W).as_ptr(), w as isize as _);
+            SetPropW(h as HWND, wide(HIDDEN_H).as_ptr(), hh as isize as _);
         }
     }
 
@@ -175,6 +199,11 @@ impl Fx {
         for _ in 0..ms.div_ceil(16) {
             self.tick(d.pt, 16);
         }
+    }
+
+    fn move_to_and_release(&mut self, mut d: Drag, to: (i32, i32)) {
+        self.move_to(&mut d, to);
+        self.release(d);
     }
 
     fn release(&mut self, d: Drag) {
@@ -443,32 +472,193 @@ fn a_deliberate_pause_on_the_middle_makes_tabs_that_select_and_tear_off() {
     });
 }
 
+/// The window's invisible borders: whole window less visible frame (w, h).
+fn borders(h: isize) -> (i32, i32) {
+    let wr = win::window_rect(h as HWND).unwrap();
+    let f = frame(h);
+    (wr.width() - f.width(), wr.height() - f.height())
+}
+
+/// Drags `h` onto `target`'s `side` edge and pauses there, without releasing.
+fn dwell_on(fx: &mut Fx, h: isize, target: isize, side: char) -> Drag {
+    let t = frame(target);
+    let (cx, cy) = centre(t);
+    let pt = match side {
+        'L' => (t.left + t.width() / 10, cy),
+        'R' => (t.right - t.width() / 10, cy),
+        'T' => (cx, t.top + t.height() / 10 + 26),
+        'B' => (cx, t.bottom - t.height() / 10),
+        _ => (cx, cy),
+    };
+    let mut d = fx.grab(h);
+    fx.move_to(&mut d, pt);
+    fx.rest(&d, if side == 'C' { CENTER_DWELL_MS + 50 } else { EDGE_DWELL_MS + 50 });
+    d
+}
+
+/// Pulls a docked window well clear of everything and drops it there.
+fn pull_away(fx: &mut Fx, h: isize) {
+    let mut d = fx.grab(h);
+    let to = (fx.work.right - 200, fx.work.bottom - 60);
+    fx.move_to(&mut d, to);
+    fx.release(d);
+}
+
 #[test]
-fn a_window_that_wont_shrink_rolls_everything_back() {
-    on_hidden_desktop("minimum", |fx| {
+fn a_refusal_on_one_axis_teaches_only_that_axis() {
+    // Width refused (side by side), then top/bottom with the same windows.
+    on_hidden_desktop("axis-w", |fx| {
         let a = fx.window("A", r(100, 100, 900, 600));
         let b = fx.window("B", r(300, 760, 500, 300));
-        fx.set_min(a, 800, 200);
+        fx.set_hidden_min(a, 800, 0);
+        let d = dwell_on(fx, b, a, 'R');
+        // A refused the first slot; the pair grows to fit what it learned.
+        assert!(overlay::highlight_rect().is_some(), "offered after learning");
+        assert!(overlay::area_rect().is_some(), "the growth is outlined");
+        let promised = overlay::highlight_rect().unwrap();
+        fx.release(d);
+        assert_eq!(frame(b), promised, "release gives exactly the slot shown");
+        assert!(frame(a).width() >= 786 - 1, "A keeps its width: {:?}", frame(a));
+        let (_, learned_h) = tiling::min_of_here(a);
+        assert_eq!(learned_h, 140, "the refused width taught nothing about height");
+        // Now one above the other, same windows: fits in A's height.
+        pull_away(fx, b);
+        assert!(tiling::arrangement_slots().is_empty());
+        let fa = frame(a);
+        fx.dock(b, a, 'B');
+        assert_stacked(frame(a), frame(b), gap());
+        assert_eq!((frame(a).top, frame(b).bottom), (fa.top, fa.bottom), "no growth needed");
+    });
+    // And the converse: height refused, then side by side.
+    on_hidden_desktop("axis-h", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        fx.set_hidden_min(a, 0, 500);
+        let d = dwell_on(fx, b, a, 'B');
+        assert!(overlay::highlight_rect().is_some());
+        fx.release(d);
+        assert_stacked(frame(a), frame(b), gap());
+        let (learned_w, _) = tiling::min_of_here(a);
+        assert_eq!(learned_w, 220, "the refused height taught nothing about width");
+        pull_away(fx, b);
+        let fa = frame(a);
+        fx.dock(b, a, 'R');
+        assert_side_by_side(frame(a), frame(b), gap());
+        assert_eq!((frame(a).left, frame(b).right), (fa.left, fa.right), "no growth needed");
+    });
+}
+
+#[test]
+fn the_dragged_windows_minimum_is_known_before_the_highlight() {
+    // The reviewer's case: a 1200x700 target, minimums 500 + 800 (windows).
+    on_hidden_desktop("dragged-min", |fx| {
+        let a = fx.window("A", r(100, 100, 1200, 700));
+        let b = fx.window("B", r(300, 900, 900, 300));
+        fx.set_min(a, 500, 200);
+        fx.set_min(b, 800, 200);
+        let (ba, bb) = (borders(a), borders(b));
+        let a_before = frame(a);
+        let d = dwell_on(fx, b, a, 'R');
+        let hl = overlay::highlight_rect().expect("offered");
+        assert!(hl.width() >= 800 - bb.0, "the slot fits B's own minimum: {hl:?}");
+        let a_live = frame(a);
+        assert!(a_live.width() >= 500 - ba.0);
+        assert_side_by_side(a_live, hl, gap());
+        assert!(overlay::area_rect().is_some(), "grown past A's frame, outlined");
+        fx.release(d);
+        assert_eq!((frame(a), frame(b)), (a_live, hl), "exactly as previewed, no rollback");
+        assert_eq!(frame(a).left, a_before.left, "grown toward the docking side only");
+        assert!(tiling::last_feedback_here().is_none());
+    });
+    // A 900x600 target on a big work area, minimums 500 + 700: grows, previews, Esc restores exactly.
+    on_hidden_desktop("grow-esc", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 800, 300));
+        fx.set_min(a, 500, 200);
+        fx.set_min(b, 700, 200);
         let (a_before, b_before) = (frame(a), frame(b));
-        let mut d = fx.grab(b);
-        let t = frame(a);
-        fx.move_to(&mut d, (t.right - 60, centre(t).1));
-        fx.rest(&d, EDGE_DWELL_MS + 40);
-        // A refused to make way that far: nothing is offered.
-        assert!(overlay::highlight_rect().is_none());
-        assert_eq!(frame(a), a_before);
+        let d = dwell_on(fx, b, a, 'R');
+        let area = overlay::area_rect().expect("growth outlined");
+        assert!(area.width() > a_before.width() && area.left <= a_before.left);
+        assert!(area.right <= fx.work.right && area.bottom <= fx.work.bottom, "inside the work area");
+        fx.escape(d, b_before);
+        assert_eq!((frame(a), frame(b)), (a_before, b_before));
+        assert!(overlay::area_rect().is_none() && overlay::highlight_rect().is_none());
+        assert!(tiling::arrangement_slots().is_empty());
+    });
+}
+
+#[test]
+fn a_minimum_that_changes_after_the_preview_rolls_back_and_says_so() {
+    on_hidden_desktop("changed-min", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let a_before = frame(a);
+        let d = dwell_on(fx, b, a, 'R');
+        assert!(overlay::highlight_rect().is_some());
+        // B becomes unable to shrink to its slot after the preview (an app
+        // changing its own minimum, say on a DPI change).
+        fx.set_hidden_min(b, fx.work.width() / 2, 0);
         let dropped = frame(b);
         fx.release(d);
-        assert_eq!(frame(a), a_before);
-        assert!(tiling::arrangement_slots().is_empty());
+        assert_eq!(frame(a), a_before, "A back exactly");
+        // B stays where it was dropped (now at least as big as its new minimum),
+        // not lost or snapped back to where the drag started.
         let fb = frame(b);
-        assert!(fb == dropped || fb == b_before, "B stays where it was dropped: {fb:?}");
-        // Learned: the next try doesn't even arm a split that can't fit.
-        let mut d = fx.grab(b);
-        fx.move_to(&mut d, (t.right - 60, centre(t).1));
-        fx.rest(&d, EDGE_DWELL_MS + 40);
-        assert_eq!(frame(a), a_before);
+        assert_eq!((fb.left, fb.top), (dropped.left, dropped.top), "{fb:?} vs {dropped:?}");
+        assert!(tiling::arrangement_slots().is_empty());
+        assert!(tiling::last_feedback_here().is_some_and(|f| f.starts_with("Couldn't dock")));
+    });
+}
+
+#[test]
+fn when_neither_side_fits_it_says_so_in_red_and_offers_tabs() {
+    on_hidden_desktop("neither", |fx| {
+        let (mw, mh) = (fx.work.width() * 6 / 10, fx.work.height() * 6 / 10);
+        let a = fx.window("A", r(20, 20, mw + 40, mh + 40));
+        let b = fx.window("B", r(60, 60, mw + 20, mh + 20));
+        fx.set_min(a, mw, mh);
+        fx.set_min(b, mw, mh);
+        let (a_before, b_before) = (frame(a), frame(b));
+        let d = dwell_on(fx, b, a, 'R');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Refused), "red, not a false blue slot");
+        assert_eq!(frame(a), a_before, "nothing made way");
+        assert_eq!(tiling::last_feedback_here(), Some("Too small side by side: pause in the middle for tabs"));
         fx.release(d);
+        assert_eq!(tiling::last_feedback_here(), Some("Not docked: too small there"));
+        assert!(tiling::arrangement_slots().is_empty());
+        assert_eq!(frame(a), a_before);
+        // Esc on a refused target is quiet.
+        crate::stack::put(b as HWND, crate::stack::Place { frame: b_before, maximized: false });
+        let d = dwell_on(fx, b, a, 'B');
+        assert_eq!(tiling::last_feedback_here(), Some("Too small one above the other: pause in the middle for tabs"));
+        fx.escape(d, b_before);
+        assert!(tiling::last_feedback_here().is_none());
+        assert!(overlay::highlight_rect().is_none());
+        // Tabs do fit.
+        let d = dwell_on(fx, b, a, 'C');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Slot));
+        fx.release(d);
+        assert_eq!(frame(a), frame(b));
+    });
+}
+
+#[test]
+fn when_only_one_axis_fits_it_points_to_it() {
+    on_hidden_desktop("one-axis", |fx| {
+        let (mw, mh) = (fx.work.width() * 3 / 10, fx.work.height() * 6 / 10);
+        let a = fx.window("A", r(20, 20, mw + 40, mh + 40));
+        let b = fx.window("B", r(fx.work.width() / 2, 60, mw + 20, mh + 20));
+        fx.set_min(a, mw, mh);
+        fx.set_min(b, mw, mh);
+        let d = dwell_on(fx, b, a, 'B');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Refused));
+        assert_eq!(tiling::last_feedback_here(), Some("Too small one above the other: try a left or right edge"));
+        fx.move_to_and_release(d, (fx.work.right - 100, fx.work.bottom - 40));
+        // Side by side works, growing the pair as needed.
+        fx.dock(b, a, 'R');
+        assert_side_by_side(frame(a), frame(b), gap());
+        assert!(frame(b).width() >= mw - borders(b).0);
     });
 }
 
@@ -610,5 +800,281 @@ fn a_maximized_window_that_made_way_comes_back_maximized() {
         fx.release(d);
         assert!(unsafe { IsZoomed(a as HWND) } != 0, "A is maximized again");
         assert!(crate::stack::remembered_place(a as HWND).is_none(), "nothing left behind on A");
+    });
+}
+
+// ---------------------------------------------------------------- windows of another process
+
+const CHILD_ENV: &str = "STACKFAN_FIXTURE_CHILD";
+
+/// Arke-style chrome: no system title bar (the client area reaches the top
+/// edge) and the app's own drag strip answers HTCAPTION, with the system's
+/// resize borders and the app's own minimum size.
+unsafe extern "system" fn child_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, NCCALCSIZE_PARAMS, WM_NCCALCSIZE, WM_NCHITTEST};
+    match msg {
+        WM_NCCALCSIZE if wparam != 0 => unsafe {
+            let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+            let top = p.rgrc[0].top;
+            DefWindowProcW(hwnd, msg, wparam, lparam);
+            p.rgrc[0].top = top;
+            0
+        },
+        WM_NCHITTEST => unsafe {
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let (_, y) = win::point_from_lparam(lparam);
+            let wr = win::window_rect(hwnd).unwrap_or_default();
+            let strip = 32 * windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32 / 96;
+            if hit == HTCLIENT as LRESULT && y < wr.top + strip { HTCAPTION as LRESULT } else { hit }
+        },
+        _ => unsafe { test_proc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Not a test of its own: another test runs this test binary again with
+/// CHILD_ENV set, to host one Arke-style window in a separate process on its
+/// hidden desktop. Without CHILD_ENV it does nothing.
+#[test]
+fn child_window_host() {
+    use std::io::Write;
+    use windows_sys::Win32::System::StationsAndDesktops::OpenDesktopW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage};
+    let Ok(spec) = std::env::var(CHILD_ENV) else { return };
+    let f: Vec<&str> = spec.split('|').collect();
+    let n = |i: usize| f[i].parse::<i32>().unwrap();
+    unsafe {
+        let desk = OpenDesktopW(wide(f[0]).as_ptr(), 0, 0, 0x10000000);
+        assert!(!desk.is_null() && SetThreadDesktop(desk) != 0, "child can't reach the hidden desktop");
+        let hinst = GetModuleHandleW(null());
+        win::register_class(hinst, "StackFanTilingChildWindow", Some(child_proc), null_mut());
+        let h = CreateWindowExW(
+            0,
+            wide("StackFanTilingChildWindow").as_ptr(),
+            wide(f[1]).as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            n(4),
+            n(5),
+            n(6),
+            n(7),
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        SetPropW(h, wide(MIN_W).as_ptr(), n(2) as isize as _);
+        SetPropW(h, wide(MIN_H).as_ptr(), n(3) as isize as _);
+        // Ends on its own if the parent never kills it.
+        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(null_mut(), 0, 60_000, None);
+        println!("HWND={}", h as isize);
+        std::io::stdout().flush().ok();
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER && msg.hwnd.is_null() {
+                PostQuitMessage(0);
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// A window owned by another process, on the fixture's hidden desktop.
+struct ChildWindow {
+    process: std::process::Child,
+    hwnd: isize,
+}
+
+impl Drop for ChildWindow {
+    fn drop(&mut self) {
+        self.process.kill().ok();
+        self.process.wait().ok();
+    }
+}
+
+impl Fx {
+    /// An Arke-style window in a separate process whose own minimum (whole
+    /// window, physical px) is `min`, at `at` relative to the work area.
+    fn child_window(&mut self, title: &str, min: (i32, i32), at: Rect) -> ChildWindow {
+        use std::io::BufRead;
+        let at = at.offset(self.work.left, self.work.top);
+        let spec = format!("{}|{title}|{}|{}|{}|{}|{}|{}", self.desk, min.0, min.1, at.left, at.top, at.width(), at.height());
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tiling_fixture::child_window_host", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, spec)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the child window process");
+        // Read its handle on another thread while this one keeps answering
+        // messages: making a window on this desktop waits on this thread.
+        let out = process.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let h = std::io::BufReader::new(out)
+                .lines()
+                .map_while(Result::ok)
+                // The test runner's own "test ... " may share the line.
+                .find_map(|l| l.split("HWND=").nth(1).and_then(|v| v.trim().parse::<isize>().ok()));
+            tx.send(h).ok();
+        });
+        let started = std::time::Instant::now();
+        let hwnd = loop {
+            pump_messages();
+            if let Ok(h) = rx.try_recv() {
+                break h.expect("the child window's handle");
+            }
+            assert!(started.elapsed().as_secs() < 20, "the child window never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(hwnd != 0);
+        ChildWindow { process, hwnd }
+    }
+}
+
+#[test]
+fn another_process_answers_its_own_minimum_size() {
+    on_hidden_desktop("probe", |fx| {
+        let c = fx.child_window("Arke probe", (901, 601), r(100, 100, 1200, 800));
+        let h = c.hwnd;
+        assert_ne!(crate::tiling::pid_here(h), std::process::id(), "really another process");
+        let (bw, bh) = borders(h);
+        assert_eq!(tiling::ask_min_here(h), Some((901 - bw, 601 - bh)), "visible-frame minimum, borders taken off");
+        // A window that sets no minimum reports the system's (small) one.
+        let own = fx.window("plain", r(100, 100, 600, 400));
+        let m = tiling::ask_min_here(own).unwrap();
+        assert!(m.0 < 220 && m.1 < 140, "{m:?}");
+        drop(c);
+    });
+}
+
+/// Arke 0.13.2's minimum: 720x480 logical px times its interface scale, at
+/// the monitor's DPI. For each scale, two such windows (each in its own
+/// process) docked side by side and one above the other on this machine's
+/// primary work area: when the work area has room, the result keeps both
+/// minimums exactly as previewed; when it hasn't, red with the right hint
+/// and nothing moves.
+#[test]
+fn arke_style_windows_at_100_125_150_percent() {
+    for scale in [1.0f32, 1.25, 1.5] {
+        on_hidden_desktop(&format!("arke-{}", (scale * 100.0) as i32), move |fx| {
+            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as f32;
+            let min = ((720.0 * scale * dpi / 96.0).round() as i32, (480.0 * scale * dpi / 96.0).round() as i32);
+            let (w, h) = (fx.work.width(), fx.work.height());
+            let size = (min.0.min(w - 40), min.1.min(h - 40));
+            let a = fx.child_window("Arke A", min, r(20, 20, size.0, size.1));
+            let b = fx.child_window("Arke B", min, r(w - size.0 - 20, h - size.1 - 20, size.0, size.1));
+            let (ba, bb) = (borders(a.hwnd), borders(b.hwnd));
+            let vis = |m: (i32, i32), bd: (i32, i32)| (m.0 - bd.0, m.1 - bd.1);
+            let (ma, mb) = (vis(min, ba), vis(min, bb));
+            let side_fits = ma.0 + gap() + mb.0 <= w && ma.1.max(mb.1) <= h;
+            let stack_fits = ma.1 + gap() + mb.1 <= h && ma.0.max(mb.0) <= w;
+            log_line(&format!(
+                "arke {scale}x at {dpi} dpi: visible minimum {ma:?}, work {w}x{h}: side by side fits={side_fits}, stacked fits={stack_fits}"
+            ));
+            let (a_before, b_before) = (frame(a.hwnd), frame(b.hwnd));
+            for (side, fits, other) in [('R', side_fits, stack_fits), ('B', stack_fits, side_fits)] {
+                let d = dwell_on(fx, b.hwnd, a.hwnd, side);
+                if fits {
+                    let hl = overlay::highlight_rect().expect("offered");
+                    assert_eq!(overlay::mark(), Some(overlay::Mark::Slot));
+                    fx.release(d);
+                    let (fa, fb) = (frame(a.hwnd), frame(b.hwnd));
+                    assert_eq!(fb, hl, "as previewed");
+                    assert!(fa.width() >= ma.0 && fa.height() >= ma.1 && fb.width() >= mb.0 && fb.height() >= mb.1, "{fa:?} {fb:?}");
+                    if side == 'R' { assert_side_by_side(fa, fb, gap()) } else { assert_stacked(fa, fb, gap()) }
+                    assert!(fa.right <= fx.work.right && fb.bottom <= fx.work.bottom);
+                    pull_away(fx, b.hwnd);
+                    // A keeps the place it got; put both back for the next case.
+                    crate::stack::put(a.hwnd as HWND, crate::stack::Place { frame: a_before, maximized: false });
+                    crate::stack::put(b.hwnd as HWND, crate::stack::Place { frame: b_before, maximized: false });
+                } else {
+                    assert_eq!(overlay::mark(), Some(overlay::Mark::Refused));
+                    let said = tiling::last_feedback_here().unwrap_or_default();
+                    let wanted = match (side, other) {
+                        ('R', true) => "try a top or bottom edge",
+                        ('B', true) => "try a left or right edge",
+                        _ => "pause in the middle for tabs",
+                    };
+                    assert!(said.ends_with(wanted), "{said}");
+                    assert_eq!(frame(a.hwnd), a_before);
+                    fx.escape(d, b_before);
+                    assert_eq!((frame(a.hwnd), frame(b.hwnd)), (a_before, b_before));
+                }
+                assert!(tiling::arrangement_slots().is_empty());
+            }
+        });
+    }
+}
+
+/// Handles this thread's pending messages (sent ones included).
+fn pump_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    unsafe {
+        let mut msg: MSG = zeroed();
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn log_line(s: &str) {
+    crate::log!("{s}");
+}
+
+/// While stepped in, a dock that is refused, cancelled with Esc, or fails at
+/// the release changes nothing: not the arrangement, not what is framed,
+/// not where any window is, and stepping back out still restores exactly.
+#[test]
+fn a_dock_that_doesnt_happen_while_stepped_in_leaves_the_framing_alone() {
+    on_hidden_desktop("framed-refusal", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        let outside = (frame(a), frame(b), frame(c));
+        fx.command(Cmd::StepIn, centre(frame(b)));
+        let framed = tiling::framed_here(b).expect("stepped in");
+        let inside = (frame(a), frame(b), frame(c));
+        let slots = tiling::arrangement_slots();
+
+        let (mw, mh) = (fx.work.width() * 6 / 10, fx.work.height() * 6 / 10);
+        let big = fx.window("Big", r(fx.work.width() - mw - 20, fx.work.height() - mh - 20, mw, mh));
+        fx.set_min(big, mw, mh);
+        let big_before = frame(big);
+        let unchanged = |what: &str| {
+            assert_eq!(tiling::framed_here(b), Some(framed), "{what}: framing");
+            assert_eq!(tiling::arrangement_slots(), slots, "{what}: arrangement");
+            assert_eq!((frame(a), frame(b), frame(c)), inside, "{what}: windows");
+        };
+
+        // Refused (too big for either side), then released there.
+        let d = dwell_on(fx, big, b, 'R');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Refused));
+        fx.release(d);
+        unchanged("refused");
+        crate::stack::put(big as HWND, crate::stack::Place { frame: big_before, maximized: false });
+
+        // A small window that fits, armed, then Esc.
+        let small = fx.window("Small", r(40, 820, 400, 260));
+        let small_before = frame(small);
+        let d = dwell_on(fx, small, b, 'R');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Slot));
+        fx.escape(d, small_before);
+        unchanged("escaped");
+
+        // Armed, but it can't shrink to its slot by the release: rolled back.
+        let d = dwell_on(fx, small, b, 'R');
+        assert_eq!(overlay::mark(), Some(overlay::Mark::Slot));
+        fx.set_hidden_min(small, fx.work.width(), 0);
+        fx.release(d);
+        unchanged("failed at release");
+        assert!(tiling::last_feedback_here().is_some_and(|f| f.starts_with("Couldn't dock")));
+
+        // Stepping back out is still exact.
+        fx.command(Cmd::StepOut, centre(frame(b)));
+        assert_eq!((frame(a), frame(b), frame(c)), outside);
+        assert!(tiling::framed_here(b).is_none());
     });
 }

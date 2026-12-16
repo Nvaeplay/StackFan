@@ -43,8 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::Rect;
 use crate::stack::{self, Place};
-use crate::tiling_drag::{Change, Dwell, Edge, Kind, PULL_OUT_PX, float_origin, resized_edge};
-use crate::tiling_model::{Layout, ModelError, Placed, Target};
+use crate::tiling_drag::{Change, Dwell, Edge, Kind, PULL_OUT_PX, float_origin, grow_to_fit, resized_edge};
+use crate::tiling_model::{Layout, ModelError, Placed, Side, Target};
 use crate::tiling_overlay::{self as overlay, StripAction};
 use crate::tiling_view::{self as view, Panel, TilingView, ViewKey};
 use crate::win::{self, wide};
@@ -234,6 +234,29 @@ struct Drag {
     zone: Option<Rect>,
     /// The layout the armed drop makes, exactly as previewed; the release commits it.
     planned: Option<Layout>,
+    /// The drop under the pointer can't fit (shown in red), and what would.
+    refused: Option<(Drop, Hint)>,
+    /// The area a pair grows to, when the target's own frame is too small.
+    grown: Option<Rect>,
+}
+
+/// A minimum size learned from a window that stayed bigger than asked, per
+/// axis (0: nothing learned on that axis), at the DPI it was seen at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Learned {
+    w: i32,
+    h: i32,
+    dpi: u32,
+}
+
+/// What would fit instead, when a drop can't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    /// Docking on a side of the other axis: true for left/right, false for top/bottom.
+    OtherAxis(bool),
+    /// Pausing on the middle for tabs.
+    Tabs,
+    Nothing,
 }
 
 struct SeamDrag {
@@ -249,7 +272,10 @@ struct Engine {
     drag: Option<Drag>,
     seam: Option<SeamDrag>,
     /// Learned minimum frame sizes (a window that refused to get smaller).
-    mins: HashMap<isize, (i32, i32)>,
+    mins: HashMap<isize, Learned>,
+    /// Minimum frame sizes windows reported themselves (WM_GETMINMAXINFO),
+    /// at the DPI they were asked at. None: the window didn't answer.
+    measured: HashMap<isize, (Option<(i32, i32)>, u32)>,
     /// Windows that made way while maximized: they go back maximized.
     was_zoomed: HashSet<isize>,
     /// Windows whose own place was noted when they made way; forgotten
@@ -260,6 +286,8 @@ struct Engine {
     view: Option<TilingView>,
     /// The panels the overview shows, for its group ids.
     view_panels: Vec<Panel>,
+    /// The last message shown for a refused or failed drop (tests).
+    last_feedback: Option<&'static str>,
 }
 
 thread_local! {
@@ -564,10 +592,32 @@ impl Engine {
         self.arrs.iter().position(|a| a.members.contains_key(&h))
     }
 
-    /// A window's minimum frame size as far as tiling knows.
+    /// A window's minimum frame size as far as tiling knows: what it says
+    /// itself, what it was seen refusing, and tiling's own floor.
     fn min_of(&self, h: isize) -> (i32, i32) {
-        let (w, h2) = self.mins.get(&h).copied().unwrap_or((0, 0));
-        (w.max(FLOOR.0), h2.max(FLOOR.1))
+        let dpi = dpi_of(h);
+        let (mut w, mut hh) = FLOOR;
+        if let Some((Some((mw, mh)), at)) = self.measured.get(&h)
+            && *at == dpi
+        {
+            (w, hh) = (w.max(*mw), hh.max(*mh));
+        }
+        if let Some(l) = self.mins.get(&h).filter(|l| l.dpi == dpi) {
+            (w, hh) = (w.max(l.w), hh.max(l.h));
+        }
+        (w, hh)
+    }
+
+    /// Asks `h` for its minimum size unless it already answered at its
+    /// current DPI. Called once per window per drag stage, never per tick.
+    fn measure(&mut self, h: isize) {
+        let dpi = dpi_of(h);
+        if self.measured.get(&h).is_some_and(|(_, at)| *at == dpi) {
+            return;
+        }
+        let m = ask_min(h);
+        log!("tiling: \"{}\" says its minimum is {m:?} at {dpi} dpi", win::title(h as HWND));
+        self.measured.insert(h, (m, dpi));
     }
 
     /// Minimum sizes as the model wants them: a tab group's windows also
@@ -575,10 +625,11 @@ impl Engine {
     /// while it's in use.
     fn min_fn(&self, strip_groups: &HashSet<isize>) -> impl Fn(isize) -> (i32, i32) + 'static {
         let s = strip_groups.clone();
-        let mins = self.mins.clone();
+        let mut ids: Vec<isize> = self.mins.keys().chain(self.measured.keys()).copied().collect();
+        ids.extend(self.drag.as_ref().map(|d| d.hwnd));
+        let mins: HashMap<isize, (i32, i32)> = ids.into_iter().map(|h| (h, self.min_of(h))).collect();
         move |h| {
-            let (w, hh) = mins.get(&h).copied().unwrap_or((0, 0));
-            let (w, hh) = (w.max(FLOOR.0), hh.max(FLOOR.1));
+            let (w, hh) = mins.get(&h).copied().unwrap_or(FLOOR);
             (w, if s.contains(&h) { hh + strip_for(h) } else { hh })
         }
     }
@@ -641,6 +692,9 @@ impl Engine {
         };
         let from = member.map(|i| self.arrs[i].id);
         let snapshot = member.map(|i| self.arrs[i].clone());
+        if resize != Some(true) {
+            self.measure(h);
+        }
         self.drag = Some(Drag {
             hwnd: h,
             start_pt: pt,
@@ -654,6 +708,8 @@ impl Engine {
             moved: HashMap::new(),
             zone: None,
             planned: None,
+            refused: None,
+            grown: None,
         });
         DRAGGING.store(true, Ordering::SeqCst);
         DRAG_ESCAPED.store(false, Ordering::SeqCst);
@@ -701,6 +757,11 @@ impl Engine {
         };
         let d = self.drag.as_mut().unwrap();
         let change = d.dwell.update(target, pt, now());
+        // A refused target's red mark goes once the pointer leaves it.
+        if d.refused.is_some_and(|(r, _)| target.is_none_or(|(t, _)| t != r)) {
+            d.refused = None;
+            overlay::hide_highlight();
+        }
         match change {
             Change::Arm => self.arm(),
             Change::Disarm => self.disarm(),
@@ -737,16 +798,65 @@ impl Engine {
                 Ok(l)
             }
             Drop::Pair(target, t) => {
-                let mut l = Layout::new(pair_area(target), target);
+                let area = self.pair_area_for(target, incoming, t).ok_or(ModelError::TooSmall)?;
+                let mut l = Layout::new(area, target);
                 l.apply(incoming, t)?;
                 Ok(l)
             }
         }
     }
 
+    /// The target's area before it made way for anything in this drag
+    /// (it may already have moved for an earlier try).
+    fn pair_base(&self, target: isize) -> Rect {
+        let moved = self.drag.as_ref().and_then(|d| d.moved.get(&target).copied());
+        match moved {
+            Some(_) if self.was_zoomed.contains(&target) => work_area_of(target),
+            Some(r) => pair_area_from(target, r),
+            None => pair_area(target),
+        }
+    }
+
+    /// The area a pair shares: the target's own frame when both windows fit
+    /// in it, else the smallest growth of it within the work area that fits
+    /// them, toward the side the dragged window docks. None if even the work
+    /// area can't hold them.
+    fn pair_area_for(&self, target: isize, incoming: isize, t: Target) -> Option<Rect> {
+        let base = self.pair_base(target);
+        let work = work_area_of(target);
+        let g = gap();
+        let (tw, th) = self.min_of(target);
+        let (iw, ih) = self.min_of(incoming);
+        let (need, toward) = match t {
+            Target::Dock { side, .. } | Target::Outer { side } => match side {
+                Side::Left => ((tw + g + iw, th.max(ih)), (-1, 0)),
+                Side::Right => ((tw + g + iw, th.max(ih)), (1, 0)),
+                Side::Top => ((tw.max(iw), th + g + ih), (0, -1)),
+                Side::Bottom => ((tw.max(iw), th + g + ih), (0, 1)),
+            },
+            Target::Group { .. } => ((tw.max(iw), th.max(ih) + strip_for(target)), (0, 0)),
+        };
+        let tuple = |r: Rect| (r.left, r.top, r.right, r.bottom);
+        let (l, t2, r, b) = grow_to_fit(tuple(base), tuple(work), need, toward)?;
+        Some(Rect { left: l, top: t2, right: r, bottom: b })
+    }
+
     /// The pointer rested on a target: the windows there make way now, and
     /// the slot the dragged window would get lights up.
     fn arm(&mut self) {
+        let Some(d) = self.drag.as_ref() else { return };
+        let (h, Some(drop)) = (d.hwnd, d.dwell.armed().copied()) else { return };
+        // Both sides' minimums, from the windows themselves, before any promise.
+        self.measure(h);
+        match drop {
+            Drop::Pair(target, _) => self.measure(target),
+            Drop::InArr(id, _) => {
+                let ids: Vec<isize> = self.arr_index(id).map(|i| self.arrs[i].layout.ids()).unwrap_or_default();
+                for w in ids {
+                    self.measure(w);
+                }
+            }
+        }
         // Twice at most: a window that refuses to make way as far as asked
         // teaches its minimum size, and the prediction is made again with it.
         for _ in 0..2 {
@@ -756,8 +866,89 @@ impl Engine {
                 None => break,
             }
         }
-        // It can't fit: nothing shows, and releasing here is an ordinary drop.
+        // It can't fit: say so, in red; releasing here is an ordinary drop.
         self.disarm();
+        self.refuse(drop, h);
+    }
+
+    /// Shows that `drop` can't fit (once per target: arming happens once
+    /// per pause) and what would.
+    fn refuse(&mut self, drop: Drop, h: isize) {
+        let hint = self.hint(drop, h);
+        let t = match drop {
+            Drop::Pair(_, t) | Drop::InArr(_, t) => t,
+        };
+        let mark = match (drop, t) {
+            (Drop::InArr(id, _), Target::Outer { .. }) => self.arr_index(id).map(|i| self.arrs[i].layout.area()),
+            (Drop::InArr(id, _), Target::Dock { target, .. } | Target::Group { target }) => {
+                self.arr_index(id).and_then(|i| self.arrs[i].slots.get(&target).map(|s| s.0))
+            }
+            (Drop::Pair(w, _), _) => frame(w),
+        };
+        if let Some(r) = mark {
+            overlay::show_refused(r);
+        }
+        let side_by_side = matches!(t, Target::Dock { side: Side::Left | Side::Right, .. } | Target::Outer { side: Side::Left | Side::Right });
+        let text = match (t, hint) {
+            (Target::Group { .. }, Hint::OtherAxis(true)) => "Too big for tabs here: try a left or right edge",
+            (Target::Group { .. }, Hint::OtherAxis(false)) => "Too big for tabs here: try a top or bottom edge",
+            (Target::Group { .. }, _) => "Too big for tabs here",
+            (_, Hint::OtherAxis(true)) => "Too small one above the other: try a left or right edge",
+            (_, Hint::OtherAxis(false)) => "Too small side by side: try a top or bottom edge",
+            (_, Hint::Tabs) if side_by_side => "Too small side by side: pause in the middle for tabs",
+            (_, Hint::Tabs) => "Too small one above the other: pause in the middle for tabs",
+            _ => "Too small to dock here",
+        };
+        self.feedback(text, cursor());
+        if let Some(d) = self.drag.as_mut() {
+            d.refused = Some((drop, hint));
+        }
+    }
+
+    /// A short note by the pointer (and the log).
+    fn feedback(&mut self, text: &'static str, pt: (i32, i32)) {
+        log!("tiling: {text}");
+        self.last_feedback = Some(text);
+        if !TEST.get() {
+            crate::osd::show(text, false, pt.0, pt.1);
+        }
+    }
+
+    /// What would fit instead of `drop`: the other axis first, then tabs.
+    fn hint(&self, drop: Drop, h: isize) -> Hint {
+        let fits = |t: Target| -> bool {
+            let d = match drop {
+                Drop::Pair(w, _) => Drop::Pair(w, t),
+                Drop::InArr(id, _) => Drop::InArr(id, t),
+            };
+            self.layout_for(d, h).is_ok_and(|l| {
+                let tabbed = Self::tabbed(&l);
+                l.place_view(&self.min_fn(&tabbed), gap()).is_ok()
+            })
+        };
+        let (target, side) = match drop {
+            Drop::Pair(w, Target::Dock { side, .. }) | Drop::InArr(_, Target::Dock { target: w, side }) => (Some(w), Some(side)),
+            Drop::Pair(w, _) => (Some(w), None),
+            Drop::InArr(_, Target::Group { target }) => (Some(target), None),
+            Drop::InArr(_, Target::Outer { side }) => (None, Some(side)),
+        };
+        let other = |horizontal: bool| -> bool {
+            let sides = if horizontal { [Side::Left, Side::Right] } else { [Side::Top, Side::Bottom] };
+            sides.into_iter().any(|s| match target {
+                Some(w) => fits(Target::Dock { target: w, side: s }),
+                None => fits(Target::Outer { side: s }),
+            })
+        };
+        match side {
+            Some(Side::Left | Side::Right) if other(false) => Hint::OtherAxis(false),
+            Some(Side::Top | Side::Bottom) if other(true) => Hint::OtherAxis(true),
+            None if other(true) => Hint::OtherAxis(true),
+            None if other(false) => Hint::OtherAxis(false),
+            _ => match target {
+                Some(w) if side.is_some() && fits(Target::Group { target: w }) => Hint::Tabs,
+                _ => Hint::Nothing,
+            },
+        }
     }
 
     /// Some(true) armed; Some(false) a window refused its slot (try again);
@@ -811,31 +1002,49 @@ impl Engine {
             moved.remove(&w);
             self.put_back(w, r);
         }
-        let d = self.drag.as_mut().unwrap();
-        d.moved = moved;
+        self.drag.as_mut().unwrap().moved = moved;
         if refused {
             return Some(false);
         }
+        let grown = match (drop, &planned) {
+            (Drop::Pair(target, _), Ok(l)) => Some(l.area()).filter(|a| *a != self.pair_base(target)),
+            _ => None,
+        };
+        let d = self.drag.as_mut().unwrap();
         d.preview = Some(placed);
         d.zone = incoming;
+        d.refused = None;
+        d.grown = grown;
         d.planned = planned.ok();
         if let Some(r) = incoming {
             overlay::show_highlight(r);
+        }
+        if let Some(a) = grown {
+            overlay::show_area(a);
+            log!("tiling: the pair grows to {a:?} to fit");
         }
         log!("tiling: armed {drop:?}");
         Some(true)
     }
 
-    /// After putting `w` in `want`: if it stayed bigger, note its minimum size.
+    /// After putting `w` in `want`: on each axis where it stayed bigger,
+    /// note that axis's minimum. The other axis learns nothing.
     fn learn_min(&mut self, w: isize, want: Rect) -> bool {
         let Some(f) = frame(w) else { return false };
-        if f.width() <= want.width() + 1 && f.height() <= want.height() + 1 {
+        let (wide, tall) = (f.width() > want.width() + 1, f.height() > want.height() + 1);
+        if !wide && !tall {
             return false;
         }
-        let (mw, mh) = self.mins.get(&w).copied().unwrap_or((0, 0));
-        let m = (mw.max(f.width()), mh.max(f.height()));
-        log!("tiling: \"{}\" won't go below {}x{}", win::title(w as HWND), m.0, m.1);
-        self.mins.insert(w, m);
+        let dpi = dpi_of(w);
+        let mut l = self.mins.get(&w).copied().filter(|l| l.dpi == dpi).unwrap_or(Learned { dpi, ..Default::default() });
+        if wide {
+            l.w = l.w.max(f.width());
+        }
+        if tall {
+            l.h = l.h.max(f.height());
+        }
+        log!("tiling: \"{}\" won't go below {}x{} (0: not seen)", win::title(w as HWND), l.w, l.h);
+        self.mins.insert(w, l);
         true
     }
 
@@ -846,6 +1055,7 @@ impl Engine {
         d.preview = None;
         d.zone = None;
         d.planned = None;
+        d.grown = None;
         for (w, r) in std::mem::take(&mut d.moved) {
             self.put_back(w, r);
         }
@@ -926,13 +1136,18 @@ impl Engine {
             return;
         }
         if let (Some(drop), Some(planned)) = (armed.filter(|_| !shift_down()), d.planned.take()) {
-            let frames = std::iter::once((h, d.start_frame)).chain(d.moved.iter().map(|(w, r)| (*w, *r))).collect();
-            if self.commit(drop, planned, h, frames) {
+            // If it can't be done after all, the dragged window stays where it was dropped.
+            let dropped = frame(h).unwrap_or(d.start_frame);
+            let frames = std::iter::once((h, dropped)).chain(d.moved.iter().map(|(w, r)| (*w, *r))).collect();
+            if self.commit(drop, planned, h, d.start_frame, frames) {
                 self.noted.clear();
                 self.was_zoomed.clear();
                 return;
             }
-            // It didn't fit after all: it floats where it was dropped.
+            self.feedback("Couldn't dock: a window wouldn't shrink enough; all put back", pt);
+        } else if d.refused.is_some() && !shift_down() {
+            // Released on a target that can't fit: an ordinary drop, said once more.
+            self.feedback("Not docked: too small there", pt);
         }
         match (d.from, d.pulled) {
             // Released close to where it was: it stays docked.
@@ -951,8 +1166,8 @@ impl Engine {
 
     /// Applies an armed drop: `planned` is the layout it previewed. On
     /// failure every window goes back to `frames`.
-    fn commit(&mut self, drop: Drop, planned: Layout, h: isize, frames: Vec<(isize, Rect)>) -> bool {
-        let own = frames.first().map(|f| f.1);
+    fn commit(&mut self, drop: Drop, planned: Layout, h: isize, own: Rect, frames: Vec<(isize, Rect)>) -> bool {
+        let own = Some(own);
         let i = match drop {
             Drop::InArr(id, _) => {
                 let Some(i) = self.arr_index(id) else { return false };
@@ -1355,6 +1570,7 @@ impl Engine {
             overlay::hide_highlight();
         }
         self.mins.remove(&h);
+        self.measured.remove(&h);
         self.unmovable.remove(&h);
         let Some(i) = self.arr_of(h) else { return };
         let a = &mut self.arrs[i];
@@ -1667,8 +1883,16 @@ fn contains(r: &Rect, pt: (i32, i32)) -> bool {
 /// frame, or the whole work area when it is maximized or nearly fills it.
 fn pair_area(target: isize) -> Rect {
     let work = work_area_of(target);
-    let f = frame(target).unwrap_or(work);
-    if unsafe { IsZoomed(target as HWND) } != 0 || f.intersect(&work).area() * 10 >= work.area() * 8 {
+    if unsafe { IsZoomed(target as HWND) } != 0 {
+        return work;
+    }
+    pair_area_from(target, frame(target).unwrap_or(work))
+}
+
+/// `pair_area` for a target whose frame is `f`.
+fn pair_area_from(target: isize, f: Rect) -> Rect {
+    let work = work_area_of(target);
+    if f.intersect(&work).area() * 10 >= work.area() * 8 {
         return work;
     }
     f.intersect(&work)
@@ -1677,6 +1901,56 @@ fn pair_area(target: isize) -> Rect {
 /// A member's frame: its cell, less the tab strip for tab groups.
 fn member_rect(p: &Placed, tabbed: bool) -> Rect {
     if tabbed { Rect { top: p.rect.top + strip_for(p.id), ..p.rect } } else { p.rect }
+}
+
+fn dpi_of(h: isize) -> u32 {
+    unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h as HWND) }.max(96)
+}
+
+/// The smallest visible frame `h` allows, as it answers WM_GETMINMAXINFO
+/// itself (the message Windows sends it before every resize; Windows
+/// carries the structure across to the window's process). The structure
+/// starts with the system's defaults at the window's DPI, as Windows fills
+/// it, so a window that sets no minimum reports the system's. The answer is
+/// for the whole window; the invisible borders come off to give the visible
+/// frame. Bounded: a hung window gets 100 ms, then counts as unknown.
+fn ask_min(h: isize) -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MINMAXINFO, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK, SM_CYMINTRACK, SMTO_ERRORONEXIT, WM_GETMINMAXINFO,
+    };
+    let hwnd = h as HWND;
+    let dpi = dpi_of(h);
+    let work = work_area_of(h);
+    let sys = |m| unsafe { GetSystemMetricsForDpi(m, dpi) };
+    let mut mmi = MINMAXINFO {
+        ptReserved: POINT { x: 0, y: 0 },
+        ptMaxSize: POINT { x: work.width(), y: work.height() },
+        ptMaxPosition: POINT { x: 0, y: 0 },
+        ptMinTrackSize: POINT { x: sys(SM_CXMINTRACK), y: sys(SM_CYMINTRACK) },
+        ptMaxTrackSize: POINT { x: sys(SM_CXMAXTRACK), y: sys(SM_CYMAXTRACK) },
+    };
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            0,
+            &mut mmi as *mut MINMAXINFO as LPARAM,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            100,
+            &mut result,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let (wr, wf) = (win::window_rect(hwnd)?, frame(h)?);
+    let border_w = (wr.width() - wf.width()).max(0);
+    let border_h = (wr.height() - wf.height()).max(0);
+    let (w, hh) = (mmi.ptMinTrackSize.x - border_w, mmi.ptMinTrackSize.y - border_h);
+    // Nonsense (or nothing) is no answer.
+    (w > 0 && hh > 0 && w <= work.width() * 2 && hh <= work.height() * 2).then_some((w, hh))
 }
 
 /// The tab strip's height over window `h`, at its monitor's scale.
@@ -1726,6 +2000,26 @@ pub fn arrangement_slots() -> Vec<Vec<(isize, Rect)>> {
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+pub fn last_feedback_here() -> Option<&'static str> {
+    ENGINE.with_borrow_mut(|e| e.last_feedback.take())
+}
+
+#[cfg(test)]
+pub fn ask_min_here(h: isize) -> Option<(i32, i32)> {
+    ask_min(h)
+}
+
+#[cfg(test)]
+pub fn pid_here(h: isize) -> u32 {
+    pid_of(h)
+}
+
+#[cfg(test)]
+pub fn min_of_here(h: isize) -> (i32, i32) {
+    ENGINE.with_borrow(|e| e.min_of(h))
 }
 
 #[cfg(test)]

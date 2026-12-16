@@ -143,6 +143,34 @@ pub fn float_origin(frame: (i32, i32, i32, i32), own: (i32, i32), pt: (i32, i32)
     (x, y)
 }
 
+/// The smallest rectangle, at least `target` and within `work`, that has
+/// room for `need` (w, h). It grows from `target` in the direction the
+/// incoming window docks (`toward`: -1, 0 or 1 per axis; 0 grows both ways
+/// evenly) and slides back inside `work` if it would leave it. None when the
+/// work area itself is too small. Works with negative coordinates (monitors
+/// left of or above the primary).
+pub fn grow_to_fit(target: (i32, i32, i32, i32), work: (i32, i32, i32, i32), need: (i32, i32), toward: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let (wl, wt, wr, wb) = work;
+    let (l, t, r, b) = (target.0.max(wl), target.1.max(wt), target.2.min(wr), target.3.min(wb));
+    let (w, h) = ((r - l).max(need.0), (b - t).max(need.1));
+    if w > wr - wl || h > wb - wt {
+        return None;
+    }
+    let grow = |lo: i32, hi: i32, len: i32, dir: i32, min: i32, max: i32| {
+        let extra = len - (hi - lo);
+        let lo = match dir {
+            d if d > 0 => lo,
+            d if d < 0 => lo - extra,
+            _ => lo - extra / 2,
+        };
+        let lo = lo.clamp(min, max - len);
+        (lo, lo + len)
+    };
+    let (nl, nr) = grow(l, r, w, toward.0, wl, wr);
+    let (nt, nb) = grow(t, b, h, toward.1, wt, wb);
+    Some((nl, nt, nr, nb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +224,25 @@ mod tests {
         assert_eq!(resized_edge(slot, (-30, 0, 500, 400)), Some((Edge::Left, -30)));
         assert_eq!(resized_edge(slot, (0, 0, 500, 350)), Some((Edge::Bottom, 350)));
         assert_eq!(resized_edge(slot, (10, 10, 510, 410)), None);
+    }
+
+    #[test]
+    fn a_pair_grows_only_as_much_as_it_needs_toward_the_dock() {
+        let work = (0, 0, 3840, 1600);
+        // Room already: the target's frame is kept.
+        assert_eq!(grow_to_fit((100, 100, 1300, 800), work, (1000, 500), (1, 0)), Some((100, 100, 1300, 800)));
+        // Docking on the right of a 900x600 window with minimums 500 + 6 + 700.
+        assert_eq!(grow_to_fit((1000, 500, 1900, 1100), work, (1206, 600), (1, 0)), Some((1000, 500, 2206, 1100)));
+        // On the left, it grows leftward.
+        assert_eq!(grow_to_fit((1000, 500, 1900, 1100), work, (1206, 600), (-1, 0)), Some((694, 500, 1900, 1100)));
+        // Against the work area's edge it slides back inside.
+        assert_eq!(grow_to_fit((3000, 500, 3800, 1100), work, (1206, 600), (1, 0)), Some((2634, 500, 3840, 1100)));
+        // Top/bottom grows down, staying above the taskbar.
+        assert_eq!(grow_to_fit((100, 1200, 900, 1550), (0, 0, 3840, 1560), (800, 966), (0, 1)), Some((100, 594, 900, 1560)));
+        // A monitor left of the primary.
+        assert_eq!(grow_to_fit((-1800, 200, -1000, 700), (-1920, 0, 0, 1040), (1446, 500), (1, 0)), Some((-1800, 200, -354, 700)));
+        // Too big for the work area.
+        assert_eq!(grow_to_fit((0, 0, 900, 600), (0, 0, 1920, 1040), (2166, 600), (1, 0)), None);
     }
 
     #[test]
