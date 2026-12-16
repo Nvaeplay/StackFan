@@ -51,9 +51,10 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     spring out from where the windows really are, then hold still: no idle
     floating or drifting. Rest the cursor on one and it grows toward the
     sphere, in front of it, big enough to read, while the sphere sinks back a
-    little; move off (or press Esc) and it shrinks back to its own spot. The
-    other cards don't move, and a card's own spot under a grown preview still
-    takes the hover, so the next card is one move away. How big:
+    little; move off and it shrinks back to its own spot. The other cards
+    don't move. Only what shows takes the cursor: a card under a grown
+    preview is reached where it peeks out, or once you leave the preview and
+    it shrinks. How big:
     - most windows (editors, browsers, chats, anything unrecognized) cover
       60% of the area between the search line and the filter bar, or twice
       their card's preview if that's bigger;

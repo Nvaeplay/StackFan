@@ -11,9 +11,9 @@
 //!   spring out from where the windows really are, then hold still. Resting
 //!   the cursor on one grows it toward the sphere, in front of it, big enough
 //!   to read (how big: `zoom.rs`), while the sphere recedes a little behind
-//!   it; it shrinks back to its own spot when the cursor leaves, or on Esc.
-//!   A neighbor's own spot under a grown preview still takes the hover, so
-//!   the next card is always one move away.
+//!   it; it shrinks back to its own spot when the cursor leaves. Only what
+//!   shows takes the cursor: a card under a grown preview is reached where
+//!   it peeks out, or once the preview shrinks.
 //! - Top: a search line. Typing filters everything; Enter picks the first
 //!   match, turning the sphere to bring it forward first.
 //! - Bottom: Windows / All / Pinned filters.
@@ -337,8 +337,9 @@ struct Launcher {
     /// The sphere's size this frame as a fraction of `radius`: just under 1
     /// while a window is grown in front of it (SPHERE_RECEDE).
     recede: f32,
-    /// A grown card Esc shrank back; it stays small until the hover moves on.
-    dismissed: Option<usize>,
+    /// Cards with a preview in front of the sphere, back to front: the order
+    /// their focus hosts are stacked in (`sync_focus_thumbs` raises the last).
+    raised: Vec<usize>,
 }
 
 /// The inputs to one picture of the sphere.
@@ -747,7 +748,7 @@ pub fn open_at(x: i32, y: i32) {
         desktop_checked: now,
         zoom: zoom::Policy::from(&settings::get()),
         recede: 1.0,
-        dismissed: None,
+        raised: Vec::new(),
     };
     launcher.relayout();
     // Opens at the size for what's shown; only later changes spring.
@@ -868,33 +869,7 @@ fn hide() {
 
 /// A key typed while the launcher is open (forwarded by the keyboard hook).
 pub fn on_key(vk: u32) {
-    enum Then {
-        Nothing,
-        Cancel,
-        Pick(Pick),
-    }
-    let then = LAUNCHER.with_borrow_mut(|l| {
-        let Some(l) = l.as_mut() else { return Then::Nothing };
-        match vk as u16 {
-            // The first Esc shrinks a grown preview back.
-            VK_ESCAPE if l.zoomed().is_some() => {
-                l.dismissed = l.zoomed();
-                return Then::Nothing;
-            }
-            VK_ESCAPE if l.query.is_empty() => return Then::Cancel,
-            VK_ESCAPE => l.query.clear(),
-            VK_BACK => {
-                l.query.pop();
-            }
-            VK_RETURN => return l.selected().map_or(Then::Nothing, Then::Pick),
-            VK_SPACE => l.query.push(' '),
-            k @ (0x30..=0x39 | 0x41..=0x5A) => l.query.push((k as u8 as char).to_ascii_lowercase()),
-            _ => return Then::Nothing,
-        }
-        l.hovered = None;
-        l.relayout();
-        Then::Nothing
-    });
+    let then = LAUNCHER.with_borrow_mut(|l| l.as_mut().map_or(Then::Nothing, |l| l.key(vk)));
     match then {
         Then::Nothing => invalidate_all(),
         Then::Cancel => cancel(),
@@ -1010,25 +985,20 @@ fn tick() {
     }
 }
 
-/// Which of `cards` (index, own spot, drawn rectangle, focus) takes the
-/// cursor at (x, y). A card's own spot comes first, even under another
-/// card's grown preview: a big preview covers its neighbors, and they must
-/// stay one move away. Elsewhere grown cards are drawn in front, so they're
-/// tried next: the hovered one, then any still shrinking, biggest first, then
-/// the rest. The hovered card also keeps the hover `keep` pixels past its
-/// edge, so a card moving under a still cursor (springing into place, or
+/// Which of `cards` (index and rectangle as last shown, front to back) is
+/// under (x, y): the first that contains it, so only what shows can take the
+/// cursor, and a card under a grown preview is reached only where it peeks
+/// out. Where no card is, the hovered card keeps the hover `keep` pixels past
+/// its edge, so a card moving under a still cursor (springing into place, or
 /// shrinking back) doesn't flicker in and out.
 ///
-/// That can't loop: a card that takes the hover keeps it on its own spot,
-/// where the cursor is, however anything grows, and one that loses it
-/// shrinks inside its grown rectangle, away from a cursor that left it.
-fn top_card(cards: &[(usize, Rect, Rect, f32)], hovered: Option<usize>, keep: i32, x: i32, y: i32) -> Option<usize> {
-    let pad = |i: usize, r: Rect| if hovered == Some(i) { inflate(r, keep, keep) } else { r };
-    let rank = |&(i, _, _, focus): &(usize, Rect, Rect, f32)| focus + if hovered == Some(i) { 10.0 } else { 0.0 };
-    let mut order: Vec<&(usize, Rect, Rect, f32)> = cards.iter().collect();
-    order.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
-    let on_spot = order.iter().find(|&&&(i, spot, _, _)| contains(&pad(i, spot), x, y));
-    on_spot.or_else(|| order.iter().find(|&&&(i, _, drawn, _)| contains(&pad(i, drawn), x, y))).map(|&&(i, ..)| i)
+/// That can't loop: a card that takes the hover grows over its own picture,
+/// where the cursor is, and one that loses it shrinks inside its grown
+/// rectangle, away from a cursor that left it.
+fn top_card(cards: &[(usize, Rect)], hovered: Option<usize>, keep: i32, x: i32, y: i32) -> Option<usize> {
+    let exact = cards.iter().find(|(_, r)| contains(r, x, y));
+    let kept = || cards.iter().find(|&&(i, r)| hovered == Some(i) && contains(&inflate(r, keep, keep), x, y));
+    exact.or_else(kept).map(|&(i, _)| i)
 }
 
 fn contains(r: &Rect, x: i32, y: i32) -> bool {
@@ -1079,35 +1049,7 @@ fn on_move(x: i32, y: i32) {
 }
 
 fn on_release(x: i32, y: i32, new_instance: bool) {
-    enum Then {
-        Nothing,
-        Pick(Pick),
-        Cancel,
-    }
-    let then = LAUNCHER.with_borrow_mut(|l| {
-        let Some(l) = l.as_mut() else { return Then::Nothing };
-        let Some(p) = l.press.take() else { return Then::Nothing };
-        if p.dragging {
-            // Let go: keep spinning at the speed it was dragged.
-            if let (Some(a), Some(b)) = (p.samples.first(), p.samples.last()) {
-                let dt = b.2.duration_since(a.2).as_secs_f32();
-                if dt > 0.004 {
-                    l.spin = ((b.0 - a.0) / dt, (b.1 - a.1) / dt);
-                }
-            }
-            return Then::Nothing;
-        }
-        if let Some(pick) = l.hit(x, y) {
-            return Then::Pick(pick);
-        }
-        if let Some(&(f, _)) = l.bar.iter().find(|(_, r)| contains(r, x, y)) {
-            l.filter = f;
-            l.hovered = None;
-            l.relayout();
-            return Then::Nothing;
-        }
-        if contains(&l.search, x, y) || l.in_sphere(x, y) { Then::Nothing } else { Then::Cancel }
-    });
+    let then = LAUNCHER.with_borrow_mut(|l| l.as_mut().map_or(Then::Nothing, |l| l.release(x, y)));
     match then {
         Then::Nothing => invalidate_all(),
         Then::Pick(p) => choose(p, new_instance),
@@ -1115,7 +1057,60 @@ fn on_release(x: i32, y: i32, new_instance: bool) {
     }
 }
 
+/// What a key or a click asks the launcher to do once it's let go of.
+#[derive(Debug, PartialEq)]
+enum Then {
+    Nothing,
+    Pick(Pick),
+    Cancel,
+}
+
 impl Launcher {
+    /// A typed key: Esc clears the search, or closes when there's none;
+    /// Enter picks; letters, digits and space search.
+    fn key(&mut self, vk: u32) -> Then {
+        match vk as u16 {
+            VK_ESCAPE if self.query.is_empty() => return Then::Cancel,
+            VK_ESCAPE => self.query.clear(),
+            VK_BACK => {
+                self.query.pop();
+            }
+            VK_RETURN => return self.selected().map_or(Then::Nothing, Then::Pick),
+            VK_SPACE => self.query.push(' '),
+            k @ (0x30..=0x39 | 0x41..=0x5A) => self.query.push((k as u8 as char).to_ascii_lowercase()),
+            _ => return Then::Nothing,
+        }
+        self.hovered = None;
+        self.relayout();
+        Then::Nothing
+    }
+
+    /// The mouse button let go at (x, y): ends a spin drag, or picks what's
+    /// on top there, or switches the filter, or closes on empty space.
+    fn release(&mut self, x: i32, y: i32) -> Then {
+        let Some(p) = self.press.take() else { return Then::Nothing };
+        if p.dragging {
+            // Let go: keep spinning at the speed it was dragged.
+            if let (Some(a), Some(b)) = (p.samples.first(), p.samples.last()) {
+                let dt = b.2.duration_since(a.2).as_secs_f32();
+                if dt > 0.004 {
+                    self.spin = ((b.0 - a.0) / dt, (b.1 - a.1) / dt);
+                }
+            }
+            return Then::Nothing;
+        }
+        if let Some(pick) = self.hit(x, y) {
+            return Then::Pick(pick);
+        }
+        if let Some(&(f, _)) = self.bar.iter().find(|(_, r)| contains(r, x, y)) {
+            self.filter = f;
+            self.hovered = None;
+            self.relayout();
+            return Then::Nothing;
+        }
+        if contains(&self.search, x, y) || self.in_sphere(x, y) { Then::Nothing } else { Then::Cancel }
+    }
+
     fn px(&self, v: f32) -> i32 {
         (v * self.scale).round() as i32
     }
@@ -1237,14 +1232,6 @@ impl Launcher {
         geom::focus_rect(inner, grow, self.center, content)
     }
 
-    /// The card grown or growing under the cursor, unless Esc shrank it.
-    fn zoomed(&self) -> Option<usize> {
-        match self.hovered {
-            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.dismissed != Some(i) => Some(i),
-            _ => None,
-        }
-    }
-
     /// Where card `i`'s live preview is this frame, growing or not.
     fn preview(&self, i: usize) -> Rect {
         let f = self.windows[i].focus.pos.clamp(0.0, 1.0);
@@ -1289,16 +1276,23 @@ impl Launcher {
         RectF { x: ic.x - size / 2.0, y: ic.y - size / 2.0, w: size, h: size }
     }
 
+    /// Window cards front to back as they show: previews in front of the
+    /// sphere, last raised first, then the cards in the ring, which don't
+    /// overlap one another.
+    fn stacking(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = self.raised.iter().rev().copied().collect();
+        order.extend((0..self.windows.len()).filter(|i| !self.raised.contains(i)));
+        order
+    }
+
     /// The topmost window card (see `top_card`) or front-facing icon at (x, y).
     fn hit(&self, x: i32, y: i32) -> Option<Pick> {
         let hovered = match self.hovered {
             Some(Pick::Window(i)) => Some(i),
             _ => None,
         };
-        let cards: Vec<(usize, Rect, Rect, f32)> = (0..self.windows.len())
-            .filter(|&i| self.windows[i].visible)
-            .map(|i| (i, self.spot(i).to_rect(), self.drawn(i), self.windows[i].focus.pos))
-            .collect();
+        let cards: Vec<(usize, Rect)> =
+            self.stacking().into_iter().filter(|&i| self.windows[i].visible).map(|i| (i, self.drawn(i))).collect();
         if let Some(i) = top_card(&cards, hovered, self.px(HOVER_KEEP), x, y) {
             return Some(Pick::Window(i));
         }
@@ -1517,9 +1511,6 @@ impl Launcher {
             if self.hovered != self.hover_seen.0 {
                 self.hover_seen = (self.hovered, now);
             }
-            if self.dismissed.is_some_and(|d| self.hovered != Some(Pick::Window(d))) {
-                self.dismissed = None;
-            }
         }
 
         // The hovered live preview grows once the cursor rests on it; the rest
@@ -1529,11 +1520,7 @@ impl Launcher {
         // same rest, and just gone when the cursor leaves.
         let rested = now.duration_since(self.hover_seen.1).as_secs_f32() >= FOCUS_DELAY;
         for (i, c) in self.windows.iter_mut().enumerate() {
-            let grow = rested
-                && c.visible
-                && c.thumb != 0
-                && self.hovered == Some(Pick::Window(i))
-                && self.dismissed != Some(i);
+            let grow = rested && c.visible && c.thumb != 0 && self.hovered == Some(Pick::Window(i));
             let to = if grow { 1.0 } else { 0.0 };
             if !c.visible {
                 c.focus = Spring::new(0.0);
@@ -1542,6 +1529,19 @@ impl Launcher {
             } else {
                 c.focus.step(to, dt, FOCUS_FREQ, FOCUS_DAMP);
                 c.focus.settle(to, 0.002);
+            }
+        }
+
+        // The stacking the hit tests read: a card back at its spot leaves the
+        // front, and the hovered card goes on top once it starts growing,
+        // as `sync_focus_thumbs` stacks their hosts.
+        let windows = &self.windows;
+        self.raised.retain(|&i| windows[i].visible && windows[i].thumb != 0 && windows[i].focus.pos > 0.0);
+        if let Some(Pick::Window(i)) = self.hovered {
+            let c = &self.windows[i];
+            if c.visible && c.thumb != 0 && c.focus.pos > 0.0 && self.raised.last() != Some(&i) {
+                self.raised.retain(|&k| k != i);
+                self.raised.push(i);
             }
         }
     }
@@ -1559,9 +1559,10 @@ impl Launcher {
     }
 
     /// Gives each grown card a thumbnail in a preview window in front of the
-    /// sphere, and takes it away once the card is back at its spot. The card
-    /// growing now goes on top, so it shows over any still shrinking. If DWM
-    /// refuses, the card grows behind the sphere instead.
+    /// sphere, and takes it away once the card is back at its spot. The hosts
+    /// are stacked as `raised` says: the last raised on top, so it shows over
+    /// any still shrinking, and the hit tests agree. If DWM refuses, the card
+    /// grows behind the sphere instead.
     fn sync_focus_thumbs(&mut self, layers: Layers) {
         for (i, c) in self.windows.iter_mut().enumerate() {
             let wanted = c.visible && c.thumb != 0 && c.focus.pos > 0.0;
@@ -1577,11 +1578,13 @@ impl Launcher {
                 }
             }
         }
-        let growing = match self.hovered {
-            Some(Pick::Window(i)) if self.windows[i].focus.pos > 0.0 && self.windows[i].thumb != 0 => i,
-            _ => return,
-        };
+        let Some(&growing) = self.raised.last() else { return };
         if self.focus_top == Some(growing) {
+            return;
+        }
+        if self.focus_top.is_none() && self.windows[growing].focus_thumb != 0 {
+            // The top one went back to its spot; the next is already on top.
+            self.focus_top = Some(growing);
             return;
         }
         let c = &mut self.windows[growing];
@@ -2285,34 +2288,39 @@ mod tests {
     }
 
     #[test]
-    fn a_neighbor_under_a_grown_card_stays_reachable() {
-        // Card 1 (spot 120..220) grew over card 0 (spot 0..100) and beyond.
-        let cards = [(0, r(0, 0, 100, 100), r(0, 0, 100, 100), 0.0), (1, r(120, 0, 220, 100), r(-50, 0, 400, 300), 1.0)];
-        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(0), "on the neighbor's own spot");
-        assert_eq!(top_card(&cards, Some(1), 6, 75, 200), Some(1), "elsewhere the grown card is on top");
-        assert_eq!(top_card(&cards, Some(1), 6, 110, 50), Some(1), "between the spots too");
+    fn a_covered_neighbor_is_reached_only_where_it_shows() {
+        // Card 1 grew over all of card 0 and is in front: front to back.
+        let cards = [(1, r(-50, 0, 400, 300)), (0, r(0, 0, 100, 100))];
+        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(1), "card 0's spot is covered");
+        // Partly covered: the part that peeks out is card 0's.
+        let cards = [(1, r(50, 0, 400, 300)), (0, r(0, 0, 100, 100))];
+        assert_eq!(top_card(&cards, Some(1), 6, 25, 50), Some(0), "where it shows");
+        assert_eq!(top_card(&cards, Some(1), 6, 75, 50), Some(1), "where it's covered");
     }
 
     #[test]
     fn shrinking_card_stays_in_front_until_it_is_back() {
-        let cards = [(0, r(0, 0, 100, 100), r(0, 0, 100, 100), 0.0), (1, r(150, 0, 300, 200), r(50, 0, 300, 200), 0.4)];
-        assert_eq!(top_card(&cards, None, 6, 110, 50), Some(1));
+        let cards = [(1, r(50, 0, 300, 200)), (0, r(0, 0, 100, 100))];
+        assert_eq!(top_card(&cards, None, 6, 75, 50), Some(1));
+        assert_eq!(top_card(&cards, Some(0), 6, 75, 50), Some(1), "even over the hovered card");
     }
 
     #[test]
-    fn hovered_card_wins_over_a_shrinking_one() {
-        let cards = [(0, r(0, 0, 50, 50), r(0, 0, 300, 300), 0.6), (1, r(350, 350, 400, 400), r(100, 100, 400, 400), 0.2)];
+    fn the_last_raised_preview_is_on_top() {
+        let cards = [(1, r(100, 100, 400, 400)), (0, r(0, 0, 300, 300))];
         assert_eq!(top_card(&cards, Some(1), 6, 150, 150), Some(1));
-        assert_eq!(top_card(&cards, None, 6, 150, 150), Some(0));
+        assert_eq!(top_card(&cards, Some(0), 6, 150, 150), Some(1));
+        assert_eq!(top_card(&cards, Some(1), 6, 50, 50), Some(0));
     }
 
     #[test]
     fn hover_is_kept_a_little_past_the_edge() {
-        let at_rest = |i, b: Rect| (i, b, b, 0.0);
-        let cards = [at_rest(0, r(0, 0, 100, 100)), at_rest(1, r(200, 0, 300, 100))];
+        let cards = [(0, r(0, 0, 100, 100)), (1, r(200, 0, 300, 100))];
         assert_eq!(top_card(&cards, Some(0), 6, 104, 50), Some(0));
         assert_eq!(top_card(&cards, None, 6, 104, 50), None);
         assert_eq!(top_card(&cards, Some(0), 6, 196, 50), None, "the margin is only for the hovered card");
+        let cards = [(1, r(103, 0, 300, 100)), (0, r(0, 0, 100, 100))];
+        assert_eq!(top_card(&cards, Some(0), 6, 104, 50), Some(1), "not over a card that shows there");
     }
 
     #[test]
@@ -2503,7 +2511,7 @@ mod tests {
             desktop_checked: now,
             zoom: zoom::Policy::default(),
             recede: 1.0,
-            dismissed: None,
+            raised: Vec::new(),
         };
         l.relayout();
         l.radius = Spring::new(l.radius_to);
@@ -3005,31 +3013,50 @@ mod tests {
         assert_eq!(grow(&l, 0), readable);
     }
 
-    /// Rest on a card: it grows and the sphere recedes. Move to the next card
-    /// while it's still growing: the hover goes there at once, the first card
-    /// turns around from where it was, and the next grows. Leave: everything
-    /// settles exactly where it started, and a still sphere isn't redrawn.
+    /// A mouse press and release at (x, y), as the backdrop sees them.
+    fn click(l: &mut Launcher, (x, y): (i32, i32)) -> Then {
+        l.press = Some(Press { start: (x, y), last: (x, y), on_sphere: false, dragging: false, samples: Vec::new() });
+        l.release(x, y)
+    }
+
+    /// Rest on a card: it grows and the sphere recedes. Move to a card that
+    /// shows while the first is still growing: the hover goes there at once,
+    /// the first turns around from where it was, the next grows and goes on
+    /// top. Leave: everything settles exactly where it started, and a still
+    /// sphere isn't redrawn.
     #[test]
     fn hover_retargets_mid_motion_and_the_sphere_returns() {
-        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let mut l = zoom_launcher((2560, 1440), 1.0, 12, &[1.6]);
         let mut t = Instant::now();
         let base_radius = l.radius.pos;
-        let (a, b) = (0, 1);
+        // Two cards where B is never covered by A, however far A grows: B's
+        // center is outside everything A passes through on the way.
+        let reach = |l: &Launcher, a: usize| {
+            let (s, g) = (l.spot(a), l.grown(a));
+            let (x0, y0) = (s.x.min(g.x), s.y.min(g.y));
+            RectF { x: x0, y: y0, w: s.right().max(g.right()) - x0, h: s.bottom().max(g.bottom()) - y0 }.inflate(4.0)
+        };
+        let n = l.windows.len();
+        let (a, b) = (0..n)
+            .flat_map(|a| (0..n).map(move |b| (a, b)))
+            .find(|&(a, b)| {
+                let (x, y) = center_of(l.spot(b));
+                a != b && !reach(&l, a).contains(x as f32, y as f32)
+            })
+            .expect("some card stays clear of another");
         let on_a = center_of(l.spot(a));
         let on_b = center_of(l.spot(b));
 
-        // Fully grown, A covers B's spot.
-        assert!(contains(&l.grown(a).to_rect(), on_b.0, on_b.1), "the layout puts B under A's preview");
-        // Rest on A, then move to B mid-growth.
         run(&mut l, &mut t, on_a, 0.16, |_| {});
         assert_eq!(l.hovered, Some(Pick::Window(a)));
+        assert_eq!(l.raised, vec![a]);
         let mid = l.windows[a].focus;
         assert!(mid.pos > 0.2 && mid.pos < 0.98 && mid.vel > 0.0, "still growing: {mid:?}");
         assert!(l.recede < 1.0 && l.recede > 1.0 - SPHERE_RECEDE - 1e-3);
         let mut last = (mid.pos, l.recede);
         let mut first = true;
         run(&mut l, &mut t, on_b, 1.0, |l| {
-            assert_eq!(l.hovered, Some(Pick::Window(b)), "B takes the hover at once, even under A");
+            assert_eq!(l.hovered, Some(Pick::Window(b)), "B shows, so it takes the hover at once");
             let pos = l.windows[a].focus.pos;
             if first {
                 // Same spring, same speed: one frame moves it a frame's worth.
@@ -3041,9 +3068,11 @@ mod tests {
         });
         assert_eq!(l.windows[a].focus.pos, 0.0, "A is back");
         assert_eq!(l.windows[b].focus.pos, 1.0, "B is grown");
+        assert_eq!(l.raised, vec![b], "B on top, A out of the front");
         assert!((l.recede - (1.0 - SPHERE_RECEDE)).abs() < 1e-6);
+        assert_eq!(click(&mut l, on_b), Then::Pick(Pick::Window(b)));
 
-        // Off B's spot onto its grown preview: still B.
+        // Off B's spot onto its grown preview, over no card: still B.
         let grown = l.grown(b);
         let spots: Vec<Rect> = (0..l.windows.len()).map(|i| l.spot(i).to_rect()).collect();
         let free = (0..40)
@@ -3052,6 +3081,7 @@ mod tests {
             .find(|&(x, y)| !spots.iter().any(|s| contains(&inflate(*s, 8, 8), x, y)))
             .expect("some of B's preview is over no card");
         run(&mut l, &mut t, free, 0.3, |l| assert_eq!(l.hovered, Some(Pick::Window(b))));
+        assert_eq!(click(&mut l, free), Then::Pick(Pick::Window(b)));
 
         // Leave for empty space: all the way back.
         let away = (2, 2);
@@ -3075,6 +3105,104 @@ mod tests {
         l.advance(0.0, away, t);
         l.render_sphere(null_mut());
         assert_eq!(l.sphere_frames, drawn, "nothing moves, nothing redraws");
+    }
+
+    /// A neighbor wholly under a grown preview can't be hovered or clicked
+    /// through it: the cursor and a click there belong to the preview. Once
+    /// the cursor leaves the preview and it shrinks, the neighbor shows and
+    /// takes both.
+    #[test]
+    fn a_covered_neighbor_neither_hovers_nor_clicks_through_a_preview() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let mut t = Instant::now();
+        let a = 0;
+        let on = center_of(l.spot(a));
+        run(&mut l, &mut t, on, 0.8, |_| {});
+        assert_eq!((l.hovered, l.windows[a].focus.pos), (Some(Pick::Window(a)), 1.0));
+        let grown = l.drawn(a);
+        let covered = (1..l.windows.len())
+            .find(|&i| {
+                let s = l.spot(i).to_rect();
+                s.left >= grown.left && s.right <= grown.right && s.top >= grown.top && s.bottom <= grown.bottom
+            })
+            .expect("A's preview covers a whole neighbor");
+        let on_covered = center_of(l.spot(covered));
+
+        run(&mut l, &mut t, on_covered, 0.5, |l| assert_eq!(l.hovered, Some(Pick::Window(a)), "the preview keeps it"));
+        assert_eq!(l.windows[covered].focus.pos, 0.0, "the hidden card never grows");
+        assert_eq!(click(&mut l, on_covered), Then::Pick(Pick::Window(a)), "a click there picks the preview");
+
+        // Leave the preview: it shrinks, and the neighbor shows again.
+        run(&mut l, &mut t, (2, 2), 0.8, |_| {});
+        assert_eq!(l.windows[a].focus.pos, 0.0);
+        assert!(l.raised.is_empty());
+        run(&mut l, &mut t, on_covered, 0.05, |l| assert_eq!(l.hovered, Some(Pick::Window(covered))));
+        assert_eq!(click(&mut l, on_covered), Then::Pick(Pick::Window(covered)));
+    }
+
+    /// Where a neighbor peeks out from under a grown preview, that part is
+    /// the neighbor's, for the hover and for a click.
+    #[test]
+    fn a_neighbor_peeking_out_from_a_preview_takes_the_cursor_there() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 12, &[1.6]);
+        let n = l.windows.len();
+        let found = (0..n).find_map(|a| {
+            l.windows.iter_mut().for_each(|c| c.focus = Spring::new(0.0));
+            l.windows[a].focus = Spring::new(1.0);
+            l.raised = vec![a];
+            l.hovered = Some(Pick::Window(a));
+            let grown = l.drawn(a);
+            (0..n).filter(|&i| i != a).find_map(|i| {
+                let s = l.spot(i);
+                let r = s.to_rect();
+                let overlaps = r.left < grown.right && r.right > grown.left && r.top < grown.bottom && r.bottom > grown.top;
+                let pts = (0..9).flat_map(|k| (0..9).map(move |j| (k, j)));
+                let mut pts = pts.map(|(k, j)| ((s.x + s.w * (k as f32 + 0.5) / 9.0) as i32, (s.y + s.h * (j as f32 + 0.5) / 9.0) as i32));
+                let inside = pts.clone().find(|&(x, y)| contains(&grown, x, y));
+                let outside = pts.find(|&(x, y)| !contains(&inflate(grown, 1, 1), x, y));
+                overlaps.then_some(()).and(inside.zip(outside)).map(|(i_in, i_out)| (a, i, i_in, i_out))
+            })
+        });
+        let (a, peek, under, out) = found.expect("some neighbor peeks out from under some preview");
+        assert_eq!(l.hit(out.0, out.1), Some(Pick::Window(peek)), "where it shows");
+        assert_eq!(click(&mut l, out), Then::Pick(Pick::Window(peek)));
+        assert_eq!(l.hit(under.0, under.1), Some(Pick::Window(a)), "where it's covered");
+        assert_eq!(click(&mut l, under), Then::Pick(Pick::Window(a)));
+    }
+
+    /// A card shrinking back stays in front of a neighbor until it has gone:
+    /// the neighbor takes the cursor where the shrinking preview no longer is.
+    #[test]
+    fn a_shrinking_preview_hands_over_as_it_uncovers() {
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        let mut t = Instant::now();
+        let a = 0;
+        let on = center_of(l.spot(a));
+        run(&mut l, &mut t, on, 0.8, |_| {});
+        let grown = l.drawn(a);
+        let covered = (1..l.windows.len())
+            .find(|&i| {
+                let s = l.spot(i).to_rect();
+                s.left >= grown.left && s.right <= grown.right && s.top >= grown.top && s.bottom <= grown.bottom
+            })
+            .expect("A's preview covers a whole neighbor");
+        let on_covered = center_of(l.spot(covered));
+        // Out of the preview, then straight back onto the neighbor while A
+        // is still shrinking: whoever shows there has it, frame by frame.
+        run(&mut l, &mut t, (2, 2), 0.05, |_| {});
+        let mut handed = false;
+        // The hover is worked out from what was shown the frame before.
+        let mut a_showed = contains(&l.drawn(a), on_covered.0, on_covered.1);
+        run(&mut l, &mut t, on_covered, 0.8, |l| {
+            if handed {
+                assert_eq!(l.hovered, Some(Pick::Window(covered)), "no flicker back");
+            }
+            handed |= l.hovered == Some(Pick::Window(covered));
+            assert_eq!(l.hovered == Some(Pick::Window(a)), a_showed, "A exactly while it covers the cursor");
+            a_showed = contains(&l.drawn(a), on_covered.0, on_covered.1);
+        });
+        assert!(handed, "the neighbor gets it once uncovered");
+        assert_eq!(l.raised.last(), Some(&covered));
     }
 
     /// The receded sphere is the one drawn and the one hit-tested, and its
@@ -3128,21 +3256,24 @@ mod tests {
         assert_eq!(l.recede, 1.0);
     }
 
-    /// Esc shrinks a grown preview and it stays small while the cursor stays;
-    /// moving on and back grows it again.
+    /// Esc clears a search first and closes when there's none, grown preview
+    /// or not.
     #[test]
-    fn esc_shrinks_a_grown_preview_until_the_hover_moves() {
+    fn esc_clears_the_search_then_closes_even_over_a_grown_preview() {
         let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
         let mut t = Instant::now();
-        let (on_a, on_b) = (center_of(l.spot(0)), center_of(l.spot(1)));
-        run(&mut l, &mut t, on_a, 0.3, |_| {});
-        assert_eq!(l.zoomed(), Some(0));
-        l.dismissed = l.zoomed(); // what Esc does
-        run(&mut l, &mut t, on_a, 1.0, |_| {});
-        assert_eq!((l.windows[0].focus.pos, l.zoomed()), (0.0, None), "shrunk, so the next Esc closes");
-        assert_eq!(l.hovered, Some(Pick::Window(0)), "still hovered, for a click");
-        run(&mut l, &mut t, on_b, 0.05, |_| {});
-        run(&mut l, &mut t, on_a, 1.0, |_| {});
-        assert_eq!(l.windows[0].focus.pos, 1.0, "grows again");
+        let on = center_of(l.spot(0));
+        run(&mut l, &mut t, on, 0.5, |_| {});
+        assert!(l.windows[0].focus.pos > 0.9);
+        assert_eq!(l.key(VK_ESCAPE as u32), Then::Cancel, "closes at once");
+
+        let mut l = zoom_launcher((2560, 1440), 1.0, 6, &[1.6]);
+        l.key(0x57); // "w"
+        assert_eq!(l.query, "w");
+        let on = center_of(l.spot(0));
+        run(&mut l, &mut t, on, 0.5, |_| {});
+        assert_eq!(l.key(VK_ESCAPE as u32), Then::Nothing);
+        assert_eq!(l.query, "", "first the search");
+        assert_eq!(l.key(VK_ESCAPE as u32), Then::Cancel, "then closes");
     }
 }
