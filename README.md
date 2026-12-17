@@ -8,10 +8,11 @@ zone.
 
 ## Using it
 
-StackFan has three built-in gestures: two clockwise loops open the fan, a
-left-right shake closes it, and three counter-clockwise loops turn the fan
-gesture off or on. Each can be switched off in Gesture Studio; their actions
-are fixed. Everything else, the launcher included, is a gesture you record.
+StackFan has four built-in gestures: two clockwise loops open the fan, a
+left-right shake closes it, three counter-clockwise loops turn the fan
+gesture off or on, and pressing left and right together, then swiping
+sideways, switches virtual desktops. Each can be switched off in Gesture
+Studio; their actions are fixed. Everything else, the launcher included, is a gesture you record.
 
 - **Open the fan:** move the mouse in two quick clockwise loops in a row (each
   about 0.9 of a turn or more, under a second, roughly 30-1600 px across, at
@@ -27,6 +28,19 @@ are fixed. Everything else, the launcher included, is a gesture you record.
   for just over half a second, so one long circling motion can't flip it
   straight back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
   ("Fan gesture"). It starts on each time StackFan starts.
+- **Switch desktops:** press the left and right buttons together (the second
+  within 50 ms of the first), then swipe sideways about 60 px (at 100%
+  scaling; further on a high-DPI monitor). Like a touchpad, the content
+  follows your hand: swipe left for the desktop on the right, right for the
+  one on the left. One switch per swipe; a mostly vertical or short motion, or
+  letting go without swiping, does nothing. While the buttons are held the
+  cursor stays put and the app under it gets nothing: no click, no menu, no
+  text selection. To tell a chord from a click, each left or right press
+  reaches its app 50 ms late (at once if the button comes up sooner, or the
+  cursor moves more than 4 px); releases aren't delayed, and double-clicks,
+  drags and right-click menus work as before. Input from other programs and
+  remote tools is never held. Switch it off in Gesture Studio for instant
+  presses. Timings are at the top of `src/chord.rs`.
 - **Pick a window:** hover to lift a card and see its title; click it.
 - **Close a window:** grab a card and flick it away (or drag it well off its
   spot and let go), or click the X badge on the hovered card's top-right
@@ -262,6 +276,7 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 | Piece | API |
 |---|---|
 | Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan or launcher is open; each built-in gesture checks its switch in `settings.txt` (`builtin.*`) |
+| Desktop swipe | `src/chord.rs` decides, as pure state: a left or right press is swallowed and held up to `CHORD_MS`; the other button in time makes a chord, otherwise the held events (with any moves of up to 4 px) are sent again with `SendInput`, in order, with their original time stamps and a marker so the hook passes them. Replays leave the hook callback first (SendInput inside it stalls the hook until Windows' timeout); the hold uses a high-resolution waitable timer. `src/chord_fixture.rs` checks clicks, double-clicks, drags, menus and swipes end to end in Windows Sandbox |
 | Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
