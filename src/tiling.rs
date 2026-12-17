@@ -154,6 +154,19 @@ pub fn seam_at(x: i32, y: i32) -> bool {
     SEAMS.lock().map(|s| s.iter().any(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)).unwrap_or(false)
 }
 
+/// Closes the overview if it's open (focus left, or a prompt needs answering).
+pub fn dismiss_view() {
+    let host = HOST_HWND.get();
+    if view_open() && !host.is_null() {
+        unsafe { PostMessageW(host, view::WM_TILING_VIEW_DISMISS, 0, 0) };
+    }
+}
+
+/// Repaints the overview if it's open (its status line changed).
+pub fn redraw_view() {
+    view::redraw_open();
+}
+
 /// From the hook thread.
 pub fn post_cmd(cmd: Cmd, lparam: isize) {
     let host = HOST.load(Ordering::SeqCst) as HWND;
@@ -1656,7 +1669,7 @@ impl Engine {
             Cmd::SeamUp => return self.seam_up(pt),
             Cmd::ViewKey => {
                 let Some(v) = self.view.as_mut() else { return };
-                match v.on_key(extra as u16) {
+                match v.on_key(extra as isize) {
                     ViewKey::Pick(h) => self.handle(Ev::ViewPick(h)),
                     ViewKey::Dismiss => self.close_view(),
                     _ => {}
@@ -1828,6 +1841,9 @@ impl Engine {
         let panels = self.panels(mon);
         self.view_panels = panels.clone();
         self.view = TilingView::open(HINST.get(), HOST_HWND.get(), panels, work, false);
+        if self.view.is_some() && !TEST.get() {
+            crate::hooks::surface_opened();
+        }
         VIEW_OPEN.store(self.view.is_some(), Ordering::SeqCst);
         log!("tiling: overview {}", if self.view.is_some() { "open" } else { "has nothing to show" });
     }
