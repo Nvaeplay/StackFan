@@ -48,6 +48,10 @@ impl Rect {
         }
     }
 
+    pub fn inflate(&self, d: i32) -> Rect {
+        Rect { left: self.left - d, top: self.top - d, right: self.right + d, bottom: self.bottom + d }
+    }
+
     pub fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect { left: self.left + dx, top: self.top + dy, right: self.right + dx, bottom: self.bottom + dy }
     }
@@ -419,11 +423,13 @@ pub fn ring_layout(
     best.map(|(h, rings, tilt)| place(h, rings, tilt))
 }
 
-/// Where a hovered card grows to so it can be read: about `want_h` tall (and
+/// The restored launcher's grow, kept so tests can measure `zoom` against it.
+/// Where a hovered card grew to so it can be read: about `want_h` tall (and
 /// at least `min_grow` times its size), pulled toward `toward` (the sphere) as
 /// far as it can go while still covering its own spot, and kept inside
 /// `bounds`. Because it always covers its spot, a cursor over the card stays
 /// over it the whole time it grows and shrinks.
+#[cfg(test)]
 pub fn focus_rect(card: RectF, want_h: f32, min_grow: f32, toward: (f32, f32), bounds: RectF) -> RectF {
     let grow = (want_h / card.h.max(1.0)).max(min_grow);
     let grow = grow.min(bounds.w / card.w.max(1.0)).min(bounds.h / card.h.max(1.0)).max(1.0);
