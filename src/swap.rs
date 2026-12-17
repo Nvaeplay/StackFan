@@ -10,17 +10,14 @@
 //! window properties. Those are swapped too, so its keyboard moves (Win+arrows)
 //! and layout re-apply carry on from the new places instead of the old ones.
 
-use std::ptr::null_mut;
-
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetPropW, IsZoomed, RemovePropW, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SetPropW, SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetPropW, RemovePropW, SetPropW,
 };
 
-use crate::geom::{Rect, overlap_ratio};
-use crate::stack::{self, MIN_OVERLAP};
+use crate::geom::overlap_ratio;
+use crate::stack::{self, MIN_OVERLAP, place_of, put};
 use crate::win::{self, wide};
 use crate::{log, osd};
 
@@ -30,12 +27,6 @@ use crate::{log, osd};
 /// RestoreOrigin belong to the window itself (its size before snapping), so
 /// they stay.
 const ZONE_PROPS: &[&str] = &["FancyZones_zones", "FancyZones_zones_max128", "FancyZones_TabSortKeyWithinZone"];
-
-#[derive(Clone, Copy)]
-struct Place {
-    frame: Rect,
-    maximized: bool,
-}
 
 /// Swaps two windows (see the module comment): the gesture went from screen
 /// point `from` to `to`. Says what happened near `to`.
@@ -102,48 +93,6 @@ fn apart(a: HWND, b: HWND) -> bool {
         (Some(fa), Some(fb)) => overlap_ratio(&fa, &fb) < MIN_OVERLAP,
         _ => false,
     }
-}
-
-fn place_of(hwnd: HWND) -> Option<Place> {
-    Some(Place { frame: win::frame_bounds(hwnd)?, maximized: unsafe { IsZoomed(hwnd) } != 0 })
-}
-
-/// Moves `hwnd` so its visible frame is `place`'s, keeping its z-order.
-/// Accounts for the window's own invisible borders. False if it can't be moved.
-fn put(hwnd: HWND, place: Place) -> bool {
-    unsafe {
-        if IsZoomed(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        // Twice at most: a window moved to a monitor with another scale
-        // resizes itself on arrival, so it's set again once there.
-        for _ in 0..2 {
-            let (Some(wr), Some(wf)) = (win::window_rect(hwnd), win::frame_bounds(hwnd)) else { return false };
-            if wf == place.frame {
-                break;
-            }
-            let (dl, dt) = (wf.left - wr.left, wf.top - wr.top);
-            let (dr, db) = (wr.right - wf.right, wr.bottom - wf.bottom);
-            let f = place.frame;
-            let ok = SetWindowPos(
-                hwnd,
-                null_mut(),
-                f.left - dl,
-                f.top - dt,
-                f.width() + dl + dr,
-                f.height() + dt + db,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-            if ok == 0 {
-                log!("swap: could not move \"{}\" (an elevated window needs StackFan to run as admin)", win::title(hwnd));
-                return false;
-            }
-        }
-        if place.maximized {
-            ShowWindow(hwnd, SW_MAXIMIZE);
-        }
-    }
-    true
 }
 
 /// Swaps FancyZones' zone properties between the two windows.

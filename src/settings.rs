@@ -1,9 +1,12 @@
-//! Gesture settings, shared by the UI and the input-hook thread, saved in
-//! `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Gesture and launcher settings, shared by the UI and the input-hook thread,
+//! saved in `%LOCALAPPDATA%\StackFan\settings.txt` as `key = value` lines.
+//! Missing keys keep their defaults, so older files still load.
 
 use std::sync::Mutex;
 
 use crate::log;
+use crate::rim::Contour;
+use crate::zoom::{DEFAULT_ZOOM, ZOOM_RANGE};
 
 /// The mouse button that starts a drawing in the recorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,19 @@ pub struct Settings {
     pub hud: bool,
     /// The built-in gestures, each on or off. Their actions are fixed.
     pub builtin: [bool; Builtin::ALL.len()],
+    /// How much bigger than the restored grow a launcher preview grows when
+    /// the cursor rests on it (`launcher.zoom`, see `zoom`). Windows can be
+    /// set apart from it one by one while the launcher is open.
+    pub zoom: f32,
+    /// The glass contour around launcher previews (`launcher.contour`).
+    pub contour: Contour,
+    /// Tiling by dragging a window onto another's edge (`tiling.enabled`).
+    pub tiling: bool,
+    /// Gap between docked windows, px (`tiling.gap`).
+    pub tiling_gap: i32,
+    /// Windows make way while a drag is paused over them, before the release
+    /// (`tiling.live`); off, only the highlight shows.
+    pub tiling_live: bool,
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -49,16 +65,20 @@ pub enum Builtin {
     CloseShake,
     /// Three counter-clockwise loops turn the fan gesture on or off.
     ToggleLoops,
+    /// Left and right pressed together, then a sideways swipe, switch
+    /// virtual desktops (see chord.rs).
+    DesktopSwipe,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 3] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops];
+    pub const ALL: [Builtin; 4] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops, Builtin::DesktopSwipe];
 
     pub fn label(self) -> &'static str {
         match self {
             Builtin::OpenLoop => "Open the fan",
             Builtin::CloseShake => "Close",
             Builtin::ToggleLoops => "Fan gesture on/off",
+            Builtin::DesktopSwipe => "Switch desktops",
         }
     }
 
@@ -67,6 +87,7 @@ impl Builtin {
             Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
             Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
             Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
+            Builtin::DesktopSwipe => "Press left and right together, then swipe sideways",
         }
     }
 
@@ -75,6 +96,7 @@ impl Builtin {
             Builtin::OpenLoop => "open-loop",
             Builtin::CloseShake => "close-shake",
             Builtin::ToggleLoops => "toggle-loops",
+            Builtin::DesktopSwipe => "desktop-swipe",
         }
     }
 
@@ -92,6 +114,7 @@ impl Settings {
 pub const TOLERANCE_RANGE: (f32, f32) = (0.6, 1.8);
 pub const PAUSE_RANGE: (u32, u32) = (80, 500);
 pub const COOLDOWN_RANGE: (u32, u32) = (0, 1500);
+pub const GAP_RANGE: (i32, i32) = (0, 40);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -103,6 +126,11 @@ impl Default for Settings {
             cooldown_ms: 400,
             hud: true,
             builtin: [true; Builtin::ALL.len()],
+            zoom: DEFAULT_ZOOM,
+            contour: Contour::Slim,
+            tiling: true,
+            tiling_gap: 6,
+            tiling_live: true,
         }
     }
 }
@@ -189,9 +217,25 @@ fn format(s: &Settings) -> String {
         s.hud
     );
     for b in Builtin::ALL {
-        out.push_str(&format!("builtin.{} = {}
-", b.id(), s.builtin_on(b)));
+        out.push_str(&format!("builtin.{} = {}\n", b.id(), s.builtin_on(b)));
     }
+    out.push_str(&format!(
+        "# Launcher: how much bigger than before a rested-on preview grows ({:.2}-{:.2});\n\
+         # the glass around previews: slim or lens. Tray menu > Launcher.\n\
+         launcher.zoom = {:.2}\nlauncher.contour = {}\n",
+        ZOOM_RANGE.0,
+        ZOOM_RANGE.1,
+        s.zoom,
+        s.contour.id()
+    ));
+    out.push_str(&format!(
+        "# Tiling: drag a window onto another's edge and pause. Tray menu > Window tiling.
+         tiling.enabled = {}
+tiling.gap = {}
+tiling.live = {}
+",
+        s.tiling, s.tiling_gap, s.tiling_live
+    ));
     out
 }
 
@@ -211,6 +255,11 @@ fn parse(text: &str) -> Settings {
                 s.cooldown_ms = v.parse().unwrap_or(s.cooldown_ms).clamp(COOLDOWN_RANGE.0, COOLDOWN_RANGE.1)
             }
             "gesture.hud" => s.hud = v != "false",
+            "launcher.zoom" => s.zoom = v.parse().unwrap_or(s.zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
+            "tiling.enabled" => s.tiling = v != "false",
+            "tiling.gap" => s.tiling_gap = v.parse().unwrap_or(s.tiling_gap).clamp(GAP_RANGE.0, GAP_RANGE.1),
+            "tiling.live" => s.tiling_live = v != "false",
+            "launcher.contour" => s.contour = Contour::ALL.into_iter().find(|c| c.id() == v).unwrap_or(s.contour),
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
                     s.builtin[b.index()] = v != "false";
@@ -234,7 +283,12 @@ mod tests {
             pause_ms: 220,
             cooldown_ms: 0,
             hud: false,
-            builtin: [true, false, true],
+            builtin: [true, false, true, false],
+            zoom: 2.0,
+            contour: Contour::Lens,
+            tiling: false,
+            tiling_gap: 12,
+            tiling_live: false,
         };
         assert_eq!(parse(&format(&s)), s);
     }
@@ -248,7 +302,16 @@ mod tests {
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\n");
-        assert_eq!((s.tolerance, s.pause_ms), (TOLERANCE_RANGE.1, PAUSE_RANGE.0));
+        let s = parse("gesture.tolerance = 9\ngesture.pause_ms = 1\nlauncher.zoom = 9\n");
+        assert_eq!((s.tolerance, s.pause_ms, s.zoom), (TOLERANCE_RANGE.1, PAUSE_RANGE.0, ZOOM_RANGE.1));
+    }
+
+    #[test]
+    fn older_files_get_the_launcher_defaults() {
+        let old = parse("gesture.trigger = middle\ngesture.hud = false\nbuiltin.open-loop = true\n");
+        assert_eq!((old.zoom, old.contour), (DEFAULT_ZOOM, Contour::Slim));
+        let text = format(&Settings::default());
+        assert!(text.contains("launcher.zoom = 1.50") && text.contains("launcher.contour = slim"), "{text}");
+        assert_eq!(parse("launcher.contour = nonsense\n").contour, Contour::Slim);
     }
 }
