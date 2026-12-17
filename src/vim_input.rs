@@ -26,7 +26,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, KillTimer, SetTimer,
+    GW_OWNER, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, KillTimer, SetTimer,
 };
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -469,18 +469,32 @@ fn prompt_showing() -> bool {
         return false;
     }
     let fg = unsafe { GetForegroundWindow() } as isize;
-    let asking = asking(h, pid, fg);
+    let asking = asking(h, fg);
     if asking {
         WATCH.set(None);
     }
     asking && any_open()
 }
 
-/// Window `h` of process `pid`, asked to close, is asking something back:
-/// it's disabled under its own modal prompt, or another window of its
-/// process (`fg`, the focused one) came up.
-fn asking(h: isize, pid: u32, fg: isize) -> bool {
-    (unsafe { IsWindowEnabled(h as HWND) } == 0) || (fg != 0 && fg != h && pid_of(fg) == pid)
+/// Window `h`, asked to close, is asking something back: it's disabled under
+/// its own modal prompt, or the focused window `fg` is one it owns (a dialog
+/// or popup of its own). Another window of the same app that happens to have
+/// the focus is not a prompt.
+fn asking(h: isize, fg: isize) -> bool {
+    if unsafe { IsWindowEnabled(h as HWND) } == 0 {
+        return true;
+    }
+    let mut w = fg as HWND;
+    for _ in 0..8 {
+        if w.is_null() {
+            break;
+        }
+        w = unsafe { GetWindow(w, GW_OWNER) };
+        if w as isize == h {
+            return true;
+        }
+    }
+    false
 }
 
 /// What's being watched for a prompt (tests).
@@ -635,7 +649,7 @@ mod tests {
     //! recorded, never started). Only the low-level hook itself isn't driven:
     //! that would take synthetic input on the real desktop.
     use super::*;
-    use crate::key_gate::{KeyGate, Route};
+    use crate::key_gate::{Decision, Opening, Router};
     use crate::window_close::{HelperRequest, Privilege, Target as CloseTarget, Why, Win32};
     use std::cell::RefCell as StdRefCell;
     use std::mem::zeroed;
@@ -684,6 +698,7 @@ mod tests {
             let hinst = GetModuleHandleW(null());
             crate::win::register_class(hinst, "StackFanVimTestCount", Some(count_proc), null_mut());
             crate::win::register_class(hinst, "StackFanVimTestPrompt", Some(prompt_proc), null_mut());
+            crate::win::register_class(hinst, "StackFanVimTestPlain", Some(DefWindowProcW), null_mut());
             f();
             pump();
             CloseDesktop(desk);
@@ -784,9 +799,10 @@ mod tests {
     /// Where the pointer was when the surface opened: on neither card.
     const OPENED_AT: (i32, i32) = (450, 600);
 
-    /// A surface as the hook and the UI thread see it.
+    /// A surface as the hook (the production `Router`) and the UI thread see it.
     struct Surf {
-        gate: KeyGate,
+        router: Router,
+        opening: Option<Opening>,
         s: Session,
         targets: Vec<Target>,
         steps: Vec<Step>,
@@ -795,19 +811,24 @@ mod tests {
 
     impl Surf {
         fn new(surface: Surface, targets: Vec<Target>) -> Surf {
-            Surf { gate: KeyGate::new(), s: Session::new(surface, OPENED_AT), targets, steps: Vec::new(), focus: true }
+            Surf { router: Router::new(), opening: None, s: Session::new(surface, OPENED_AT), targets, steps: Vec::new(), focus: true }
         }
 
         fn open(&mut self, t: u32) {
-            self.gate.open(t);
+            self.opening = Some(Opening { epoch: 1, at: t });
+        }
+
+        /// The surface is gone (it closed after losing the focus).
+        fn gone(&mut self) {
+            self.opening = None;
         }
 
         /// A key going down at `t`, routed as the hook routes it.
-        fn down(&mut self, vk: u16, t: u32) -> Route {
-            let claimed = claims(self.s.keys.surface(), vk);
-            let route = self.gate.down(vk as usize, t, claimed, false, self.focus);
-            match route {
-                Route::Take { repeat } => {
+        fn down(&mut self, vk: u16, t: u32) -> Decision {
+            let claimed = self.opening.is_some() && claims(self.s.keys.surface(), vk);
+            let d = self.router.down(vk as usize, t, self.opening, claimed, false, self.focus);
+            match d {
+                Decision::Forward { repeat } => {
                     set_test_now(t);
                     let step = self.s.key(pack(vk, repeat, false), &self.targets, |_| Ok(()));
                     if let Step::Closing(id) = step {
@@ -816,29 +837,29 @@ mod tests {
                     }
                     self.steps.push(step);
                 }
-                Route::Lost => dismiss_active(),
-                Route::Pass => {}
+                Decision::Lost { .. } => dismiss_active(),
+                Decision::Pass | Decision::Swallow => {}
             }
-            route
+            d
         }
 
         fn up(&mut self, vk: u16) {
-            self.gate.up(vk as usize);
+            self.router.up(vk as usize);
         }
 
-        fn tap(&mut self, vk: u16, t: u32) -> Route {
-            let r = self.down(vk, t);
+        fn tap(&mut self, vk: u16, t: u32) -> Decision {
+            let d = self.down(vk, t);
             self.up(vk);
-            r
+            d
         }
 
-        fn type_text(&mut self, text: &str, mut t: u32, gap: u32) -> (Vec<Route>, u32) {
-            let mut routes = Vec::new();
+        fn type_text(&mut self, text: &str, mut t: u32, gap: u32) -> (Vec<Decision>, u32) {
+            let mut out = Vec::new();
             for c in text.chars() {
-                routes.push(self.tap(c.to_ascii_uppercase() as u16, t));
+                out.push(self.tap(c.to_ascii_uppercase() as u16, t));
                 t += gap;
             }
-            (routes, t)
+            (out, t)
         }
 
         fn point(&mut self, p: (i32, i32), over: Option<isize>) {
@@ -862,12 +883,12 @@ mod tests {
             let mut f = Surf::new(Surface::Fan, two(a, b));
             // "e" goes to the app, the gesture opens the fan, and the rest follows.
             let (r, t) = f.type_text("e", 10_000, 110);
-            assert_eq!(r, vec![Route::Pass]);
+            assert_eq!(r, vec![Decision::Pass]);
             f.open(t);
             // Even with a window pointed at, typing isn't a command.
             f.point((100, 100), Some(a));
             let (r, _) = f.type_text("xplorer", t, 110);
-            assert!(r.iter().all(|r| *r == Route::Pass), "every key reached the app: {r:?}");
+            assert!(r.iter().all(|r| *r == Decision::Pass), "every key reached the app: {r:?}");
             assert!(f.steps.is_empty());
             assert_eq!((closes(a), closes(b)), (0, 0));
         });
@@ -882,7 +903,7 @@ mod tests {
             l.open(0);
             l.point((100, 100), Some(a));
             let (r, _) = l.type_text("explorer", 5_000, 120);
-            assert!(r.iter().all(|r| matches!(r, Route::Take { .. })), "the launcher's search took them");
+            assert!(r.iter().all(|r| matches!(r, Decision::Forward { .. })), "the launcher's search took them");
             assert_eq!(l.s.keys.mode(), Mode::Search);
             assert_eq!(l.s.keys.query(), "explorer");
             assert!(l.steps.iter().all(|s| *s == Step::Search));
@@ -902,14 +923,14 @@ mod tests {
             let mut f = Surf::new(Surface::Fan, two(a, b));
             f.open(0);
             f.point((100, 100), Some(a));
-            assert_eq!(f.down(X, 2_000), Route::Take { repeat: false });
+            assert_eq!(f.down(X, 2_000), Decision::Forward { repeat: false });
             assert_eq!(f.steps.last(), Some(&Step::Closing(a)));
             // Autorepeat while the pointer crosses onto B: nothing more.
             for (k, t) in (2_500..4_000).step_by(33).enumerate() {
                 if k == 10 {
                     f.point((700, 100), Some(b));
                 }
-                assert_eq!(f.down(X, t), Route::Take { repeat: true });
+                assert_eq!(f.down(X, t), Decision::Forward { repeat: true });
             }
             f.up(X);
             assert_eq!((closes(a), closes(b)), (1, 0), "one WM_CLOSE, to A only");
@@ -976,9 +997,11 @@ mod tests {
             assert!(says_again());
             // Another program takes the focus before the second x.
             f.focus = false;
-            assert_eq!(f.tap(X, 2_200), Route::Lost, "the second x goes to that program");
+            assert_eq!(f.tap(X, 2_200), Decision::Lost { swallow: true }, "the second x goes nowhere");
             assert!(!says_again(), "the first x is forgotten");
-            assert_eq!(f.tap(X, 2_300), Route::Pass);
+            assert_eq!(f.tap(X, 2_250), Decision::Swallow, "nor does a third, while the fan is still closing");
+            f.gone();
+            assert_eq!(f.tap(X, 2_300), Decision::Pass, "once it's gone, x types into that program");
             assert!(launched.borrow().is_empty());
             assert_eq!(closes(a), 0);
         });
@@ -1086,10 +1109,72 @@ mod tests {
             f.point((100, 100), Some(a));
             f.tap(X, 1_000);
             assert_eq!(watched(), Some(a));
-            assert!(!asking(a, pid_of(a), 0), "not yet: the app hasn't handled WM_CLOSE");
+            assert!(!asking(a, 0), "not yet: the app hasn't handled WM_CLOSE");
             assert_eq!(closes(a), 1);
-            assert!(asking(a, pid_of(a), 0), "its prompt is up: the surface steps aside");
+            assert!(asking(a, 0), "its prompt is up: the surface steps aside");
             unsafe { DestroyWindow(a as HWND) };
+        });
+    }
+
+    #[test]
+    fn closing_the_focused_window_leaves_the_next_command_to_the_surface() {
+        on_hidden_desktop("refocus", || {
+            // A had the focus when the fan opened; C is behind it.
+            let (a, c) = (window("StackFanVimTestPlain", "A"), window("StackFanVimTestCount", "C"));
+            closer(&[]);
+            let mut f = Surf::new(Surface::Fan, two(a, c));
+            f.open(0);
+            f.point((100, 100), Some(a));
+            f.tap(X, 1_000);
+            pump();
+            assert!(unsafe { IsWindow(a as HWND) } == 0, "A accepted the close");
+            // Windows focuses C: the hook classifies that as A going away, not a switch.
+            let alive = unsafe { IsWindow(a as HWND) } != 0;
+            f.focus = !matches!(crate::key_gate::focus(c, a, false, alive), crate::key_gate::Focus::Other);
+            assert!(f.focus);
+            // So l and Enter are the fan's: nothing reaches C.
+            assert_eq!(f.tap(0x4C, 1_400), Decision::Forward { repeat: false });
+            assert_eq!(f.s.keys.selected(), Some(c));
+            assert_eq!(f.tap(0x0D, 1_500), Decision::Forward { repeat: false });
+            assert_eq!(f.steps.last(), Some(&Step::Activate(c)));
+            assert_eq!(closes(c), 0);
+            unsafe { DestroyWindow(c as HWND) };
+        });
+    }
+
+    #[test]
+    fn a_focused_sibling_window_is_not_a_prompt_but_an_owned_dialog_is() {
+        on_hidden_desktop("prompt-vs-sibling", || {
+            let a = window("StackFanVimTestCount", "Background doc");
+            // Another window of the same app, already focused: not a prompt.
+            let sibling = window("StackFanVimTestCount", "Other doc");
+            assert!(!asking(a, sibling), "same process, not owned by the closing window");
+            assert!(!asking(a, 0));
+            // A dialog the closing window owns ("Save changes?") is.
+            let dialog = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide("StackFanVimTestCount").as_ptr(),
+                    wide("Save changes?").as_ptr(),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    150,
+                    150,
+                    200,
+                    100,
+                    a as HWND,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            } as isize;
+            assert!(dialog != 0);
+            assert!(asking(a, dialog));
+            // As is the closing window disabled under its prompt, whatever has the focus.
+            unsafe { EnableWindow(a as HWND, 0) };
+            assert!(asking(a, sibling));
+            for h in [dialog, sibling, a] {
+                unsafe { DestroyWindow(h as HWND) };
+            }
         });
     }
 

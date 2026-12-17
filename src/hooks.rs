@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
-use crate::key_gate::{KeyGate, Route};
+use crate::key_gate::{Decision, Focus, Opening, Router};
 use crate::vim_keys::Surface;
 use crate::{
     WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN,
@@ -118,8 +118,6 @@ thread_local! {
         RefCell::new(LoopCounter::new(OPEN_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, 0));
     static TOGGLE_LOOPS: RefCell<LoopCounter> =
         RefCell::new(LoopCounter::new(TOGGLE_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, TOGGLE_COOLDOWN_MS));
-    /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
-    static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     /// Cuts ordinary movement into strokes, matched against recorded gestures.
     /// No button is involved: a quick stroke that stops is a candidate.
     static STROKES: RefCell<Segmenter> = RefCell::new(Segmenter::new(SegmentConfig::default()));
@@ -136,9 +134,9 @@ thread_local! {
     static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
     /// A press on a seam between docked windows, over the desktop.
     static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
-    /// Which keys are the open surface's (see key_gate), and for which opening.
-    static GATE: RefCell<KeyGate> = const { RefCell::new(KeyGate::new()) };
-    static GATE_EPOCH: Cell<usize> = const { Cell::new(0) };
+    /// Which keys are the open surface's, and which StackFan owns until
+    /// they're released (see key_gate).
+    static ROUTER: RefCell<Router> = const { RefCell::new(Router::new()) };
 }
 
 pub fn start(control: HWND) {
@@ -201,16 +199,26 @@ fn active_surface() -> Option<Surface> {
     }
 }
 
-/// The focused window is the one focused when the surface opened, or StackFan's own.
+/// The focus is still where the surface opened, or StackFan's own; or that
+/// window went away (closed with `x`) and Windows focused the next one,
+/// which is then where the focus counts as being.
 fn focus_ours() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
     let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() || fg as usize == SURFACE_FOREGROUND.load(Ordering::SeqCst) {
-        return true;
-    }
+    let recorded = SURFACE_FOREGROUND.load(Ordering::SeqCst) as HWND;
     let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-    pid == std::process::id()
+    if !fg.is_null() {
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    }
+    let alive = !recorded.is_null() && unsafe { IsWindow(recorded) } != 0;
+    match crate::key_gate::focus(fg as isize, recorded as isize, pid == std::process::id(), alive) {
+        Focus::Ours => true,
+        Focus::Reanchor => {
+            SURFACE_FOREGROUND.store(fg as usize, Ordering::SeqCst);
+            true
+        }
+        Focus::Other => false,
+    }
 }
 
 /// The fan or the launcher is showing.
@@ -604,10 +612,7 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let vk = info.vkCode as usize & 0xFF;
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if !down {
-            GATE.with_borrow_mut(|g| g.up(vk));
-        }
-        if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
+        if !down && ROUTER.with_borrow_mut(|r| r.up(vk)) {
             return 1;
         }
         if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
@@ -731,48 +736,40 @@ fn tiling_key(vk: u16) -> bool {
     true
 }
 
-/// A key StackFan took for itself: its key-up is swallowed too, and it
-/// doesn't count as typing into an app.
+/// A key StackFan took for itself: its autorepeat and key-up are swallowed
+/// too, and it doesn't count as typing into an app.
 fn take(vk: usize) {
-    SWALLOWED.with_borrow_mut(|s| s[vk] = true);
-    GATE.with_borrow_mut(|g| g.taken(vk));
+    ROUTER.with_borrow_mut(|r| r.taken(vk));
 }
 
-/// Hands a key to the open surface if it's the surface's (see key_gate).
-/// True when taken.
+/// Hands a key to the open surface if it's the surface's, and keeps keys
+/// StackFan took until they're released (see key_gate). True when swallowed.
 fn surface_key(vk: usize, time: u32) -> bool {
     let surface = active_surface();
-    let route = GATE.with_borrow_mut(|g| {
-        let epoch = SURFACE_EPOCH.load(Ordering::SeqCst);
-        match surface {
-            Some(_) if GATE_EPOCH.replace(epoch) != epoch || !g.is_open() => {
-                g.close();
-                g.open(SURFACE_OPENED_AT.load(Ordering::SeqCst) as u32);
-            }
-            None if g.is_open() => g.close(),
-            _ => {}
-        }
-        let claimed = surface.is_some_and(|s| vim_input::claims(s, vk as u16)) && !modifier_down();
-        let focus = surface.is_none() || focus_ours();
-        g.down(vk, time, claimed, is_modifier(vk as u16), focus)
+    let opening = surface.map(|_| Opening {
+        epoch: SURFACE_EPOCH.load(Ordering::SeqCst),
+        at: SURFACE_OPENED_AT.load(Ordering::SeqCst) as u32,
     });
-    match (route, surface) {
-        (Route::Take { repeat }, Some(s)) => {
+    let claimed = surface.is_some_and(|s| vim_input::claims(s, vk as u16)) && !modifier_down();
+    let focus = surface.is_none() || focus_ours();
+    let decision = ROUTER.with_borrow_mut(|r| r.down(vk, time, opening, claimed, is_modifier(vk as u16), focus));
+    match (decision, surface) {
+        (Decision::Forward { repeat }, Some(s)) => {
             let shift = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } as u16 & 0x8000 != 0;
             let packed = vim_input::pack(vk as u16, repeat, shift);
             match s {
                 Surface::Overview => crate::tiling::post_cmd(crate::tiling::Cmd::ViewKey, packed),
                 _ => post(WM_APP_VIM_KEY, s as usize, packed),
             }
-            SWALLOWED.with_borrow_mut(|sw| sw[vk] = true);
             true
         }
-        (Route::Lost, Some(_)) => {
+        (Decision::Lost { swallow }, _) => {
             log!("focus left the open surface: closing it");
             post(WM_APP_VIM_LOST, 0, 0);
-            false
+            swallow
         }
-        _ => false,
+        (Decision::Swallow | Decision::Forward { .. }, _) => true,
+        (Decision::Pass, _) => false,
     }
 }
 

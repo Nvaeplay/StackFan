@@ -228,11 +228,17 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     until released, and if you were typing just before it opened (a key less
     than 0.5 s earlier), keys keep going to the app until you pause. Holding
     `x` closes at most one window; a second `x` within 0.65 s of a close never
-    closes the next card. If another program takes the focus, keys go back to
-    it and the surface closes. Any other key, a selection change, or leaving
+    closes the next card. If you switch to another program while a surface is
+    up, the surface closes; until it's gone, its keys (letters, Enter, arrows)
+    go nowhere rather than into that program, while shortcuts and other keys
+    go through. If `x` closed the window that had the focus and Windows
+    focuses the next one, the surface keeps its keys. A key StackFan took
+    stays StackFan's until released: holding Enter or `x` never repeats into
+    the window that comes up. Any other key, a selection change, or leaving
     the surface forgets a first `x`.
   - **Save prompts:** a window asked to close may ask "Save changes?". If it does
-    within 4 s, the surface closes so the prompt can be answered.
+    within 4 s (it's disabled under a modal prompt, or a window it owns takes
+    the focus), the surface closes so the prompt can be answered.
   - Design notes: `x` and `f`/`hjkl`/`?`/`Esc` follow Vimium's meanings (close
     tab, link hints, scrolling directions, help, leave a mode); counts (`3x`)
     are left out on purpose, so a close can't be repeated. Hints use prefix-free
