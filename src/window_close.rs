@@ -14,7 +14,11 @@
 //! visible top-level app window on this desktop and session, not StackFan's,
 //! not the shell's and not a system service's, and it is still the very
 //! window (same handle, process, thread and process start time) the first
-//! press saw. The elevated helper checks all of it again after consent.
+//! press saw. It must be shown on the current virtual desktop (minimized
+//! and pinned-to-all-desktops windows count): a window on another virtual
+//! desktop, or cloaked in any other way, or whose cloaking Windows can't
+//! report, is refused. These checks run at every press, once more just
+//! before the WM_CLOSE is posted, and in the elevated helper after consent.
 //!
 //! The state machine is generic over `Platform` so tests drive it with a
 //! synthetic privilege layer and a simulated clock; `Win32` is the real one.
@@ -28,6 +32,8 @@ use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
+#[cfg(test)]
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsWellKnownSid, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser, WinLocalServiceSid, WinLocalSystemSid,
@@ -245,6 +251,7 @@ pub trait Platform {
     fn inspect(&self, hwnd: isize) -> Result<Target, Why>;
     fn self_elevated(&self) -> bool;
     /// One WM_CLOSE, posted (never sent: a hung app can't stall StackFan).
+    /// May refuse (false) if the window is no longer shown on this desktop.
     fn post_close(&self, hwnd: isize) -> bool;
     /// Starts the elevated helper without waiting; its result comes back
     /// later through `Closer::helper_done` with this ticket.
@@ -448,6 +455,13 @@ impl<P: Platform> Closer<P> {
 
     fn post(&mut self, target: Target, now: u32) -> Outcome {
         self.state = State::Guard { until: now.wrapping_add(DOUBLE_MS) };
+        // Last look right before dispatch: still the same window, still
+        // shown on this virtual desktop.
+        match self.platform.inspect(target.id.hwnd) {
+            Ok(t) if t.id == target.id => {}
+            Ok(_) | Err(Why::Gone) => return Outcome::Rejected(Why::Stale),
+            Err(why) => return Outcome::Rejected(why),
+        }
         if self.platform.post_close(target.id.hwnd) {
             Outcome::Closing { hwnd: target.id.hwnd, title: target.title }
         } else {
@@ -501,6 +515,7 @@ pub fn helper_run<P: Platform>(p: &P, mut req: HelperRequest) -> i32 {
     if target.id != req.id {
         return code::STALE;
     }
+    // Only ever the one window named on the command line.
     if p.post_close(req.id.hwnd) { code::OK } else { code::POST_FAILED }
 }
 
@@ -521,7 +536,11 @@ const INTEGRITY_HIGH: u32 = 0x3000;
 const INTEGRITY_SYSTEM: u32 = 0x4000;
 
 impl Win32 {
+    /// Call on the thread that will use it (StackFan's UI thread, or the
+    /// helper's only thread): it makes sure COM is initialized there for
+    /// the virtual desktop manager.
     fn new(notify: HWND, notify_msg: u32) -> Win32 {
+        crate::shell::init();
         let own_pid = unsafe { GetCurrentProcessId() };
         let mut own_session = u32::MAX;
         unsafe { ProcessIdToSessionId(own_pid, &mut own_session) };
@@ -552,6 +571,30 @@ impl Win32 {
         unsafe { EnumWindows(Some(find), &mut want as *mut (HWND, bool) as LPARAM) };
         want.1
     }
+}
+
+/// Shown on the current virtual desktop: DWM must say the window isn't
+/// cloaked (windows on other virtual desktops are cloaked by the shell), and
+/// the virtual desktop manager must not place it on another desktop. When
+/// DWM can't answer, it's refused; when only the manager can't (Explorer
+/// restarting, no shell), DWM's answer stands. Minimized windows and those
+/// pinned to all desktops are uncloaked and pass. Uses COM on this thread.
+fn shown_here(hwnd: HWND) -> Result<(), Why> {
+    let mut cloaked = 0u32;
+    let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as _, (&mut cloaked as *mut u32).cast(), 4) };
+    if hr != 0 {
+        return Err(Why::Hidden);
+    }
+    if cloaked & DWM_CLOAKED_SHELL != 0 {
+        return Err(Why::OtherDesktop);
+    }
+    if cloaked != 0 {
+        return Err(Why::Hidden);
+    }
+    if crate::desktop::on_current(hwnd) == Some(false) {
+        return Err(Why::OtherDesktop);
+    }
+    Ok(())
 }
 
 struct TokenFacts {
@@ -618,13 +661,7 @@ impl Platform for Win32 {
             if IsWindowVisible(hwnd) == 0 {
                 return Err(Why::Hidden);
             }
-            // Windows on other virtual desktops are cloaked by the shell and
-            // still count; any other cloaking means not really shown.
-            let mut cloaked = 0u32;
-            let hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as _, (&mut cloaked as *mut u32).cast(), 4);
-            if hr == 0 && cloaked & !DWM_CLOAKED_SHELL != 0 {
-                return Err(Why::Hidden);
-            }
+            shown_here(hwnd)?;
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if ex & WS_EX_NOACTIVATE != 0
                 || (ex & WS_EX_APPWINDOW == 0 && (ex & WS_EX_TOOLWINDOW != 0 || !GetWindow(hwnd, GW_OWNER).is_null()))
@@ -682,6 +719,11 @@ impl Platform for Win32 {
     }
 
     fn post_close(&self, hwnd: isize) -> bool {
+        // Closest possible to the post: a window moved to another virtual
+        // desktop (or cloaked) since `inspect` gets nothing.
+        if shown_here(hwnd as HWND).is_err() {
+            return false;
+        }
         unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) != 0 }
     }
 
@@ -754,6 +796,14 @@ mod tests {
         launches: Rc<RefCell<Vec<(u32, HelperRequest)>>>,
         launch_ok: bool,
         clock_ft: u64,
+        /// How many times `inspect` has been asked.
+        inspects: std::cell::Cell<u32>,
+        /// (n, hwnd, state): from the n-th inspect on (1-based), `hwnd` is in
+        /// `state`, e.g. moved to another virtual desktop mid-way.
+        script: RefCell<Vec<(u32, isize, Result<Target, Why>)>>,
+        /// The last-instant check inside `post_close` refuses (the window
+        /// moved after the final `inspect`).
+        refuse_post: std::cell::Cell<bool>,
     }
 
     impl Fake {
@@ -773,16 +823,29 @@ mod tests {
         fn set(&self, hwnd: isize, r: Result<Target, Why>) {
             self.windows.borrow_mut().insert(hwnd, r);
         }
+        /// `hwnd` changes to `r` at the `n`-th inspect from now.
+        fn at_inspect(&self, n: u32, hwnd: isize, r: Result<Target, Why>) {
+            self.script.borrow_mut().push((self.inspects.get() + n, hwnd, r));
+        }
     }
 
     impl Platform for Fake {
         fn inspect(&self, hwnd: isize) -> Result<Target, Why> {
+            let n = self.inspects.get() + 1;
+            self.inspects.set(n);
+            let due: Vec<_> = self.script.borrow().iter().filter(|(at, ..)| *at == n).cloned().collect();
+            for (_, h, r) in due {
+                self.windows.borrow_mut().insert(h, r);
+            }
             self.windows.borrow().get(&hwnd).cloned().unwrap_or(Err(Why::Gone))
         }
         fn self_elevated(&self) -> bool {
             self.elevated
         }
         fn post_close(&self, hwnd: isize) -> bool {
+            if self.refuse_post.get() {
+                return false;
+            }
             self.posts.borrow_mut().push(hwnd);
             true
         }
@@ -1065,7 +1128,105 @@ mod tests {
         assert!(matches!(c.close_key(N2, t0.wrapping_add(DOUBLE_MS + 1)), Outcome::Closing { .. }));
     }
 
+    // ------------------------------------------------ virtual desktops and cloaking
+
+    #[test]
+    fn a_window_on_another_virtual_desktop_is_refused() {
+        let mut c = machine();
+        c.platform.set(N, Err(Why::OtherDesktop));
+        c.platform.set(E, Err(Why::OtherDesktop));
+        let out = c.close_key(N, 1000);
+        assert_eq!(out, Outcome::Rejected(Why::OtherDesktop));
+        assert_eq!(out.status().unwrap(), "That window is on another desktop");
+        assert_eq!(c.close_key(E, 2000), Outcome::Rejected(Why::OtherDesktop));
+        assert!(posts(&c).is_empty() && launches(&c) == 0 && !c.busy());
+    }
+
+    #[test]
+    fn moving_to_another_desktop_between_taps_closes_nothing() {
+        for why in [Why::OtherDesktop, Why::Hidden] {
+            let mut c = machine();
+            assert!(matches!(c.close_key(E, 1000), Outcome::Armed { .. }));
+            c.platform.set(E, Err(why));
+            assert_eq!(c.close_key(E, 1200), Outcome::Rejected(why));
+            assert!(posts(&c).is_empty() && launches(&c) == 0);
+            assert_eq!(c.close_key(E, 1300), Outcome::Ignored(Why::Cooldown));
+        }
+    }
+
+    #[test]
+    fn moving_away_just_before_dispatch_closes_nothing() {
+        // Normal window: shown at the tap, on another desktop by the final
+        // check right before the post.
+        let mut c = machine();
+        c.platform.at_inspect(2, N, Err(Why::OtherDesktop));
+        assert_eq!(c.close_key(N, 1000), Outcome::Rejected(Why::OtherDesktop));
+        assert!(posts(&c).is_empty());
+        assert_eq!(c.close_key(N2, 1100), Outcome::Ignored(Why::Cooldown), "still guards the next card");
+
+        // Elevated StackFan, elevated window: moved between the second tap's
+        // check and the post.
+        let mut c = machine();
+        c.platform.elevated = true;
+        c.close_key(E, 1000);
+        c.platform.at_inspect(2, E, Err(Why::OtherDesktop));
+        assert_eq!(c.close_key(E, 1200), Outcome::Rejected(Why::OtherDesktop));
+        assert!(posts(&c).is_empty());
+
+        // Replaced by another window under the same handle at that instant.
+        let mut c = machine();
+        let mut other = c.platform.inspect(N).unwrap();
+        other.id.created += 1;
+        c.platform.at_inspect(2, N, Ok(other));
+        assert_eq!(c.close_key(N, 1000), Outcome::Rejected(Why::Stale));
+        assert!(posts(&c).is_empty());
+
+        // Moved after the final inspect: the platform's own last-instant
+        // check refuses the post.
+        let mut c = machine();
+        c.platform.refuse_post.set(true);
+        assert!(matches!(c.close_key(N, 1000), Outcome::Failed { why: Failure::PostFailed, .. }));
+        assert!(posts(&c).is_empty());
+    }
+
     // ------------------------------------------------ the helper, after a simulated UAC answer
+
+    #[test]
+    fn helper_refuses_a_window_moved_to_another_desktop_during_the_prompt() {
+        let f = Fake::new();
+        f.add(E, Privilege::Elevated);
+        let req = request_for(&f, E);
+        f.set(E, Err(Why::OtherDesktop));
+        assert_eq!(helper_run(&f, req), code::INELIGIBLE);
+        f.set(E, Err(Why::Hidden));
+        assert_eq!(helper_run(&f, req), code::INELIGIBLE);
+        // Moved after the helper's check, before its post.
+        f.add(E, Privilege::Elevated);
+        f.refuse_post.set(true);
+        assert_eq!(helper_run(&f, req), code::POST_FAILED);
+        assert!(f.posts.borrow().is_empty());
+    }
+
+    #[test]
+    fn helper_never_acts_on_any_other_window() {
+        let f = Fake::new();
+        f.add(E, Privilege::Elevated);
+        f.add(E2, Privilege::Elevated);
+        f.add(N, Privilege::Normal);
+        // Another window of the very same process.
+        let mut sibling = f.inspect(E).unwrap();
+        sibling.id.hwnd = 22;
+        f.set(22, Ok(sibling));
+        let req = request_for(&f, E);
+        // E's process identity under another window's handle matches nothing.
+        for h in [E2, N, 99] {
+            let wrong = HelperRequest { id: Identity { hwnd: h, ..req.id }, ..req };
+            assert_eq!(helper_run(&f, wrong), code::STALE, "hwnd {h}");
+        }
+        assert!(f.posts.borrow().is_empty());
+        assert_eq!(helper_run(&f, req), code::OK);
+        assert_eq!(*f.posts.borrow(), vec![E], "exactly the named window, once; not its sibling 22");
+    }
 
     fn request_for(f: &Fake, hwnd: isize) -> HelperRequest {
         let mut id = f.inspect(hwnd).unwrap().id;
@@ -1321,6 +1482,51 @@ mod tests {
                 unsafe { DestroyWindow(h as HWND) };
                 // Closed while the prompt was up.
                 assert_eq!(helper_run(&p, HelperRequest { id, deadline }), code::STALE);
+            });
+        }
+
+        fn cloak(h: isize, on: bool) -> bool {
+            let v: BOOL = on as BOOL;
+            unsafe { DwmSetWindowAttribute(h as HWND, DWMWA_CLOAK as _, (&v as *const BOOL).cast(), 4) == 0 }
+        }
+
+        #[test]
+        fn cloaked_window_gets_no_close_at_any_step() {
+            on_hidden_desktop("cloak", || {
+                VETOED.store(0, Ordering::SeqCst);
+                let h = window("StackFanCloseTestVeto", "Cloaked doc", 0, null_mut());
+                let p = Win32::for_tests(null_mut(), 0);
+                let id = p.inspect(h).expect("eligible while shown").id;
+                assert!(cloak(h, true), "DWM cloaks a window of this process");
+                assert_eq!(p.inspect(h).unwrap_err(), Why::Hidden, "visible style, but cloaked");
+                assert!(!p.post_close(h), "the last-instant check refuses too");
+                let mut c = Closer::with_platform(Win32::for_tests(null_mut(), 0));
+                assert_eq!(c.close_key(h, 1000), Outcome::Rejected(Why::Hidden));
+                // Cloaked while the UAC prompt was up: the helper refuses.
+                let deadline = p.now_filetime() + HELPER_DEADLINE_MS as u64 * 10_000;
+                assert_eq!(helper_run(&p, HelperRequest { id, deadline }), code::INELIGIBLE);
+                pump();
+                assert_eq!(VETOED.load(Ordering::SeqCst), 0, "no WM_CLOSE reached it");
+                // Shown again: closable again.
+                assert!(cloak(h, false));
+                assert!(matches!(c.close_key(h, 5000), Outcome::Closing { .. }));
+                pump();
+                assert_eq!(VETOED.load(Ordering::SeqCst), 1);
+                unsafe { DestroyWindow(h as HWND) };
+            });
+        }
+
+        #[test]
+        fn minimized_window_is_eligible() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWMINNOACTIVE, ShowWindow};
+            on_hidden_desktop("min", || {
+                let h = window("StackFanCloseTestPlain", "Minimized", 0, null_mut());
+                unsafe { ShowWindow(h as HWND, SW_SHOWMINNOACTIVE) };
+                assert!(unsafe { IsIconic(h as HWND) } != 0);
+                let mut c = Closer::with_platform(Win32::for_tests(null_mut(), 0));
+                assert!(matches!(c.close_key(h, 1000), Outcome::Closing { .. }));
+                pump();
+                assert!(!alive(h));
             });
         }
 
