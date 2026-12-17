@@ -65,16 +65,20 @@ pub enum Builtin {
     CloseShake,
     /// Three counter-clockwise loops turn the fan gesture on or off.
     ToggleLoops,
+    /// Left and right pressed together, then a sideways swipe, switch
+    /// virtual desktops (see chord.rs).
+    DesktopSwipe,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 3] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops];
+    pub const ALL: [Builtin; 4] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops, Builtin::DesktopSwipe];
 
     pub fn label(self) -> &'static str {
         match self {
             Builtin::OpenLoop => "Open the fan",
             Builtin::CloseShake => "Close",
             Builtin::ToggleLoops => "Fan gesture on/off",
+            Builtin::DesktopSwipe => "Switch desktops",
         }
     }
 
@@ -83,6 +87,7 @@ impl Builtin {
             Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
             Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
             Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
+            Builtin::DesktopSwipe => "Press left and right together, then swipe sideways",
         }
     }
 
@@ -91,6 +96,7 @@ impl Builtin {
             Builtin::OpenLoop => "open-loop",
             Builtin::CloseShake => "close-shake",
             Builtin::ToggleLoops => "toggle-loops",
+            Builtin::DesktopSwipe => "desktop-swipe",
         }
     }
 
@@ -277,7 +283,7 @@ mod tests {
             pause_ms: 220,
             cooldown_ms: 0,
             hud: false,
-            builtin: [true, false, true],
+            builtin: [true, false, true, false],
             zoom: 2.0,
             contour: Contour::Lens,
             tiling: false,

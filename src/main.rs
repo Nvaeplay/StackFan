@@ -16,6 +16,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chord;
+#[cfg(test)]
+mod chord_fixture;
 mod corner;
 mod desktop;
 mod fan;
@@ -91,6 +94,9 @@ pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
 pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
+/// Posted by the hook thread: left and right pressed together and swiped;
+/// switch to the desktop on the side in wparam (a chord::Side).
+pub const WM_APP_SWITCH_DESKTOP: u32 = WM_APP + 13;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
@@ -295,6 +301,12 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => quicknote::open(),
         WM_APP_TOGGLE_FAN => toggle_fan_gesture(hwnd, wparam as isize as i32, lparam as i32),
+        WM_APP_SWITCH_DESKTOP => {
+            // The keys of the Previous desktop and Next desktop actions.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+            let vk = if wparam == chord::Side::Left as usize { VK_LEFT } else { VK_RIGHT };
+            gestures::send_combo(vk, gestures::MOD_CTRL | gestures::MOD_WIN);
+        }
         WM_DESTROY => {
             tray::remove(hwnd);
             unsafe { PostQuitMessage(0) };

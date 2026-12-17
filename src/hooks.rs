@@ -5,31 +5,42 @@
 //! that respond too slowly.
 
 use std::cell::{Cell, RefCell};
-use std::mem::zeroed;
+use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThreadId, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_TAB,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_ADD,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WHEEL_DELTA, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
-    XBUTTON2,
+    CallNextHookEx, DispatchMessageW, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLMHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WHEEL_DELTA, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
+use crate::chord::{self, Button, Chord, Kind, Verdict};
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
 use crate::{
     WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY,
-    WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN, corner, log,
+    WM_APP_RECORD_STROKE, WM_APP_SWITCH_DESKTOP, WM_APP_TOGGLE_FAN, corner, log,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -129,13 +140,35 @@ thread_local! {
     static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
     /// A press on a seam between docked windows, over the desktop.
     static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
+    /// Left and right pressed together, then a swipe (see chord.rs).
+    static CHORD: RefCell<Chord> = RefCell::new(Chord::new());
+    /// Held events waiting to be sent again, and any that arrive behind them.
+    static REPLAY: RefCell<Vec<chord::Event>> = const { RefCell::new(Vec::new()) };
+    /// When the replay thread was handed the last batch (clock_ms), until it's sent.
+    static IN_FLIGHT: Cell<Option<u32>> = const { Cell::new(None) };
+    static CLOCK: std::time::Instant = std::time::Instant::now();
+    /// The high-resolution timer for held presses (null if Windows has none).
+    static HOLD_TIMER: Cell<HANDLE> = const { Cell::new(null_mut()) };
 }
+
+/// Posted to the hook thread by the replay thread: the batch it was handed is sent.
+const WM_CHORD_SENT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x40;
+/// A batch still not sent after this long (ms) is given up on, so a lost
+/// message can't leave the mouse swallowed.
+const IN_FLIGHT_LIMIT_MS: u32 = 500;
+/// Batches of held events for the replay thread.
+static REPLAYER: Mutex<Option<std::sync::mpsc::Sender<Vec<chord::Event>>>> = Mutex::new(None);
+
+/// `dwExtraInfo` on the presses and moves StackFan sends again after holding
+/// them for a chord, so the hook lets them through ("SFCH").
+const REPLAYED: usize = 0x5346_4348;
 
 pub fn start(control: HWND) {
     CONTROL.store(control as usize, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("input-hooks".into())
         .spawn(|| unsafe {
+            start_replayer(GetCurrentThreadId());
             let hinst = GetModuleHandleW(null());
             let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0);
             let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hinst, 0);
@@ -144,10 +177,30 @@ pub fn start(control: HWND) {
             }
             corner::start_raw_input();
             SetTimer(null_mut(), 0, STROKE_TICK_MS, Some(stroke_tick));
+            // A held press goes out on a high-resolution timer: a plain one
+            // fires on the 15.6 ms system tick, adding up to that to every click.
+            let hold = CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            HOLD_TIMER.set(hold);
+            let handles = [hold];
+            let count = if hold.is_null() { 0 } else { 1 };
             let mut msg: MSG = zeroed();
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            loop {
+                let woke = MsgWaitForMultipleObjectsEx(count, handles.as_ptr(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if count == 1 && woke == WAIT_OBJECT_0 {
+                    chord_due();
+                }
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    if msg.hwnd.is_null() && msg.message == WM_CHORD_SENT {
+                        IN_FLIGHT.set(None);
+                        flush_replay();
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         })
         .expect("spawn input hook thread");
@@ -380,6 +433,12 @@ fn check_drawing(now: u32) {
 /// Strokes end while the cursor rests, when no move events arrive; so do
 /// clicked drawings in the recorder.
 unsafe extern "system" fn stroke_tick(_: HWND, _: u32, _: usize, now: u32) {
+    // A backstop, should the replay thread's answer get lost.
+    if IN_FLIGHT.get().is_some_and(|t| clock_ms().wrapping_sub(t) > IN_FLIGHT_LIMIT_MS) {
+        log!("desktop swipe: a replay went unanswered");
+        IN_FLIGHT.set(None);
+    }
+    flush_replay();
     check_drawing(now);
     let done = STROKES.with_borrow_mut(|s| s.tick(now).map(|p| (p, s.last_duration())));
     if let Some((path, ms)) = done
@@ -435,6 +494,11 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let (x, y, t) = (info.pt.x, info.pt.y, info.time);
+        // First, so a held press reaches everything below only once it's
+        // known not to be a chord, as the replayed event.
+        if let Some(r) = chord_mouse(wparam as u32, info) {
+            return r;
+        }
         if let Some(r) = tiling_mouse(wparam as u32, info) {
             return r;
         }
@@ -597,6 +661,228 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Pressing left and right together, then swiping (see chord.rs). Some(result)
+/// when the event was taken. Events from other programs (and StackFan's own
+/// replays) pass straight on, so automation and remote input are never held.
+fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
+    if info.dwExtraInfo == REPLAYED || (info.flags & LLMHF_INJECTED != 0 && !simulated(info)) {
+        return None;
+    }
+    let kind = match msg {
+        WM_LBUTTONDOWN => Kind::Down(Button::Left),
+        WM_RBUTTONDOWN => Kind::Down(Button::Right),
+        WM_LBUTTONUP => Kind::Up(Button::Left),
+        WM_RBUTTONUP => Kind::Up(Button::Right),
+        WM_MOUSEMOVE => Kind::Move,
+        m => Kind::Other(m),
+    };
+    let absolute = kind == Kind::Move && corner::absolute_mouse();
+    let (x, y, data, stamp) = (info.pt.x, info.pt.y, info.mouseData, info.time);
+    let event = chord::Event { kind, x, y, t: clock_ms(), stamp, data, absolute };
+    // Events behind a replay that hasn't gone out yet go after it, so they keep their place.
+    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| !r.is_empty()) {
+        REPLAY.with_borrow_mut(|r| r.push(event));
+        flush_replay();
+        return Some(1);
+    }
+    let verdict = CHORD.with_borrow_mut(|c| {
+        // Ordinary movement costs nothing here.
+        if c.idle() && !matches!(kind, Kind::Down(_)) {
+            return Verdict::Pass;
+        }
+        let (may_start, scale) = match kind {
+            Kind::Down(b) => (chord_may_start(b), dpi_scale(info.pt.x, info.pt.y)),
+            _ => (false, 1.0),
+        };
+        let started = c.idle();
+        let v = c.on_event(event, may_start, scale);
+        if started && let Some(due) = c.deadline() {
+            // A press is held: hand it back if the other button doesn't follow.
+            arm_hold_timer(due.wrapping_sub(event.t));
+        }
+        if v == Verdict::Take && matches!(kind, Kind::Down(_)) && c.in_chord() {
+            // Like any click, a chord starts the loop counts over.
+            reset_detectors();
+            STROKES.with_borrow_mut(|s| s.reset());
+            corner::on_button_down();
+        }
+        v
+    });
+    match verdict {
+        Verdict::Pass => None,
+        Verdict::Take => Some(1),
+        Verdict::Replay(events) => {
+            REPLAY.with_borrow_mut(|r| r.extend(events));
+            flush_replay();
+            Some(1)
+        }
+        Verdict::Switch(side) => {
+            log!("desktop swipe: to the {side:?}");
+            post(WM_APP_SWITCH_DESKTOP, side as usize, 0);
+            Some(1)
+        }
+    }
+}
+
+/// Whether a press of `b` may wait for the other button: the gesture is on,
+/// nothing else has the mouse, and Windows doesn't already have the other
+/// button down (a drag in progress, say).
+fn chord_may_start(b: Button) -> bool {
+    let other = if b == Button::Left { VK_RBUTTON } else { VK_LBUTTON };
+    crate::settings::get().builtin_on(Builtin::DesktopSwipe)
+        && !RECORDER_OPEN.load(Ordering::SeqCst)
+        && !overlay_open()
+        && !crate::tiling::view_open()
+        && unsafe { GetAsyncKeyState(other as i32) } as u16 & 0x8000 == 0
+}
+
+/// Milliseconds on a finer clock than the hook's own times, which step in
+/// 15.6 ms ticks: too coarse to time the chord.
+fn clock_ms() -> u32 {
+    CLOCK.with(|c| c.elapsed().as_millis() as u32)
+}
+
+/// Calls chord_due in `ms`.
+fn arm_hold_timer(ms: u32) {
+    let hold = HOLD_TIMER.get();
+    if hold.is_null() {
+        unsafe { SetTimer(null_mut(), 0, ms, Some(chord_tick)) };
+    } else {
+        // Negative: relative, in 100 ns units.
+        let due = -(ms as i64) * 10_000;
+        unsafe { SetWaitableTimer(hold, &due, 0, None, null(), 0) };
+    }
+}
+
+/// The plain timer, when there's no high-resolution one.
+unsafe extern "system" fn chord_tick(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe { KillTimer(null_mut(), id) };
+    chord_due();
+}
+
+/// A held press's time may be up. If the timer fired a little early, it
+/// looks again shortly.
+fn chord_due() {
+    let now = clock_ms();
+    let (events, due) = CHORD.with_borrow_mut(|c| (c.tick(now), c.deadline()));
+    if let Some(events) = events {
+        REPLAY.with_borrow_mut(|r| r.extend(events));
+        flush_replay();
+    } else if let Some(due) = due {
+        arm_hold_timer(due.wrapping_sub(now).max(1));
+    }
+}
+
+/// Hands the waiting held events to the replay thread, unless it's still
+/// sending the last batch (then they follow when it's done).
+fn flush_replay() {
+    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| r.is_empty()) {
+        return;
+    }
+    let events = REPLAY.with_borrow_mut(std::mem::take);
+    let sender = REPLAYER.lock().ok().and_then(|r| r.clone());
+    if let Some(sender) = sender
+        && sender.send(events).is_ok()
+    {
+        IN_FLIGHT.set(Some(clock_ms()));
+    } else {
+        log!("desktop swipe: no replay thread; held events dropped");
+    }
+}
+
+/// Starts the thread that sends held events again. Not the hook thread:
+/// SendInput there waits for the hook to answer for the events it sends,
+/// which it can't until SendInput returns, so Windows gives up on the hook
+/// (after 300 ms in tests) and lets later events through first.
+fn start_replayer(hook_thread: u32) {
+    let (sender, batches) = std::sync::mpsc::channel::<Vec<chord::Event>>();
+    if let Ok(mut r) = REPLAYER.lock() {
+        *r = Some(sender);
+    }
+    std::thread::Builder::new()
+        .name("chord-replay".into())
+        .spawn(move || {
+            for events in batches {
+                send_events(&events);
+                unsafe { PostThreadMessageW(hook_thread, WM_CHORD_SENT, 0, 0) };
+            }
+        })
+        .expect("spawn chord replay thread");
+}
+
+/// Sends held events again, in order and with their own times, marked so the
+/// hook lets them through. Moves go to where the cursor was headed; presses
+/// and releases happen wherever those moves left it.
+fn send_events(events: &[chord::Event]) {
+    let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+    let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    let inputs: Vec<INPUT> = events
+        .iter()
+        .map(|e| {
+            let wheel = (e.data >> 16) as u16 as i16 as i32;
+            let (flags, data) = match e.kind {
+                Kind::Down(Button::Left) => (MOUSEEVENTF_LEFTDOWN, 0),
+                Kind::Up(Button::Left) => (MOUSEEVENTF_LEFTUP, 0),
+                Kind::Down(Button::Right) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                Kind::Up(Button::Right) => (MOUSEEVENTF_RIGHTUP, 0),
+                Kind::Move => (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0),
+                Kind::Other(WM_MBUTTONDOWN) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                Kind::Other(WM_MBUTTONUP) => (MOUSEEVENTF_MIDDLEUP, 0),
+                Kind::Other(WM_XBUTTONDOWN) => (MOUSEEVENTF_XDOWN, wheel),
+                Kind::Other(WM_XBUTTONUP) => (MOUSEEVENTF_XUP, wheel),
+                Kind::Other(WM_MOUSEWHEEL) => (MOUSEEVENTF_WHEEL, wheel),
+                Kind::Other(WM_MOUSEHWHEEL) => (MOUSEEVENTF_HWHEEL, wheel),
+                Kind::Other(_) => (0, 0),
+            };
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: normalized(e.x - vx, vw),
+                        dy: normalized(e.y - vy, vh),
+                        mouseData: data as u32,
+                        dwFlags: flags,
+                        time: e.stamp,
+                        dwExtraInfo: REPLAYED,
+                    },
+                },
+            }
+        })
+        .collect();
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        log!("desktop swipe: a held click was blocked (an elevated window may have focus)");
+    }
+}
+
+/// SendInput's 0-65535 absolute coordinate for pixel `p` of `size`. Windows
+/// maps a coordinate n to pixel n * size / 65536, rounded down; this is the
+/// smallest n that lands on `p`.
+pub(crate) fn normalized(p: i32, size: i32) -> i32 {
+    if size <= 0 {
+        return 0;
+    }
+    ((p as i64 * 65536 + size as i64 - 1) / size as i64) as i32
+}
+
+/// The DPI scale of the monitor at screen point (x, y).
+fn dpi_scale(x: i32, y: i32) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+    dx.max(96) as f32 / 96.0
+}
+
+/// Test input that stands in for a real mouse (see chord_fixture.rs).
+#[cfg(test)]
+fn simulated(info: &MSLLHOOKSTRUCT) -> bool {
+    info.dwExtraInfo == crate::chord_fixture::SIMULATED
+}
+
+#[cfg(not(test))]
+fn simulated(_: &MSLLHOOKSTRUCT) -> bool {
+    false
 }
 
 /// Tiling's mouse input: Alt+wheel over arranged windows steps in and out,
