@@ -17,6 +17,10 @@
 //! A card can be dragged. Flicking it (or dragging it well away) throws it off
 //! and closes that window, as does the X badge on the hovered card. A short
 //! drag snaps back.
+//!
+//! Keys (see vim_input): h/j/k/l or the arrows select a card, `f` shows letter
+//! hints, Enter brings the selected card forward, `x` closes its window (`x x`
+//! for one running as administrator), `?` shows help and Esc closes.
 
 use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
@@ -49,6 +53,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::geom::{self, Rect, RectF, clamp01, ease_in_out_cubic, ease_out_cubic, lerp};
 use crate::stack::{self, WinInfo};
 use crate::win::{self, rgb, wide};
+use crate::vim_input::{self, Session, Step};
+use crate::vim_keys::{Surface, Target};
 use crate::{hooks, log};
 
 const MAX_CARDS: usize = 7;
@@ -231,6 +237,10 @@ struct Fan {
     scale: f32,
     font: HFONT,
     accent: COLORREF,
+    /// Keyboard selection, hints and help.
+    vim: Session,
+    /// Something only the chrome shows changed (selection, hints, status).
+    redraw: bool,
 }
 
 thread_local! {
@@ -369,6 +379,8 @@ pub fn open_at(x: i32, y: i32) {
             scale,
             font,
             accent: accent_color(),
+            vim: Session::new(Surface::Fan, (x - mon.left, y - mon.top)),
+            redraw: false,
         };
         FAN.with_borrow_mut(|f| *f = Some(fan));
         hooks::set_fan_open(true);
@@ -388,6 +400,53 @@ pub fn open_at(x: i32, y: i32) {
 
 pub fn is_open() -> bool {
     FAN.with_borrow(|f| f.is_some())
+}
+
+/// Repaints the chrome (the status line changed).
+pub fn redraw() {
+    FAN.with_borrow_mut(|f| {
+        if let Some(fan) = f.as_mut() {
+            fan.redraw = true;
+        }
+    });
+}
+
+/// A key forwarded by the hook (see vim_input).
+pub fn on_key(packed: isize) {
+    let pick = FAN.with_borrow_mut(|f| {
+        let fan = f.as_mut()?;
+        if matches!(fan.phase, Phase::Closing { .. }) {
+            return None;
+        }
+        let targets = fan.targets();
+        let step = fan.vim.key(packed, &targets, |_| Ok(()));
+        fan.redraw = true;
+        match step {
+            Step::Activate(id) => {
+                let i = fan.card_of(id)?;
+                PICK.set(stack::Pick::KeepSize);
+                fan.start_closing(Some(i));
+                return Some(());
+            }
+            Step::Dismiss => fan.start_closing(None),
+            Step::Closing(id) => {
+                // window_close already asked it to close; the card just goes.
+                if let Some(i) = fan.card_of(id) {
+                    fan.close_card(i, (0.0, -FLY_SPEED * fan.scale));
+                    fan.cards[i].close_pending = false;
+                    let targets = fan.targets();
+                    fan.vim.refresh(&targets);
+                }
+            }
+            Step::Nothing | Step::Redraw | Step::Search => {}
+        }
+        None
+    });
+    if pick.is_some() {
+        // A keyboard pick has no click to grant the foreground, so make this
+        // process the source of the latest input first.
+        crate::corner::send_keys(&[crate::corner::key(0xE8, false), crate::corner::key(0xE8, true)]);
+    }
 }
 
 /// Closes the fan without choosing a window.
@@ -554,11 +613,14 @@ impl Fan {
                 None => self.hit_test(x, y),
             };
             self.badge_hot = self.drag.is_none() && self.hovered.is_some_and(|i| self.badge_rect(i).contains(x, y));
+            let over = self.hovered.filter(|_| self.drag.is_none()).map(|i| self.cards[i].info.hwnd as isize);
+            self.redraw |= self.vim.pointer((x as i32, y as i32), over);
         }
 
         let mut changed = !matches!(self.phase, Phase::Open)
             || self.hovered != hovered_before
-            || self.badge_hot != badge_before;
+            || self.badge_hot != badge_before
+            || std::mem::take(&mut self.redraw);
         let mut finished = None;
         let mut now_open = false;
         match &self.phase {
@@ -634,8 +696,9 @@ impl Fan {
 
         // Hover lift eases toward 1 for the hovered card and 0 for the rest.
         let k = 1.0 - (-dt * 18.0).exp();
+        let lifted = self.highlighted();
         for (i, c) in self.cards.iter_mut().enumerate() {
-            let goal = if self.hovered == Some(i) { 1.0 } else { 0.0 };
+            let goal = if lifted == Some(i) { 1.0 } else { 0.0 };
             if (goal - c.lift).abs() > 0.002 {
                 c.lift += (goal - c.lift) * k;
                 changed = true;
@@ -670,6 +733,33 @@ impl Fan {
         // Hand the mouse back to circle detection right away instead of after the
         // closing animation, so a new circle can follow immediately.
         hooks::set_fan_open(false);
+    }
+
+    /// The cards the keys can reach: still in the fan, as drawn now.
+    fn targets(&self) -> Vec<Target> {
+        self.cards
+            .iter()
+            .filter(|c| !c.closed && c.opacity > 128.0)
+            .map(|c| Target { id: c.info.hwnd as isize, rect: c.shown.to_rect() })
+            .collect()
+    }
+
+    fn card_of(&self, id: isize) -> Option<usize> {
+        self.cards.iter().position(|c| c.info.hwnd as isize == id && !c.closed)
+    }
+
+    /// The card outlined in the accent color and lifted: the keyboard's (or
+    /// the moved pointer's) selection, which is what `x` closes. Without one,
+    /// the card under a pointer that hasn't moved still lifts, but isn't selected.
+    fn highlighted(&self) -> Option<usize> {
+        match self.vim.keys.selected() {
+            Some(id) => self.card_of(id),
+            None => self.hovered,
+        }
+    }
+
+    fn selected_card(&self) -> Option<usize> {
+        self.vim.keys.selected().and_then(|id| self.card_of(id))
     }
 
     /// Throws card `i` away at velocity `fly`; its window closes once it has flown off.
@@ -838,8 +928,9 @@ impl Fan {
                 if c.opacity <= 128.0 || c.closed {
                     continue;
                 }
-                let hot = self.hovered == Some(i) || selected == Some(i);
-                let outer = c.shown.inflate(self.ring_width(hot)).to_rect();
+                let hot = self.selected_card() == Some(i) || selected == Some(i);
+                let lifted = self.highlighted() == Some(i);
+                let outer = c.shown.inflate(self.ring_width(hot || lifted)).to_rect();
                 let rgn = rect_rgn(outer);
                 let inner = rect_rgn(c.shown.to_rect());
                 CombineRgn(rgn, rgn, inner, RGN_DIFF);
@@ -847,7 +938,7 @@ impl Fan {
                 for above in &self.order[pos + 1..] {
                     let cover = match *above {
                         Item::Card(j) if self.cards[j].opacity > 128.0 => {
-                            self.cards[j].shown.inflate(self.ring_width(self.hovered == Some(j))).to_rect()
+                            self.cards[j].shown.inflate(self.ring_width(self.highlighted() == Some(j))).to_rect()
                         }
                         Item::Lid if self.lid_opacity > 128.0 => self.anchor.to_rect(),
                         _ => continue,
@@ -866,7 +957,24 @@ impl Fan {
                 if self.drag.as_ref().is_none_or(|d| !d.moved) {
                     self.paint_badge(hdc, i);
                 }
+            }
+            if let Some(i) = self.highlighted() {
                 self.paint_label(hdc, &self.cards[i]);
+            }
+            if matches!(self.phase, Phase::Closing { .. }) {
+                return;
+            }
+            let s = self.scale;
+            let cards = &self.cards;
+            vim_input::paint_hints(hdc, self.font, s, &self.vim.keys, |id| {
+                cards.iter().find(|c| c.info.hwnd as isize == id && !c.closed).map(|c| c.shown.to_rect())
+            });
+            let status = self.vim.status(|id| win::title(id as HWND));
+            let top = (self.anchor.bottom() - 56.0 * s).round() as i32;
+            let (cx, _) = self.anchor.center();
+            vim_input::paint_status(hdc, self.font, s, &status, cx.round() as i32, top, (self.anchor.w as i32).max((480.0 * s) as i32));
+            if self.vim.keys.mode() == crate::vim_keys::Mode::Help {
+                vim_input::paint_help(hdc, self.font, s, Surface::Fan, self.anchor.to_rect());
             }
         }
     }

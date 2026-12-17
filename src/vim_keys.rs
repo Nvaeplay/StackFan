@@ -93,6 +93,7 @@ pub struct KeyEvent {
 }
 
 impl KeyEvent {
+    #[cfg(test)]
     pub fn plain(key: Key) -> KeyEvent {
         KeyEvent { key, mods: Mods::default(), repeat: false }
     }
@@ -229,6 +230,7 @@ impl VimKeys {
         self.hints.assigned.iter().map(|(i, l)| (*i, l.as_str()))
     }
 
+    #[cfg(test)]
     pub fn label_of(&self, id: Id) -> Option<&str> {
         self.hints.label_of(id)
     }

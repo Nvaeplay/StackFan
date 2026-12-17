@@ -78,8 +78,8 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 
   Hover for the name; click to switch (or start a pinned app); Shift+click or
   middle-click starts a new instance. Just type to search: Enter picks the
-  first match, and the sphere turns it to the front. Esc clears the search,
-  then closes (while a preview's zoom menu is open, Esc closes only the menu).
+  first match, and the sphere turns it to the front. Tab switches to commands
+  (see the keys below). Esc clears the search, then closes (while a preview's zoom menu is open, Esc closes only the menu).
   The bottom bar filters Windows / All / Pinned. Right-click anywhere but a
   live preview, a left-right shake or a click on empty space also closes it.
   `stackfan --probe-taskbar` logs the apps it finds; `stackfan --preview-tiles
@@ -185,8 +185,10 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     Keyboard: Ctrl+Alt+Down / Up around the focused window, Ctrl+Alt+Enter the
     focused window alone and back, Ctrl+Alt+Backspace the previous view.
   - **Overview:** Ctrl+Alt+Space shows every window on the monitor, arranged
-    ones where they sit. Arrows move, Enter or a click picks, Tab or wheel steps
-    into a tab group, Esc or a right-click closes.
+    ones where they sit. Arrows (or h/j/k/l) select, Enter or a click picks, Tab
+    or wheel steps into a tab group, Esc steps out of a group, then closes; a
+    right-click closes. Nothing is selected when it opens. `f`, `x` and `?`
+    work as in the fan (see the keys below).
   - Shift while dragging leaves the drag to FancyZones. Only normal, resizable
     app windows take part (Explorer, Arke and the like); the desktop, taskbar,
     dialogs, tool windows and other virtual desktops are left alone. Nothing is
@@ -194,6 +196,50 @@ are fixed. Everything else, the launcher included, is a gesture you record.
     is. tray > Window tiling > How tiling works… shows this summary.
   - `settings.txt`: `tiling.enabled`, `tiling.gap` (px, default 6), `tiling.live`
     (windows make way before the release; off shows only the highlight).
+- **Keys in the fan, launcher and overview (Vimium-style):** only while one of
+  them is open, and only plain keys (Ctrl, Alt and Win shortcuts still reach
+  Windows). Nothing is bound globally, so a browser's own Vimium and ordinary
+  typing are untouched.
+
+  | Key | Does |
+  |---|---|
+  | `h` `j` `k` `l`, arrows | select the window that way, by where the cards are drawn |
+  | `f` | short home-row letter hints on every card; type one to switch to it |
+  | `Enter` | switch to the selected window |
+  | `x` | ask the selected window to close, like its own X button: it can still ask to save, or refuse |
+  | `x` `x` | for a window running as administrator: the first `x` says "X again to close … as administrator"; a second `x` within 0.65 s on the same window asks Windows (UAC) for permission |
+  | `?` | short help |
+  | `Esc` | back one step (help, hints, search text, a group in the overview), then close |
+  | launcher: `Tab`, `/` | switch between search and commands |
+
+  - The launcher opens in **search**, as before: every key types, so names
+    beginning with x, f, h, j, k or l are easy to find, and Enter picks the first
+    match. `Tab` switches to **commands**; the search line then says so and
+    names what `x` would close. `/` or `Tab` go back to search. Pins are never
+    closed; the filters work as before.
+  - **What `x` closes:** only a window you selected: with `h`/`j`/`k`/`l`, the
+    arrows, or by moving the pointer onto its card. Nothing is selected when a
+    surface opens, and a pointer that happened to rest on a card selects
+    nothing. The selected card is outlined in the accent color and named in
+    the status line. Groups (stacks) in the overview, pins, hidden windows,
+    StackFan's own windows, the shell, and windows on another virtual desktop
+    are refused with a note.
+  - **Typing is safe:** a key already held when a surface opens stays the app's
+    until released, and if you were typing just before it opened (a key less
+    than 0.5 s earlier), keys keep going to the app until you pause. Holding
+    `x` closes at most one window; a second `x` within 0.65 s of a close never
+    closes the next card. If another program takes the focus, keys go back to
+    it and the surface closes. Any other key, a selection change, or leaving
+    the surface forgets a first `x`.
+  - **Save prompts:** a window asked to close may ask "Save changes?". If it does
+    within 4 s, the surface closes so the prompt can be answered.
+  - Design notes: `x` and `f`/`hjkl`/`?`/`Esc` follow Vimium's meanings (close
+    tab, link hints, scrolling directions, help, leave a mode); counts (`3x`)
+    are left out on purpose, so a close can't be repeated. Hints use prefix-free
+    labels from `fjdksla gh`: one key for up to 9 windows, two for the rest (12
+    windows take 16 keystrokes in all, against 24 for fixed two-key labels; see
+    `measured_keystrokes` in `src/vim_keys.rs`). The launcher stays search-first
+    because the first key typed must never be a command.
 - **Reload:** right-click the tray icon > Reload StackFan restarts it, like an
   AutoHotkey script's Reload: settings and gestures are read again and the
   input hooks are installed afresh, which also puts them back ahead of other
@@ -217,6 +263,8 @@ are fixed. Everything else, the launcher included, is a gesture you record.
 | Rounded previews | A DWM thumbnail in DirectComposition visuals with a rounded, antialiased clip (`src/previews.rs`), from dwmapi's undocumented `DwmpCreateSharedThumbnailVisual` (ordinal 147); square DWM thumbnails if that's unavailable |
 | Tiling | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
+| Keys | The keyboard hook asks `src/key_gate.rs` whether a key is the open surface's (held keys, recent typing, focus); `src/vim_input.rs` turns it into `src/vim_keys.rs` actions (modes, hints, geometric selection) per surface; `x` goes to `src/window_close.rs` |
+| Closing | One `PostMessage(WM_CLOSE)` (never terminated, never retried), after checking the window's identity (handle, process, thread, start time, session), integrity level, cloaking and virtual desktop. For an elevated window: `ShellExecuteEx` "runas" starts `stackfan.exe --stackfan-close-window <hwnd> <pid> <tid> <created> <deadline>`, which re-checks the same window, posts one WM_CLOSE and exits; it never starts the rest of StackFan |
 
 DWM thumbnails can't be rotated, so the fan is an overlapping arc. Tilted cards
 would need Windows.Graphics.Capture plus Direct2D rendering.
@@ -281,6 +329,13 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
   Ctrl+Alt+Up/Down are rotate-screen keys on some older Intel graphics drivers;
   StackFan only takes them while an arranged window has the focus.
 
+- Keys: letters, digits and `/` `?` are read by key position as on US layouts
+  (the hook doesn't call `ToUnicode`, which disturbs dead keys). Tests drive
+  everything after the hook (gate, surface keys, window_close, WM_CLOSE) with
+  the tests' own windows on a hidden desktop; the hook itself and a real UAC
+  prompt are only exercised by hand.
+- `x x` on an elevated window shows the Windows permission prompt each time;
+  StackFan never stays elevated. If the prompt is declined, nothing closes.
 - Windows of elevated (admin) apps can be previewed but not moved unless StackFan
   also runs elevated. While an elevated window has focus, the gesture isn't seen.
 - Minimized windows are skipped.

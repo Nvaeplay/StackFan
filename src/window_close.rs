@@ -55,6 +55,9 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindow, GetWindowLongPtrW,
@@ -727,7 +730,9 @@ fn production_ask(hwnd: isize) -> Option<bool> {
 
 fn desktop_worker(rx: Receiver<Query>, ask: fn(isize) -> Option<bool>, com: bool) {
     if com {
-        crate::shell::init();
+        // Multithreaded: this worker blocks on its queue and never pumps
+        // messages, which a single-threaded apartment would need.
+        unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
         // Make the manager now, not on the first press.
         ask(unsafe { GetDesktopWindow() } as isize);
     }
@@ -873,12 +878,17 @@ impl Platform for Win32 {
     fn launch_helper(&mut self, ticket: u32, req: HelperRequest) -> bool {
         let Ok(exe) = std::env::current_exe() else { return false };
         let (notify, msg) = (self.notify, self.notify_msg);
+        // The prompt's owner: StackFan's own control window, which lives as
+        // long as StackFan; never the target or an overlay that may be gone.
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(notify as HWND, &mut pid) };
+        let owner = if notify != 0 && unsafe { IsWindow(notify as HWND) } != 0 && pid == self.own_pid { notify } else { 0 };
         // ShellExecuteEx waits for the person to answer the UAC prompt, so
         // it runs on its own thread; the answer comes back as a message.
         std::thread::Builder::new()
             .name("stackfan-close-helper".into())
             .spawn(move || {
-                let result = run_elevated(&exe, &req.to_args());
+                let result = run_elevated(&exe, &req.to_args(), owner);
                 unsafe { PostMessageW(notify as HWND, msg, ticket as WPARAM, result as LPARAM) };
             })
             .is_ok()
@@ -900,13 +910,25 @@ impl Platform for Win32 {
 }
 
 /// Runs `exe args` through the UAC prompt and waits (bounded) for its exit code.
-fn run_elevated(exe: &std::path::Path, args: &str) -> i32 {
+fn run_elevated(exe: &std::path::Path, args: &str, owner: isize) -> i32 {
     let file = wide(&exe.to_string_lossy());
     let params = wide(args);
     let verb = wide("runas");
+    // ShellExecuteEx may hand off to shell extensions: it wants COM, in a
+    // single-threaded apartment, on the calling thread.
+    let com = unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) } >= 0;
+    let result = shell_execute_elevated(&file, &params, &verb, owner);
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn shell_execute_elevated(file: &[u16], params: &[u16], verb: &[u16], owner: isize) -> i32 {
     unsafe {
         let mut sei: SHELLEXECUTEINFOW = zeroed();
         sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.hwnd = owner as HWND;
         sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
         sei.lpVerb = verb.as_ptr();
         sei.lpFile = file.as_ptr();

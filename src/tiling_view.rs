@@ -50,6 +50,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::geom::{Rect, RectF, ease_in_out_cubic, lerp};
+use crate::vim_input::{self, Session, Step};
+use crate::vim_keys::{self, Surface, Target};
 use crate::win::{self, rgb, wide};
 
 /// Posted to `notify`: a panel was left-clicked; wparam = its window.
@@ -144,14 +146,6 @@ pub enum ViewKey {
     Dismiss,
     Handled,
     Ignored,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dir {
-    Left,
-    Right,
-    Up,
-    Down,
 }
 
 /// A panel as drawn this frame, in screen pixels.
@@ -426,27 +420,6 @@ fn shown_as(drawn: &[Drawn], hwnd: isize, group: Option<u32>) -> Option<&Drawn> 
     drawn.iter().find(|d| d.hwnd == hwnd).or_else(|| drawn.iter().find(|d| Some(d.group) == group))
 }
 
-/// The nearest drawn panel from `from` in direction `dir`, favoring panels
-/// in line with it.
-pub fn neighbor(drawn: &[Drawn], from: &Drawn, dir: Dir) -> Option<isize> {
-    let (fx, fy) = from.rect.center();
-    drawn
-        .iter()
-        .filter(|d| d.hwnd != from.hwnd)
-        .filter_map(|d| {
-            let (x, y) = d.rect.center();
-            let (along, across) = match dir {
-                Dir::Left => (fx - x, y - fy),
-                Dir::Right => (x - fx, y - fy),
-                Dir::Up => (fy - y, x - fx),
-                Dir::Down => (y - fy, x - fx),
-            };
-            (along > 1.0).then_some((along + 2.0 * across.abs(), d.hwnd))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, h)| h)
-}
-
 /// The overview's own window and state, reached from its window procedure.
 struct Host {
     hwnd: HWND,
@@ -459,7 +432,8 @@ struct Host {
     hidden: HashSet<isize>,
     crops: HashMap<isize, Rect>,
     icons: HashMap<isize, HICON>,
-    selected: Option<isize>,
+    /// Keyboard selection (what `x` closes and Enter picks), hints and help.
+    vim: Session,
     hover: Option<isize>,
     last: Instant,
     scale: f32,
@@ -481,6 +455,17 @@ pub struct TilingView {
 
 thread_local! {
     static CLASS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The open overview's window, for repaints asked from outside the engine.
+static OPEN_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Repaints the open overview (its status line changed).
+pub fn redraw_open() {
+    let h = OPEN_HOST.load(std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        unsafe { InvalidateRect(h as HWND, null(), 0) };
+    }
 }
 
 impl TilingView {
@@ -518,7 +503,8 @@ impl TilingView {
             }
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let scene = Scene::open(panels, area, MARGIN * scale, reduced);
-            let selected = scene.panels().last().map(|p| p.hwnd);
+            let mut cursor = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
             let host = Host {
                 hwnd,
                 notify,
@@ -529,7 +515,7 @@ impl TilingView {
                 hidden: HashSet::new(),
                 crops: HashMap::new(),
                 icons: HashMap::new(),
-                selected,
+                vim: Session::new(Surface::Overview, (cursor.x, cursor.y)),
                 hover: None,
                 last: Instant::now(),
                 scale,
@@ -542,6 +528,7 @@ impl TilingView {
             view.host.borrow_mut().render();
             SetWindowPos(hwnd, HWND_TOPMOST, area.left, area.top, area.width(), area.height(), SWP_NOACTIVATE);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            OPEN_HOST.store(hwnd as usize, std::sync::atomic::Ordering::SeqCst);
             SetTimer(hwnd, TIMER_POLL, POLL_MS, None);
             view.host.borrow_mut().start();
             Some(view)
@@ -577,9 +564,9 @@ impl TilingView {
         hit_test(&self.host.borrow().drawn, pt)
     }
 
-    /// Esc, Enter, Tab and the arrows; anything else is Ignored.
-    pub fn on_key(&mut self, vk: u16) -> ViewKey {
-        self.host.get_mut().on_key(vk)
+    /// A key as vim_input packs it (a bare virtual-key code is a plain press).
+    pub fn on_key(&mut self, packed: isize) -> ViewKey {
+        self.host.get_mut().on_key(packed)
     }
 
     pub fn close(self) {}
@@ -588,6 +575,7 @@ impl TilingView {
 impl Drop for TilingView {
     fn drop(&mut self) {
         let h = self.host.get_mut();
+        let _ = OPEN_HOST.compare_exchange(h.hwnd as usize, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
         unsafe {
             SetWindowLongPtrW(h.hwnd, GWLP_USERDATA, 0);
             KillTimer(h.hwnd, TIMER_ANIM);
@@ -605,10 +593,12 @@ impl Drop for TilingView {
 impl Host {
     fn set_mode(&mut self, mode: Mode) {
         self.scene.set_mode(mode);
+        // Stepping into a group never selects a window in it by itself.
         if let Mode::Focused(g) = self.scene.mode()
-            && self.selected.and_then(|s| self.scene.group_of(s)) != Some(g)
+            && self.vim.keys.selected().and_then(|s| self.scene.group_of(s)) != Some(g)
         {
-            self.selected = self.scene.panels().iter().find(|p| p.group == g).map(|p| p.hwnd);
+            self.vim.keys.set_selected(None);
+            vim_input::cancel_close();
         }
         self.start();
     }
@@ -722,56 +712,60 @@ impl Host {
     }
 
     fn selected_drawn(&self) -> Option<&Drawn> {
-        let s = self.selected?;
+        let s = self.vim.keys.selected()?;
         shown_as(&self.drawn, s, self.scene.group_of(s))
     }
 
-    fn on_key(&mut self, vk: u16) -> ViewKey {
+    /// The panels the keys can reach, as drawn now.
+    fn targets(&self) -> Vec<Target> {
+        self.drawn.iter().map(|d| Target { id: d.hwnd, rect: d.clip }).collect()
+    }
+
+    fn on_key(&mut self, packed: isize) -> ViewKey {
         const VK_TAB: u16 = 0x09;
-        const VK_RETURN: u16 = 0x0D;
         const VK_ESCAPE: u16 = 0x1B;
-        let dir = match vk {
-            0x25 => Some(Dir::Left),
-            0x26 => Some(Dir::Up),
-            0x27 => Some(Dir::Right),
-            0x28 => Some(Dir::Down),
-            _ => None,
-        };
-        if let Some(dir) = dir {
-            let next = match self.selected_drawn() {
-                Some(from) => neighbor(&self.drawn, from, dir),
-                None => self.drawn.last().map(|d| d.hwnd),
-            };
-            if next.is_some() {
-                self.selected = next;
-                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        let (vk, ev) = vim_input::unpack(packed);
+        let normal = self.vim.keys.mode() == vim_keys::Mode::Normal;
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        // Tab steps into the selected group, then moves through its members.
+        if normal && vk == VK_TAB {
+            vim_input::cancel_close();
+            if ev.repeat {
+                return ViewKey::Handled;
+            }
+            let Some(d) = self.selected_drawn() else { return ViewKey::Handled };
+            let (hwnd, g) = (d.hwnd, d.group);
+            if self.scene.mode() != Mode::Focused(g) {
+                self.set_mode(Mode::Focused(g));
+                self.vim.keys.set_selected(Some(hwnd));
+            } else {
+                let members: Vec<isize> = self.drawn.iter().filter(|d| d.group == g).map(|d| d.hwnd).collect();
+                let i = members.iter().position(|&h| h == hwnd).unwrap_or(0);
+                self.vim.keys.set_selected(members.get((i + 1) % members.len().max(1)).copied());
             }
             return ViewKey::Handled;
         }
-        match vk {
-            VK_RETURN => self.selected_drawn().map(|d| ViewKey::Pick(d.hwnd)).unwrap_or(ViewKey::Handled),
-            VK_ESCAPE => {
-                if self.scene.mode() == Mode::Overview {
-                    return ViewKey::Dismiss;
-                }
+        // Esc in a group steps back out before it closes the overview.
+        if normal && vk == VK_ESCAPE && self.scene.mode() != Mode::Overview {
+            vim_input::cancel_close();
+            if !ev.repeat {
                 self.set_mode(Mode::Overview);
-                ViewKey::Handled
             }
-            VK_TAB => {
-                let Some(d) = self.selected_drawn() else { return ViewKey::Handled };
-                let (hwnd, g) = (d.hwnd, d.group);
-                if self.scene.mode() != Mode::Focused(g) {
-                    self.set_mode(Mode::Focused(g));
-                } else {
-                    // Already in: Tab moves to the group's next member.
-                    let members: Vec<isize> = self.drawn.iter().filter(|d| d.group == g).map(|d| d.hwnd).collect();
-                    let i = members.iter().position(|&h| h == hwnd).unwrap_or(0);
-                    self.selected = members.get((i + 1) % members.len().max(1)).copied();
-                    unsafe { InvalidateRect(self.hwnd, null(), 0) };
-                }
-                ViewKey::Handled
-            }
-            _ => ViewKey::Ignored,
+            return ViewKey::Handled;
+        }
+        let targets = self.targets();
+        let (drawn, hidden) = (&self.drawn, &self.hidden);
+        let step = self.vim.key(packed, &targets, |id| match drawn.iter().find(|d| d.hwnd == id) {
+            Some(d) if d.stack > 1 => Err("That's a group: Tab steps in, then select one window".into()),
+            Some(_) if hidden.contains(&id) => Err("That window is hidden".into()),
+            Some(_) => Ok(()),
+            None => Err("That window is gone".into()),
+        });
+        match step {
+            Step::Activate(h) => ViewKey::Pick(h),
+            Step::Dismiss => ViewKey::Dismiss,
+            Step::Nothing => ViewKey::Ignored,
+            Step::Redraw | Step::Search | Step::Closing(_) => ViewKey::Handled,
         }
     }
 
@@ -819,6 +813,16 @@ impl Host {
             let pad = (12.0 * s) as i32;
             let hr = Rect { left: pad, top: pad / 2, right: local(area).right - pad, bottom: pad / 2 + (24.0 * s) as i32 };
             text(hdc, &header, hr, self.small_font, TEXT_DIM, DT_LEFT);
+            // What the keys do now, and what x would close.
+            let panels = self.scene.panels();
+            let status = self.vim.status(|id| panels.iter().find(|p| p.hwnd == id).map_or_else(String::new, |p| p.label.clone()));
+            let w = local(area).width();
+            vim_input::paint_status(hdc, self.small_font, s, &status, w / 2, pad / 2, w - 2 * pad);
+            let drawn = &self.drawn;
+            vim_input::paint_hints(hdc, self.font, s, &self.vim.keys, |id| drawn.iter().find(|d| d.hwnd == id).map(|d| local(d.clip)));
+            if self.vim.keys.mode() == vim_keys::Mode::Help {
+                vim_input::paint_help(hdc, self.font, s, Surface::Overview, local(area));
+            }
         }
     }
 
@@ -976,7 +980,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             with_host(hwnd, |h| {
                 let pt = screen_point(h, lparam);
                 let hover = hit_test(&h.drawn, pt);
-                if hover != h.hover {
+                let moved = h.vim.pointer(pt, hover);
+                if hover != h.hover || moved {
                     h.hover = hover;
                     unsafe { InvalidateRect(hwnd, null(), 0) };
                 }
@@ -1241,11 +1246,13 @@ mod tests {
     fn arrows_move_to_the_nearest_panel_that_way() {
         let s = settled(Scene::open(layout(), AREA, 48.0, false));
         let f = s.frame(1.0, NONE, NONE);
-        let at = |h| f.iter().find(|d| d.hwnd == h).unwrap();
-        assert_eq!(neighbor(&f, at(3), Dir::Right), Some(4));
-        assert_eq!(neighbor(&f, at(4), Dir::Down), Some(6));
-        assert_eq!(neighbor(&f, at(3), Dir::Left), Some(2));
-        assert_eq!(neighbor(&f, at(1), Dir::Left), None);
+        // h/j/k/l and the arrows go through vim_keys' geometry, as drawn.
+        use crate::vim_keys::{Dir, neighbour};
+        let t: Vec<Target> = f.iter().map(|d| Target { id: d.hwnd, rect: d.clip }).collect();
+        assert_eq!(neighbour(3, Dir::Right, &t), Some(4));
+        assert_eq!(neighbour(4, Dir::Down, &t), Some(6));
+        assert_eq!(neighbour(3, Dir::Left, &t), Some(2));
+        assert_eq!(neighbour(1, Dir::Left, &t), None);
         assert_eq!(shown_as(&f, 5, Some(5)).map(|d| d.hwnd), Some(6), "a hidden stack member is shown by its stack");
     }
 
@@ -1301,6 +1308,8 @@ mod tests {
             assert_eq!(view.on_key(0x1B), ViewKey::Handled);
             assert_eq!(view.on_key(0x1B), ViewKey::Dismiss);
             assert_eq!(view.on_key(0x41), ViewKey::Ignored);
+            // x never picks or closes the overview, whatever it does to a window.
+            assert_eq!(view.on_key(0x58), ViewKey::Handled);
 
             view.set_panels(panels[..1].to_vec());
             assert_eq!(view.host.borrow().drawn.len(), 1);
