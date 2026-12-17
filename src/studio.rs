@@ -7,16 +7,19 @@
 //!   drawing in the recorder, click or hold, how strict matching is, the pause
 //!   that ends a clicked drawing, the cooldown and the HUD. Changes save at once
 //!   (sliders when the mouse is let go).
+//! - "Built-in gestures" has an on/off switch for each gesture StackFan always
+//!   knows (open the fan, close, fan gesture on/off). Their actions are fixed.
 //! - "Gestures" lists every recorded gesture with a preview of its shape (dot
 //!   at the start, arrow at the end), what it does, an on/off switch, its own
 //!   sensitivity, and buttons to change the action, draw it again or delete it.
 //! - The footer shows where both files live.
 //!
 //! It is an ordinary top-level window (taskbar button, Alt+Tab, its own close
-//! button), custom painted with GDI into a back buffer, sized for the monitor
-//! it opens on and rescaled if it moves to one with another DPI. Everything is
-//! laid out in "content" coordinates; the mouse wheel scrolls the content when
-//! the window is shorter than it.
+//! button), custom painted into a back buffer (GDI ClearType text, antialiased
+//! GDI+ shapes; see smooth.rs), sized for the monitor it opens on and rescaled
+//! if it moves to one with another DPI. Everything is laid out in "content"
+//! coordinates; the mouse wheel and keys glide the content when the window is
+//! shorter than it. A short timer runs only while something moves.
 //!
 //! Picking "Key combination…" for an action turns on key capture in the
 //! keyboard hook: the next key combination pressed anywhere comes back through
@@ -27,17 +30,17 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FF_SWISS, FW_NORMAL, FillRect, GetMonitorInfoW, GetStockObject, HDC, HFONT, InvalidateRect, LineTo,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, Polygon, Polyline, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx,
-    TRANSPARENT, VARIABLE_PITCH,
+    DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_SWISS, FW_NORMAL, FillRect, GetMonitorInfoW, HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, SetViewportOrgEx, TRANSPARENT, VARIABLE_PITCH,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -48,20 +51,24 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_HAND,
-    IDYES, IsIconic, LR_DEFAULTCOLOR, LoadCursorW, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, MessageBoxW, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WA_INACTIVE, WM_ACTIVATE,
+    IDYES, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MessageBoxW, PostMessageW, SM_CXICON, SM_CXSMICON, SPI_GETCLIENTAREAANIMATION,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, TrackPopupMenu, WA_INACTIVE, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::corner::{key, send_keys};
 use crate::geom::Rect;
 use crate::gestures::{self, Action, Gesture, MOD_ALT, MOD_WIN, PRESETS, SENSITIVITY_RANGE};
-use crate::settings::{self, COOLDOWN_RANGE, Mode, PAUSE_RANGE, Settings, TOLERANCE_RANGE, Trigger};
+use crate::settings::{self, Builtin, COOLDOWN_RANGE, Mode, PAUSE_RANGE, Settings, TOLERANCE_RANGE, Trigger};
 use crate::win::{self, rgb, wide};
 use crate::{fan, hooks, log};
+
+mod smooth;
 
 const CLASS: &str = "StackFanGestureStudio";
 const TITLE: &str = "StackFan Gesture Studio";
@@ -81,6 +88,13 @@ const ROW_H: f32 = 104.0;
 const PREVIEW_W: f32 = 120.0;
 const PREVIEW_H: f32 = 80.0;
 const WHEEL_STEP: f32 = 60.0;
+/// Smooth scrolling: the time constant of the glide toward the target.
+const SCROLL_GLIDE_S: f32 = 0.055;
+/// How long a switch takes to slide over.
+const SWITCH_MS: f32 = 150.0;
+/// The animation timer, running only while something moves.
+const ANIM_TIMER: usize = 1;
+const ANIM_FRAME_MS: u32 = 15;
 
 const BG: COLORREF = rgb(24, 26, 31);
 const PANEL: COLORREF = rgb(32, 35, 42);
@@ -93,10 +107,12 @@ const BUTTON: COLORREF = rgb(48, 52, 62);
 const BUTTON_HOT: COLORREF = rgb(66, 72, 86);
 const TRACK: COLORREF = rgb(58, 62, 74);
 const SWITCH_OFF: COLORREF = rgb(70, 75, 88);
+/// The hairline around each section's card.
+const PANEL_EDGE: COLORREF = rgb(44, 48, 57);
 const TEXT: COLORREF = rgb(236, 238, 242);
-const TEXT_SOFT: COLORREF = rgb(196, 200, 210);
-const TEXT_DIM: COLORREF = rgb(140, 146, 158);
-const TEXT_FAINT: COLORREF = rgb(96, 101, 112);
+const TEXT_SOFT: COLORREF = rgb(200, 204, 213);
+const TEXT_DIM: COLORREF = rgb(150, 156, 168);
+const TEXT_FAINT: COLORREF = rgb(110, 116, 128);
 const WARN: COLORREF = rgb(240, 180, 80);
 const DANGER: COLORREF = rgb(220, 80, 70);
 
@@ -104,6 +120,9 @@ const DANGER: COLORREF = rgb(220, 80, 70);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// refresh() arrived while the state was borrowed; do it from the queue.
 const WM_APP_REFRESH: u32 = WM_APP + 0x51;
+
+const BUILTINS_NOTE: &str =
+    "Always there, with fixed actions. Switch off any you don't use. Everything else, the launcher included, is a recorded gesture below.";
 
 /// Menu ids: presets are PRESET_BASE + their index in PRESETS.
 const PRESET_BASE: usize = 1;
@@ -126,6 +145,7 @@ enum Hit {
     Trigger(usize),
     Mode(usize),
     Hud,
+    Builtin(usize),
     Slider(Slider),
     Record,
     RecordFirst,
@@ -160,6 +180,10 @@ struct Layout {
     cells: [Rect; 5],
     /// The live HUD switch's line under the cells.
     hud: Rect,
+    /// The built-in gestures panel and its heading; one line per gesture.
+    builtins: Rect,
+    builtins_head: Rect,
+    builtin_lines: Vec<Rect>,
     gestures: Rect,
     gestures_head: Rect,
     columns: Rect,
@@ -200,7 +224,16 @@ struct Studio {
     /// The gestures and settings file paths, for the footer.
     files: [String; 2],
     layout: Layout,
+    /// The scroll position drawn and hit-tested now (whole pixels, so text
+    /// is never resampled), the exact one gliding toward the target, and
+    /// the target set by the wheel and keys.
     scroll: i32,
+    scroll_pos: f32,
+    scroll_to: i32,
+    /// Switches clicked a moment ago, sliding to their new side.
+    switch_anims: Vec<(Hit, Instant)>,
+    /// The animation timer is running; the time of its last step.
+    anim_tick: Option<Instant>,
     hovered: Option<Hit>,
     /// What the left button went down on; a click needs the up on the same.
     pressed: Option<Hit>,
@@ -305,6 +338,10 @@ pub fn open() {
         files: [gestures::path().display().to_string(), settings::path().display().to_string()],
         layout: Layout::default(),
         scroll: 0,
+        scroll_pos: 0.0,
+        scroll_to: 0,
+        switch_anims: Vec::new(),
+        anim_tick: None,
         hovered: None,
         pressed: None,
         drag: None,
@@ -419,25 +456,93 @@ fn relayout() {
     STUDIO.with_borrow_mut(|s| {
         if let Some(s) = s.as_mut() {
             s.layout(rc.right, rc.bottom);
-            s.scroll = s.scroll.clamp(0, s.max_scroll());
+            let max = s.max_scroll();
+            s.scroll = s.scroll.clamp(0, max);
+            s.scroll_to = s.scroll_to.clamp(0, max);
+            s.scroll_pos = s.scroll_pos.clamp(0.0, max as f32);
             s.update_hover();
         }
     });
     invalidate();
 }
 
+/// Moves the scroll target; the view glides there (or jumps, when Windows'
+/// animations are off). A new scroll mid-glide carries on from the target.
 fn scroll_by(delta: i32) {
+    let glide = motion_enabled();
     let changed = STUDIO.with_borrow_mut(|s| {
         let s = s.as_mut()?;
-        let to = (s.scroll + delta).clamp(0, s.max_scroll());
-        (to != s.scroll).then(|| {
+        let to = s.scroll_to.saturating_add(delta).clamp(0, s.max_scroll());
+        if to == s.scroll_to && to == s.scroll {
+            return None;
+        }
+        s.scroll_to = to;
+        if !glide {
             s.scroll = to;
+            s.scroll_pos = to as f32;
             s.update_hover();
-        })
+        }
+        Some(())
     });
     if changed.is_some() {
+        if glide {
+            start_animation();
+        } else {
+            invalidate();
+        }
+    }
+}
+
+/// Windows' "Animation effects" setting (Settings > Accessibility > Visual
+/// effects); off means no glide or slide.
+pub(crate) fn motion_enabled() -> bool {
+    let mut on: i32 = 1;
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+    ok == 0 || on != 0
+}
+
+/// Runs the animation timer until nothing moves (see `Studio::step`).
+fn start_animation() {
+    let hwnd = WINDOW.get();
+    if hwnd.is_null() {
+        return;
+    }
+    let start = STUDIO.with_borrow_mut(|s| {
+        let s = s.as_mut()?;
+        s.anim_tick.is_none().then(|| s.anim_tick = Some(Instant::now()))
+    });
+    if start.is_some() {
+        unsafe { SetTimer(hwnd, ANIM_TIMER, ANIM_FRAME_MS, None) };
+    }
+}
+
+/// One animation frame: repaints if something moved, and stops the timer
+/// once everything has settled, so an idle window never redraws.
+fn animation_frame() {
+    let hwnd = WINDOW.get();
+    let (moved, more) = STUDIO
+        .with_borrow_mut(|s| s.as_mut().map(|s| s.step(Instant::now())))
+        .unwrap_or((false, false));
+    if moved {
         invalidate();
     }
+    if !more && !hwnd.is_null() {
+        unsafe { KillTimer(hwnd, ANIM_TIMER) };
+    }
+}
+
+/// A switch was clicked: slide it over.
+fn slide_switch(hit: Hit) {
+    if !motion_enabled() {
+        return;
+    }
+    STUDIO.with_borrow_mut(|s| {
+        if let Some(s) = s.as_mut() {
+            s.switch_anims.retain(|(h, _)| *h != hit);
+            s.switch_anims.push((hit, Instant::now()));
+        }
+    });
+    start_animation();
 }
 
 fn cancel_capture() {
@@ -504,13 +609,25 @@ fn activate(hit: Hit) {
                 change_settings(|s| s.mode = m);
             }
         }
-        Hit::Hud => change_settings(|s| s.hud = !s.hud),
+        Hit::Hud => {
+            slide_switch(hit);
+            change_settings(|s| s.hud = !s.hud);
+        }
+        Hit::Builtin(i) => {
+            slide_switch(hit);
+            change_settings(|s| {
+                if let Some(on) = s.builtin.get_mut(i) {
+                    *on = !*on;
+                }
+            });
+        }
         Hit::Slider(_) => {}
         Hit::Record | Hit::RecordFirst => {
             cancel_capture();
             crate::recorder::start();
         }
         Hit::Enabled(i) => {
+            slide_switch(hit);
             gestures::update(i, |g| g.enabled = !g.enabled);
             refresh();
         }
@@ -653,10 +770,10 @@ fn icon_from_ico(size: i32) -> HICON {
 impl Fonts {
     fn new(scale: f32) -> Fonts {
         Fonts {
-            title: win::ui_font(22.0 * scale),
-            heading: win::ui_font(15.0 * scale),
-            label: win::ui_font(13.0 * scale),
-            body: font(13.0 * scale, "Segoe UI"),
+            title: win::ui_font(23.0 * scale),
+            heading: win::ui_font(16.0 * scale),
+            label: win::ui_font(13.5 * scale),
+            body: font(13.5 * scale, "Segoe UI"),
             small: font(12.0 * scale, "Segoe UI"),
             mono: font(12.0 * scale, "Consolas"),
         }
@@ -757,6 +874,7 @@ fn action_detail(a: Action) -> String {
         Action::StickyNote => "Opens a new Windows Sticky Note".into(),
         Action::QuickNote => "Opens a StackFan quick note".into(),
         Action::Launcher => "Opens the launcher at the cursor".into(),
+        Action::OpenFan => "Fans out the windows under the cursor".into(),
         Action::ToggleFan => "Turns the circle fan gesture on or off".into(),
         Action::Lock => "Locks the PC".into(),
         Action::SwapWindows => "Swaps the window under the cursor with the last one used in another spot".into(),
@@ -792,6 +910,37 @@ impl Studio {
 
     fn max_scroll(&self) -> i32 {
         (self.layout.content_h - self.layout.height).max(0)
+    }
+
+    /// Advances the scroll glide and the switch slides to `now`. Returns
+    /// whether anything on screen changed and whether to keep animating.
+    fn step(&mut self, now: Instant) -> (bool, bool) {
+        let dt = self.anim_tick.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.05);
+        let target = self.scroll_to as f32;
+        let mut pos = self.scroll_pos + (target - self.scroll_pos) * (1.0 - (-dt / SCROLL_GLIDE_S).exp());
+        if (target - pos).abs() < 0.5 {
+            pos = target;
+        }
+        self.scroll_pos = pos;
+        let scroll = pos.round() as i32;
+        let mut moved = scroll != self.scroll;
+        if moved {
+            self.scroll = scroll;
+            self.update_hover();
+        }
+        moved |= !self.switch_anims.is_empty();
+        self.switch_anims.retain(|(_, t)| now.saturating_duration_since(*t).as_secs_f32() * 1000.0 < SWITCH_MS);
+        let more = pos != target || !self.switch_anims.is_empty();
+        self.anim_tick = more.then_some(now);
+        (moved, more)
+    }
+
+    /// How far `hit`'s switch has slid since it was clicked (0 to 1, eased),
+    /// or None if it isn't moving.
+    fn switch_progress(&self, hit: Hit) -> Option<f32> {
+        let (_, start) = self.switch_anims.iter().find(|(h, _)| *h == hit)?;
+        let t = start.elapsed().as_secs_f32() * 1000.0 / SWITCH_MS;
+        (t < 1.0).then(|| crate::geom::ease_out_cubic(t))
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
@@ -896,8 +1045,20 @@ impl Studio {
         l.hits.push((Hit::Slider(Slider::Pause), control(l.cells[CELL_PAUSE])));
         l.hits.push((Hit::Slider(Slider::Cooldown), control(l.cells[CELL_COOLDOWN])));
 
-        // Gestures.
+        // Built-in gestures: a switch line each.
         let top = l.settings.bottom + px(16.0);
+        l.builtins_head = Rect { left: left + inner, top: top + inner, right: right - inner, bottom: top + inner + px(38.0) };
+        let mut y = l.builtins_head.bottom + px(6.0);
+        for i in 0..Builtin::ALL.len() {
+            let line = Rect { left: left + inner, top: y, right: right - inner, bottom: y + px(28.0) };
+            l.hits.push((Hit::Builtin(i), Rect { right: (line.left + px(170.0)).min(line.right), ..line }));
+            l.builtin_lines.push(line);
+            y = line.bottom + px(6.0);
+        }
+        l.builtins = Rect { left, top, right, bottom: y - px(6.0) + inner };
+
+        // Gestures.
+        let top = l.builtins.bottom + px(16.0);
         l.gestures_head = Rect { left: left + inner, top: top + inner, right: right - inner, bottom: top + inner + px(38.0) };
         let head = l.gestures_head;
         l.hits.push((
@@ -948,6 +1109,7 @@ impl Studio {
             fill(hdc, Rect { left: 0, top: self.scroll, right: w, bottom: self.scroll + h }, BG);
             self.paint_header(hdc);
             self.paint_settings(hdc);
+            self.paint_builtins(hdc);
             self.paint_gestures(hdc);
             self.paint_footer(hdc);
             SetViewportOrgEx(hdc, 0, 0, null_mut());
@@ -959,7 +1121,7 @@ impl Studio {
                 let thumb_h = thumb_h.max(self.px(24.0)).min(track.height());
                 let top = track.top
                     + ((track.height() - thumb_h) as i64 * self.scroll as i64 / self.max_scroll().max(1) as i64) as i32;
-                round_fill(hdc, Rect { top, bottom: top + thumb_h, ..track }, self.px(4.0), SWITCH_OFF);
+                round_fill(hdc, Rect { top, bottom: top + thumb_h, ..track }, track.width(), SWITCH_OFF);
             }
         }
     }
@@ -992,7 +1154,7 @@ impl Studio {
         let s = &self.settings;
         let inner = self.px(INNER);
         unsafe {
-            round_fill(hdc, l.settings, self.px(10.0), PANEL);
+            self.panel(hdc, l.settings);
             let head = Rect {
                 left: l.settings.left + inner,
                 top: l.settings.top + inner - self.px(4.0),
@@ -1029,8 +1191,7 @@ impl Studio {
             let rule = hud.top - self.px(7.0);
             line(hdc, hud.left, rule, hud.right, rule, GRID, 1);
             if let Some(r) = self.rect_of(Hit::Hud) {
-                let hot = self.hovered == Some(Hit::Hud);
-                self.switch(hdc, r, s.hud, hot, false);
+                self.switch(hdc, Hit::Hud, r, s.hud, false);
             }
             let label = Rect { left: hud.left + self.px(90.0), ..hud };
             text(hdc, f.label, TEXT, "HUD", label, DT_LEFT);
@@ -1097,16 +1258,16 @@ impl Studio {
         let Some(first) = rects.first() else { return };
         let outer = rects.iter().fold(*first, |a, r| a.union(r));
         unsafe {
-            round_fill(hdc, outer, self.px(8.0), INSET);
+            round_fill(hdc, outer, self.px(12.0), INSET);
             for (hit, label, selected) in items {
                 let Some(r) = self.rect_of(*hit) else { continue };
                 let r = inset(r, self.px(3.0), self.px(3.0));
                 let hot = self.hovered == Some(*hit);
                 let color = if *selected {
-                    round_fill(hdc, r, self.px(6.0), if hot { lighten(self.accent, 0.15) } else { self.accent });
+                    round_fill(hdc, r, self.px(9.0), if hot { lighten(self.accent, 0.15) } else { self.accent });
                     on_accent(self.accent)
                 } else if hot {
-                    round_fill(hdc, r, self.px(6.0), BUTTON_HOT);
+                    round_fill(hdc, r, self.px(9.0), BUTTON_HOT);
                     TEXT
                 } else {
                     TEXT_DIM
@@ -1130,43 +1291,65 @@ impl Studio {
         let at = |t: f32| x0 + ((x1 - x0) as f32 * t).round() as i32;
         let kx = at(slider.fraction(value));
         let fill_color = if dim { mix(self.accent, PANEL, 0.6) } else { self.accent };
+        let sc = self.scale;
         unsafe {
             for i in 0..=4 {
                 let x = at(i as f32 / 4.0);
-                line(hdc, x, cy + self.px(6.0), x, cy + self.px(9.0), TRACK, 1);
+                line(hdc, x, cy + self.px(7.0), x, cy + self.px(10.0), TRACK, self.px(1.0).max(1));
             }
-            let dx = at(slider.fraction(slider.default_value()));
-            line(hdc, dx, cy - self.px(10.0), dx, cy - self.px(6.0), TEXT_FAINT, self.px(2.0).max(1));
+            // The default: a small mark above the track.
+            let dx = at(slider.fraction(slider.default_value())) as f32 + 0.5;
+            let mark = 2.0 * sc;
+            smooth::fill_round_rect(
+                hdc,
+                (dx - mark / 2.0, cy as f32 - 15.0 * sc, dx + mark / 2.0, cy as f32 - 10.0 * sc),
+                mark / 2.0,
+                TEXT_FAINT,
+                255,
+            );
             let track = Rect { left: x0, top: cy - self.px(2.0), right: x1, bottom: cy + self.px(2.0) };
-            round_fill(hdc, track, self.px(4.0), TRACK);
-            round_fill(hdc, Rect { right: kx, ..track }, self.px(4.0), fill_color);
-            let radius = if hot || dragging { knob } else { knob - self.px(1.0) };
+            round_fill(hdc, track, track.height(), TRACK);
+            round_fill(hdc, Rect { right: kx.max(track.left + track.height()), ..track }, track.height(), fill_color);
+            let (kxf, cyf) = (kx as f32 + 0.5, cy as f32 + 0.5);
+            let radius = if hot || dragging { 8.0 * sc } else { 7.0 * sc };
             if !dim && (hot || dragging) {
-                ellipse_fill(hdc, kx, cy, radius + self.px(3.0), mix(self.accent, PANEL, 0.55));
+                ellipse_fill(hdc, kxf, cyf, radius + 4.0 * sc, mix(self.accent, PANEL, 0.6));
             }
-            ellipse_fill(hdc, kx, cy, radius, if dim { TEXT_DIM } else { TEXT });
+            // A thin dark rim so the light knob reads on the accent fill.
+            ellipse_fill(hdc, kxf, cyf, radius + 1.0 * sc, mix(BG, PANEL, 0.5));
+            ellipse_fill(hdc, kxf, cyf, radius, if dim { TEXT_DIM } else { TEXT });
         }
     }
 
-    /// An on/off switch at the left of `r`, with its state beside it.
-    unsafe fn switch(&self, hdc: HDC, r: Rect, on: bool, hot: bool, dim: bool) {
+    /// An on/off switch for `hit` at the left of `r`, with its state beside
+    /// it. Just after a click the knob slides over and the track blends.
+    unsafe fn switch(&self, hdc: HDC, hit: Hit, r: Rect, on: bool, dim: bool) {
+        let hot = self.hovered == Some(hit);
         let cy = (r.top + r.bottom) / 2;
         let (w, h) = (self.px(38.0), self.px(20.0));
         let track = Rect { left: r.left, top: cy - h / 2, right: r.left + w, bottom: cy - h / 2 + h };
-        let color = match (on, hot) {
-            (true, false) => self.accent,
-            (true, true) => lighten(self.accent, 0.15),
-            (false, false) => SWITCH_OFF,
-            (false, true) => lighten(SWITCH_OFF, 0.15),
-        };
+        let lift = |c: COLORREF| if hot { lighten(c, 0.15) } else { c };
+        // 0 = off, 1 = on, in between while it moves.
+        let t = self.switch_progress(hit).map_or(if on { 1.0 } else { 0.0 }, |p| if on { p } else { 1.0 - p });
+        let color = mix(lift(SWITCH_OFF), lift(self.accent), t);
         let color = if dim { mix(color, PANEL, 0.4) } else { color };
-        let knob_r = h / 2 - self.px(3.0);
-        let kx = if on { track.right - h / 2 } else { track.left + h / 2 };
+        let (half, sc) = (h as f32 / 2.0, self.scale);
+        let knob_r = half - 3.0 * sc;
+        let kx = track.left as f32 + half + (w as f32 - 2.0 * half) * t;
         unsafe {
             round_fill(hdc, track, h, color);
-            ellipse_fill(hdc, kx, cy, knob_r, if on { on_accent(self.accent) } else { TEXT_SOFT });
+            ellipse_fill(hdc, kx, track.top as f32 + half, knob_r, mix(TEXT_SOFT, on_accent(self.accent), t));
             let label = Rect { left: track.right + self.px(10.0), ..r };
             text(hdc, self.fonts.label, if on { TEXT } else { TEXT_DIM }, if on { "On" } else { "Off" }, label, DT_LEFT);
+        }
+    }
+
+    /// A section's card: the panel color with a faint edge.
+    unsafe fn panel(&self, hdc: HDC, r: Rect) {
+        let round = self.px(20.0);
+        unsafe {
+            round_fill(hdc, r, round, PANEL);
+            round_frame(hdc, r, round, self.px(1.0).max(1) as f32, PANEL_EDGE);
         }
     }
 
@@ -1179,8 +1362,31 @@ impl Studio {
             Kind::Danger => (if hot { DANGER } else { BUTTON }, if hot { TEXT } else { DANGER }),
         };
         unsafe {
-            round_fill(hdc, r, self.px(6.0), bg);
+            round_fill(hdc, r, self.px(10.0), bg);
             text(hdc, self.fonts.label, fg, label, inset(r, self.px(6.0), 0), DT_CENTER);
+        }
+    }
+
+    unsafe fn paint_builtins(&self, hdc: HDC) {
+        let l = &self.layout;
+        let f = &self.fonts;
+        let head = l.builtins_head;
+        unsafe {
+            self.panel(hdc, l.builtins);
+            let title = Rect { bottom: head.top + self.px(22.0), ..head };
+            text(hdc, f.heading, TEXT, "Built-in gestures", title, DT_LEFT);
+            let sub = Rect { top: head.top + self.px(22.0), ..head };
+            text(hdc, f.small, TEXT_DIM, BUILTINS_NOTE, sub, DT_LEFT);
+            for (i, (b, line)) in Builtin::ALL.iter().zip(&l.builtin_lines).enumerate() {
+                let on = self.settings.builtin_on(*b);
+                if let Some(r) = self.rect_of(Hit::Builtin(i)) {
+                    self.switch(hdc, Hit::Builtin(i), r, on, false);
+                }
+                let label = Rect { left: line.left + self.px(90.0), ..*line };
+                text(hdc, f.label, if on { TEXT } else { TEXT_DIM }, b.label(), label, DT_LEFT);
+                let how = Rect { left: line.left + self.px(260.0), ..*line };
+                text(hdc, f.small, if on { TEXT_DIM } else { TEXT_FAINT }, b.how(), how, DT_LEFT);
+            }
         }
     }
 
@@ -1189,7 +1395,7 @@ impl Studio {
         let f = &self.fonts;
         let head = l.gestures_head;
         unsafe {
-            round_fill(hdc, l.gestures, self.px(10.0), PANEL);
+            self.panel(hdc, l.gestures);
             let title = Rect { bottom: head.top + self.px(22.0), ..head };
             text(hdc, f.heading, TEXT, &format!("Gestures ({})", self.gestures.len()), title, DT_LEFT);
             let sub = Rect { top: head.top + self.px(22.0), right: head.right - self.px(200.0), ..head };
@@ -1216,11 +1422,15 @@ impl Studio {
                 cap(p.sens.left + self.px(12.0), "SENSITIVITY");
                 cap(p.action.left + self.px(12.0), "MANAGE");
             }
+            // Only the rows in view: keeps each frame of a scroll glide cheap.
+            let (top, bottom) = (self.scroll, self.scroll + l.height);
             for (i, (g, row)) in self.gestures.iter().zip(&l.rows).enumerate() {
-                self.paint_row(hdc, i, g, *row);
+                if row.bottom + self.px(4.0) >= top && row.top - self.px(4.0) <= bottom {
+                    self.paint_row(hdc, i, g, *row);
+                }
             }
             if let Some(e) = l.empty {
-                round_fill(hdc, e, self.px(8.0), ROW);
+                round_fill(hdc, e, self.px(14.0), ROW);
                 let line = |top: f32, h: f32| Rect { top: e.top + self.px(top), bottom: e.top + self.px(top + h), ..e };
                 text(hdc, f.heading, TEXT, "No gestures yet", line(18.0, 24.0), DT_CENTER);
                 text(
@@ -1247,11 +1457,11 @@ impl Studio {
         let needs = gestures::required_score(self.tolerance(), sens);
         unsafe {
             if capturing {
-                round_fill(hdc, inflate(row, self.px(2.0)), self.px(10.0), self.accent);
+                round_fill(hdc, inflate(row, self.px(2.0)), self.px(18.0), self.accent);
             }
-            round_fill(hdc, row, self.px(8.0), if off { ROW_OFF } else { ROW });
+            round_fill(hdc, row, self.px(14.0), if off { ROW_OFF } else { ROW });
 
-            round_fill(hdc, p.preview, self.px(6.0), INSET);
+            round_fill(hdc, p.preview, self.px(10.0), INSET);
             self.paint_shape(hdc, p.preview, g, off);
 
             // What it does and how it was recorded.
@@ -1277,7 +1487,7 @@ impl Studio {
             text(hdc, f.mono, TEXT_FAINT, &format!("#{}", i + 1), line(64.0, 16.0), DT_LEFT);
 
             // Enabled.
-            self.switch(hdc, p.switch, g.enabled, self.hovered == Some(Hit::Enabled(i)), false);
+            self.switch(hdc, Hit::Enabled(i), p.switch, g.enabled, false);
 
             // Sensitivity.
             let top = Rect { bottom: p.sens.top + self.px(22.0), ..p.sens };
@@ -1312,45 +1522,43 @@ impl Studio {
             line(hdc, r.left + self.px(6.0), cy as i32, r.right - self.px(6.0), cy as i32, GRID, 1);
             line(hdc, cx as i32, r.top + self.px(6.0), cx as i32, r.bottom - self.px(6.0), GRID, 1);
 
+            // Fitted in floating point: every recorded point keeps its
+            // sub-pixel position in the antialiased stroke.
+            let sc = self.scale;
             let area = inset(r, self.px(14.0), self.px(12.0));
             let k = (area.width() as f32 / (max_x - min_x).max(1e-3)).min(area.height() as f32 / (max_y - min_y).max(1e-3));
             let (mx, my) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
-            let to = |&(x, y): &(f32, f32)| POINT { x: (cx + (x - mx) * k).round() as i32, y: (cy + (y - my) * k).round() as i32 };
+            let to = |&(x, y): &(f32, f32)| (cx + (x - mx) * k, cy + (y - my) * k);
             let main = if off { TEXT_DIM } else { self.accent };
-            let faint = if off { TEXT_FAINT } else { mix(self.accent, INSET, 0.55) };
+            let faint = if off { TEXT_FAINT } else { mix(self.accent, INSET, 0.5) };
 
             // The other samples underneath, so the first stays readable.
             for s in g.samples.iter().skip(1) {
-                let pts: Vec<POINT> = s.points.iter().map(to).collect();
-                polyline(hdc, &pts, faint, self.px(1.0).max(1));
+                let pts: Vec<(f32, f32)> = s.points.iter().map(to).collect();
+                smooth::stroke_polyline(hdc, &pts, 1.25 * sc, faint, 255);
             }
             let Some(first) = g.samples.first() else { return };
-            let pts: Vec<POINT> = first.points.iter().map(to).collect();
-            polyline(hdc, &pts, main, self.px(2.0).max(2));
-            if let Some(start) = pts.first() {
-                ellipse_fill(hdc, start.x, start.y, self.px(3.5).max(2), if off { TEXT_DIM } else { TEXT });
+            let pts: Vec<(f32, f32)> = first.points.iter().map(to).collect();
+            smooth::stroke_polyline(hdc, &pts, 2.25 * sc, main, 255);
+            if let Some(&(sx, sy)) = pts.first() {
+                // A ring in the well's color keeps the dot clear of the stroke.
+                ellipse_fill(hdc, sx, sy, 4.5 * sc, INSET);
+                ellipse_fill(hdc, sx, sy, 3.25 * sc, if off { TEXT_DIM } else { TEXT });
             }
             // The arrow points along the last few pixels of the path.
-            if let Some(end) = pts.last() {
-                let back = pts.iter().rev().find(|p| {
-                    let (dx, dy) = ((end.x - p.x) as f32, (end.y - p.y) as f32);
-                    dx * dx + dy * dy >= (self.px(6.0) as f32).powi(2)
-                });
-                if let Some(back) = back {
-                    let (dx, dy) = ((end.x - back.x) as f32, (end.y - back.y) as f32);
+            if let Some(&(ex, ey)) = pts.last() {
+                let reach = 6.0 * sc;
+                let back = pts.iter().rev().find(|&&(x, y)| (ex - x).powi(2) + (ey - y).powi(2) >= reach * reach);
+                if let Some(&(bx0, by0)) = back {
+                    let (dx, dy) = (ex - bx0, ey - by0);
                     let len = (dx * dx + dy * dy).sqrt();
                     let (ux, uy) = (dx / len, dy / len);
-                    let a = self.px(9.0) as f32;
-                    let (ex, ey) = (end.x as f32, end.y as f32);
-                    let tip = POINT { x: (ex + ux * a * 0.45) as i32, y: (ey + uy * a * 0.45) as i32 };
+                    let a = 9.0 * sc;
+                    let tip = (ex + ux * a * 0.45, ey + uy * a * 0.45);
                     let (bx, by) = (ex - ux * a * 0.6, ey - uy * a * 0.6);
                     let side = a * 0.5;
-                    let tri = [
-                        tip,
-                        POINT { x: (bx - uy * side) as i32, y: (by + ux * side) as i32 },
-                        POINT { x: (bx + uy * side) as i32, y: (by - ux * side) as i32 },
-                    ];
-                    polygon_fill(hdc, &tri, main);
+                    let tri = [tip, (bx - uy * side, by + ux * side), (bx + uy * side, by - ux * side)];
+                    smooth::fill_polygon(hdc, &tri, main);
                 }
             }
         }
@@ -1414,53 +1622,22 @@ unsafe fn fill(hdc: HDC, r: Rect, color: COLORREF) {
     }
 }
 
-unsafe fn round_fill(hdc: HDC, r: Rect, radius: i32, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(brush);
-    }
+fn edges(r: Rect) -> (f32, f32, f32, f32) {
+    (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32)
 }
 
-unsafe fn ellipse_fill(hdc: HDC, cx: i32, cy: i32, radius: i32, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        Ellipse(hdc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(brush);
-    }
+/// A rounded rectangle; `round` is the corner's diameter, as in GDI's RoundRect.
+unsafe fn round_fill(hdc: HDC, r: Rect, round: i32, color: COLORREF) {
+    unsafe { smooth::fill_round_rect(hdc, edges(r), round as f32 / 2.0, color, 255) };
 }
 
-unsafe fn polygon_fill(hdc: HDC, pts: &[POINT], color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(brush);
-    }
+/// A hairline border just inside a rounded rectangle (`round` as above).
+unsafe fn round_frame(hdc: HDC, r: Rect, round: i32, width: f32, color: COLORREF) {
+    unsafe { smooth::stroke_round_rect(hdc, edges(r), round as f32 / 2.0, width, color, 255) };
 }
 
-unsafe fn polyline(hdc: HDC, pts: &[POINT], color: COLORREF, width: i32) {
-    if pts.len() < 2 {
-        return;
-    }
-    unsafe {
-        let pen = CreatePen(PS_SOLID, width, color);
-        let old = SelectObject(hdc, pen);
-        Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-        SelectObject(hdc, old);
-        DeleteObject(pen);
-    }
+unsafe fn ellipse_fill(hdc: HDC, cx: f32, cy: f32, radius: f32, color: COLORREF) {
+    unsafe { smooth::fill_circle(hdc, cx, cy, radius, color, 255) };
 }
 
 unsafe fn line(hdc: HDC, x0: i32, y0: i32, x1: i32, y1: i32, color: COLORREF, width: i32) {
@@ -1483,7 +1660,10 @@ unsafe fn text(hdc: HDC, font: HFONT, color: COLORREF, s: &str, r: Rect, align: 
         SetBkMode(hdc, TRANSPARENT as _);
         SetTextColor(hdc, color);
         let mut rc = r.to_win();
-        DrawTextW(hdc, wide(s).as_ptr(), -1, &mut rc, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        // No clipping: descenders may hang a pixel below a tight line. The
+        // ellipsis still keeps text inside its width.
+        let flags = align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_NOCLIP;
+        DrawTextW(hdc, wide(s).as_ptr(), -1, &mut rc, flags);
         SelectObject(hdc, old);
     }
 }
@@ -1687,7 +1867,12 @@ unsafe extern "system" fn studio_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             refresh();
             0
         }
+        WM_TIMER if wparam == ANIM_TIMER => {
+            animation_frame();
+            0
+        }
         WM_DESTROY => {
+            unsafe { KillTimer(hwnd, ANIM_TIMER) };
             let studio = STUDIO.with_borrow_mut(|s| s.take());
             WINDOW.set(null_mut());
             if let Some(s) = studio {
@@ -1700,5 +1885,202 @@ unsafe extern "system" fn studio_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recognizer::Sample;
+    use std::time::Duration;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, GdiFlush,
+    };
+
+    const AMBER: COLORREF = rgb(222, 150, 40);
+
+    /// Three wobbly takes of `f(t)` for t in 0..1, as the recorder stores them.
+    fn takes(f: impl Fn(f32) -> (f32, f32)) -> Vec<Sample> {
+        (0..3)
+            .map(|k| {
+                let wob = 0.02 * k as f32;
+                let points = (0..crate::recognizer::POINTS)
+                    .map(|i| {
+                        let t = i as f32 / (crate::recognizer::POINTS - 1) as f32;
+                        let (x, y) = f(t);
+                        (x + wob * (t * 9.0).sin(), y + wob * (t * 7.0).cos())
+                    })
+                    .collect();
+                Sample { points, size: 180.0 + 20.0 * k as f32 }
+            })
+            .collect()
+    }
+
+    /// A studio over made-up gestures (no user files), at `scale`.
+    fn studio(scale: f32) -> Studio {
+        use std::f32::consts::TAU;
+        let circle = takes(|t| ((t * TAU).cos() * 0.5, (t * TAU).sin() * 0.5));
+        let zigzag = takes(|t| {
+            let u = (t * 4.0).fract();
+            (t - 0.5, if (t * 4.0) as i32 % 2 == 0 { u } else { 1.0 - u } * 0.4)
+        });
+        let spiral = takes(|t| ((t * TAU * 2.0).cos() * t * 0.5, (t * TAU * 2.0).sin() * t * 0.5));
+        let ell = takes(|t| if t < 0.5 { (0.0, t * 2.0 - 1.0) } else { ((t - 0.5) * 1.2, 0.0) });
+        let next_desktop = Action::Keys { vk: 0x27, mods: gestures::MOD_WIN | gestures::MOD_CTRL };
+        let all = vec![
+            Gesture::new(Action::Launcher, circle),
+            Gesture { sensitivity: 1.35, ..Gesture::new(next_desktop, zigzag) },
+            Gesture { enabled: false, ..Gesture::new(Action::QuickNote, spiral) },
+            Gesture::new(Action::SwapWindows, ell),
+        ];
+        let dir = "C:\\Users\\example\\AppData\\Local\\StackFan";
+        Studio {
+            scale,
+            fonts: Fonts::new(scale),
+            accent: AMBER,
+            gestures: Arc::new(all),
+            settings: Settings::default(),
+            files: [format!("{dir}\\gestures.txt"), format!("{dir}\\settings.txt")],
+            layout: Layout::default(),
+            scroll: 0,
+            scroll_pos: 0.0,
+            scroll_to: 0,
+            switch_anims: Vec::new(),
+            anim_tick: None,
+            hovered: None,
+            pressed: None,
+            drag: None,
+            mouse: None,
+            tracking_leave: false,
+            capturing: None,
+        }
+    }
+
+    /// Paints `s` off screen with the window's own painting code; returns
+    /// the pixels as 0x00RRGGBB, top row first.
+    fn render(s: &Studio, w: i32, h: i32) -> Vec<u32> {
+        unsafe {
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let dc = CreateCompatibleDC(null_mut());
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bmp.is_null());
+            let old = SelectObject(dc, bmp);
+            s.paint(dc, w, h);
+            GdiFlush();
+            let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+            let px = px.iter().map(|p| p & 0xFF_FFFF).collect();
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            px
+        }
+    }
+
+    fn rgb_of(c: COLORREF) -> u32 {
+        (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF
+    }
+
+    /// With STACKFAN_STUDIO_QA set, keeps the frame as a .bmp under
+    /// target/studio-qa to look at.
+    fn keep(name: &str, px: &[u32], w: i32, h: i32) {
+        if std::env::var_os("STACKFAN_STUDIO_QA").is_none() {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("studio-qa");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        for v in [54 + px.len() as u32 * 4, 0, 54, 40] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&(-h).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
+        for p in px {
+            out.extend_from_slice(&(p | 0xFF00_0000).to_le_bytes());
+        }
+        std::fs::write(dir.join(format!("{name}.bmp")), out).unwrap();
+    }
+
+    #[test]
+    fn studio_paints_at_every_scale_with_smooth_shapes_in_place() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75] {
+            let mut s = studio(scale);
+            let (w, h) = ((WIN_W * scale) as i32, (WIN_H * scale) as i32);
+            s.layout(w, h);
+            assert!(s.max_scroll() > 0, "the sample is taller than the window");
+            s.hovered = Some(Hit::Slider(Slider::Tolerance));
+            // One switch caught partway through its slide.
+            s.switch_anims.push((Hit::Enabled(1), Instant::now() - Duration::from_millis(40)));
+            for scroll in [0, s.max_scroll() / 2, s.max_scroll()] {
+                s.scroll = scroll;
+                let px = render(&s, w, h);
+                keep(&format!("studio-{:.0}pct-scroll{scroll}", scale * 100.0), &px, w, h);
+                let at = |x: i32, y: i32| px[((y - scroll) * w + x) as usize];
+                let visible = |r: &Rect| r.top - scroll >= 2 && r.bottom - scroll < h;
+
+                for (i, row) in s.layout.rows.iter().enumerate().filter(|(_, r)| visible(r)) {
+                    let p = row_parts(*row, |v| s.px(v));
+                    // GDI+ shapes land where GDI puts things when scrolled:
+                    // the preview well's inside, and the gap above the row.
+                    let inside = at(p.preview.left + s.px(5.0), p.preview.top + s.px(5.0));
+                    assert_eq!(inside, rgb_of(INSET), "row {i} preview at {scale} scroll {scroll}");
+                    let gap = at(p.preview.right + s.px(8.0), row.top - 2);
+                    assert_eq!(gap, rgb_of(PANEL), "gap above row {i} at {scale} scroll {scroll}");
+                    // Antialiased strokes: many blended colors in the well.
+                    let mut colors: Vec<u32> = (p.preview.top..p.preview.bottom)
+                        .flat_map(|y| (p.preview.left..p.preview.right).map(move |x| (x, y)))
+                        .map(|(x, y)| at(x, y))
+                        .collect();
+                    colors.sort_unstable();
+                    colors.dedup();
+                    assert!(colors.len() > 40, "row {i} preview has only {} colors at {scale}", colors.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn builtins_note_has_no_stray_gap() {
+        assert!(!BUILTINS_NOTE.contains("  "));
+    }
+
+    #[test]
+    fn scroll_glides_to_its_target_then_stops() {
+        let mut s = studio(1.25);
+        s.layout((WIN_W * 1.25) as i32, (WIN_H * 1.25) as i32);
+        let start = Instant::now();
+        s.scroll_to = s.max_scroll();
+        s.anim_tick = Some(start);
+        let (mx, my) = (s.px(400.0), s.px(300.0));
+        s.mouse = Some((mx, my));
+        let (mut t, mut last, mut frames) = (start, 0, 0);
+        loop {
+            t += Duration::from_millis(ANIM_FRAME_MS as u64);
+            let (_, more) = s.step(t);
+            assert!(s.scroll >= last, "never goes back");
+            last = s.scroll;
+            // Hover always follows what is drawn now.
+            assert_eq!(s.hovered, s.hit_at(mx, my));
+            frames += 1;
+            if !more {
+                break;
+            }
+            assert!(frames < 200, "settles");
+        }
+        assert_eq!(s.scroll, s.max_scroll());
+        assert!(frames > 3, "glides rather than jumps");
+        assert!(s.anim_tick.is_none(), "the timer stops once settled");
+        // Idle: nothing moves, nothing to repaint.
+        assert_eq!(s.step(t + Duration::from_millis(500)), (false, false));
     }
 }

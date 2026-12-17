@@ -17,6 +17,10 @@
 //! A card can be dragged. Flicking it (or dragging it well away) throws it off
 //! and closes that window, as does the X badge on the hovered card. A short
 //! drag snaps back.
+//!
+//! Keys (see vim_input): h/j/k/l or the arrows select a card, `f` shows letter
+//! hints, Enter brings the selected card forward, `x` closes its window (`x x`
+//! for one running as administrator), `?` shows help and Esc closes.
 
 use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
@@ -49,9 +53,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::geom::{self, Rect, RectF, clamp01, ease_in_out_cubic, ease_out_cubic, lerp};
 use crate::stack::{self, WinInfo};
 use crate::win::{self, rgb, wide};
+use crate::vim_input::{self, Session, Step};
+use crate::vim_keys::{Surface, Target};
 use crate::{hooks, log};
 
 const MAX_CARDS: usize = 7;
+/// The Shift bit in a mouse message's wparam.
+const MK_SHIFT: usize = 0x0004;
 
 // Animation timing, in milliseconds.
 const OPEN_MS: f32 = 320.0;
@@ -110,6 +118,33 @@ enum Item {
     /// Thumbnail of the target window, drawn exactly over the real one.
     Lid,
     Card(usize),
+}
+
+/// A thumbnail's properties as DWM gets them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ThumbProps {
+    dest: Rect,
+    src: Rect,
+    opacity: u8,
+    visible: bool,
+}
+
+impl ThumbProps {
+    fn new(dest: RectF, src: RECT, opacity: f32) -> ThumbProps {
+        ThumbProps {
+            dest: dest.to_rect(),
+            src: Rect::from(src),
+            opacity: opacity.round().clamp(0.0, 255.0) as u8,
+            visible: opacity >= 1.0,
+        }
+    }
+}
+
+/// A registered thumbnail and what DWM last accepted for it.
+struct Thumb {
+    item: Item,
+    id: isize,
+    pushed: Option<ThumbProps>,
 }
 
 struct Card {
@@ -193,15 +228,27 @@ struct Fan {
     last_tick: Instant,
     /// Thumbnail stacking order (bottom to top) and the registered handles.
     order: Vec<Item>,
-    thumbs: Vec<(Item, isize)>,
+    thumbs: Vec<Thumb>,
+    /// Backdrop alpha last set, so an unchanged one isn't sent again.
+    backdrop_shown: Option<u8>,
+    /// Frames pushed to DWM and thumbnail updates sent, for the log.
+    pushes: u32,
+    thumb_updates: u32,
     scale: f32,
     font: HFONT,
     accent: COLORREF,
+    /// Keyboard selection, hints and help.
+    vim: Session,
+    /// Something only the chrome shows changed (selection, hints, status).
+    redraw: bool,
 }
 
 thread_local! {
     static LAYERS: Cell<Option<Layers>> = const { Cell::new(None) };
     static FAN: RefCell<Option<Fan>> = const { RefCell::new(None) };
+    /// How the card being picked comes forward: Shift held on the click makes it
+    /// take the circled window's place; otherwise it keeps its own size.
+    static PICK: Cell<stack::Pick> = const { Cell::new(stack::Pick::KeepSize) };
 }
 
 /// Creates the (hidden) overlay windows. Call once on the UI thread.
@@ -326,9 +373,14 @@ pub fn open_at(x: i32, y: i32) {
             last_tick: now,
             order: Vec::new(),
             thumbs: Vec::new(),
+            backdrop_shown: None,
+            pushes: 0,
+            thumb_updates: 0,
             scale,
             font,
             accent: accent_color(),
+            vim: Session::new(Surface::Fan, (x - mon.left, y - mon.top)),
+            redraw: false,
         };
         FAN.with_borrow_mut(|f| *f = Some(fan));
         hooks::set_fan_open(true);
@@ -348,6 +400,53 @@ pub fn open_at(x: i32, y: i32) {
 
 pub fn is_open() -> bool {
     FAN.with_borrow(|f| f.is_some())
+}
+
+/// Repaints the chrome (the status line changed).
+pub fn redraw() {
+    FAN.with_borrow_mut(|f| {
+        if let Some(fan) = f.as_mut() {
+            fan.redraw = true;
+        }
+    });
+}
+
+/// A key forwarded by the hook (see vim_input).
+pub fn on_key(packed: isize) {
+    let pick = FAN.with_borrow_mut(|f| {
+        let fan = f.as_mut()?;
+        if matches!(fan.phase, Phase::Closing { .. }) {
+            return None;
+        }
+        let targets = fan.targets();
+        let step = fan.vim.key(packed, &targets, |_| Ok(()));
+        fan.redraw = true;
+        match step {
+            Step::Activate(id) => {
+                let i = fan.card_of(id)?;
+                PICK.set(stack::Pick::KeepSize);
+                fan.start_closing(Some(i));
+                return Some(());
+            }
+            Step::Dismiss => fan.start_closing(None),
+            Step::Closing(id) => {
+                // window_close already asked it to close; the card just goes.
+                if let Some(i) = fan.card_of(id) {
+                    fan.close_card(i, (0.0, -FLY_SPEED * fan.scale));
+                    fan.cards[i].close_pending = false;
+                    let targets = fan.targets();
+                    fan.vim.refresh(&targets);
+                }
+            }
+            Step::Nothing | Step::Redraw | Step::Search => {}
+        }
+        None
+    });
+    if pick.is_some() {
+        // A keyboard pick has no click to grant the foreground, so make this
+        // process the source of the latest input first.
+        crate::corner::send_keys(&[crate::corner::key(0xE8, false), crate::corner::key(0xE8, true)]);
+    }
 }
 
 /// Closes the fan without choosing a window.
@@ -470,10 +569,11 @@ fn finish(layers: Layers, selected: Option<usize>) {
         match selected {
             Some(i) => {
                 let card = &fan.cards[i];
-                stack::place_like(card.info.hwnd, fan.target);
+                let pick = PICK.get();
+                stack::bring_forward(card.info.hwnd, fan.target, pick);
                 // Allowed because the click on a card made this process the foreground one.
                 let focused = SetForegroundWindow(card.info.hwnd) != 0;
-                log!("selected \"{}\" (focused={focused})", card.info.title);
+                log!("selected \"{}\" ({pick:?}, focused={focused})", card.info.title);
             }
             // Hand focus back to the target if a click on the backdrop took it.
             None if ours => {
@@ -481,8 +581,9 @@ fn finish(layers: Layers, selected: Option<usize>) {
             }
             None => {}
         }
-        for &(_, id) in &fan.thumbs {
-            DwmUnregisterThumbnail(id);
+        log!("fan: {} frame(s) pushed, {} thumbnail update(s)", fan.pushes, fan.thumb_updates);
+        for t in &fan.thumbs {
+            DwmUnregisterThumbnail(t.id);
         }
         for h in [layers.chrome, layers.cards, layers.backdrop] {
             ShowWindow(h, SW_HIDE);
@@ -512,11 +613,14 @@ impl Fan {
                 None => self.hit_test(x, y),
             };
             self.badge_hot = self.drag.is_none() && self.hovered.is_some_and(|i| self.badge_rect(i).contains(x, y));
+            let over = self.hovered.filter(|_| self.drag.is_none()).map(|i| self.cards[i].info.hwnd as isize);
+            self.redraw |= self.vim.pointer((x as i32, y as i32), over);
         }
 
         let mut changed = !matches!(self.phase, Phase::Open)
             || self.hovered != hovered_before
-            || self.badge_hot != badge_before;
+            || self.badge_hot != badge_before
+            || std::mem::take(&mut self.redraw);
         let mut finished = None;
         let mut now_open = false;
         match &self.phase {
@@ -592,8 +696,9 @@ impl Fan {
 
         // Hover lift eases toward 1 for the hovered card and 0 for the rest.
         let k = 1.0 - (-dt * 18.0).exp();
+        let lifted = self.highlighted();
         for (i, c) in self.cards.iter_mut().enumerate() {
-            let goal = if self.hovered == Some(i) { 1.0 } else { 0.0 };
+            let goal = if lifted == Some(i) { 1.0 } else { 0.0 };
             if (goal - c.lift).abs() > 0.002 {
                 c.lift += (goal - c.lift) * k;
                 changed = true;
@@ -628,6 +733,33 @@ impl Fan {
         // Hand the mouse back to circle detection right away instead of after the
         // closing animation, so a new circle can follow immediately.
         hooks::set_fan_open(false);
+    }
+
+    /// The cards the keys can reach: still in the fan, as drawn now.
+    fn targets(&self) -> Vec<Target> {
+        self.cards
+            .iter()
+            .filter(|c| !c.closed && c.opacity > 128.0)
+            .map(|c| Target { id: c.info.hwnd as isize, rect: c.shown.to_rect() })
+            .collect()
+    }
+
+    fn card_of(&self, id: isize) -> Option<usize> {
+        self.cards.iter().position(|c| c.info.hwnd as isize == id && !c.closed)
+    }
+
+    /// The card outlined in the accent color and lifted: the keyboard's (or
+    /// the moved pointer's) selection, which is what `x` closes. Without one,
+    /// the card under a pointer that hasn't moved still lifts, but isn't selected.
+    fn highlighted(&self) -> Option<usize> {
+        match self.vim.keys.selected() {
+            Some(id) => self.card_of(id),
+            None => self.hovered,
+        }
+    }
+
+    fn selected_card(&self) -> Option<usize> {
+        self.vim.keys.selected().and_then(|id| self.card_of(id))
     }
 
     /// Throws card `i` away at velocity `fly`; its window closes once it has flown off.
@@ -695,8 +827,8 @@ impl Fan {
             return;
         }
         unsafe {
-            for (_, id) in self.thumbs.drain(..) {
-                DwmUnregisterThumbnail(id);
+            for t in self.thumbs.drain(..) {
+                DwmUnregisterThumbnail(t.id);
             }
             for &item in &order {
                 let src = match item {
@@ -705,35 +837,44 @@ impl Fan {
                 };
                 let mut id = 0isize;
                 if DwmRegisterThumbnail(dest, src, &mut id) == 0 {
-                    self.thumbs.push((item, id));
+                    self.thumbs.push(Thumb { item, id, pushed: None });
                 }
             }
         }
         self.order = order;
     }
 
-    fn push_to_dwm(&self, layers: Layers) {
+    /// Sends DWM what changed this frame: only thumbnails whose place,
+    /// opacity or visibility differ from what it last accepted, and the
+    /// backdrop alpha if it moved. The overlays are repainted as before.
+    fn push_to_dwm(&mut self, layers: Layers) {
+        let (cards, anchor, lid_src, lid_opacity) = (&self.cards, self.anchor, self.lid_src, self.lid_opacity);
+        let props = |item: Item| match item {
+            Item::Lid => ThumbProps::new(anchor, lid_src, lid_opacity),
+            Item::Card(i) => ThumbProps::new(cards[i].shown, cards[i].src, cards[i].opacity),
+        };
+        self.thumb_updates += push_changed(&mut self.thumbs, props, |id, p| {
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_RECTSOURCE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: p.dest.to_win(),
+                rcSource: p.src.to_win(),
+                opacity: p.opacity,
+                fVisible: p.visible as _,
+                fSourceClientAreaOnly: 0,
+            };
+            unsafe { DwmUpdateThumbnailProperties(id, &props) >= 0 }
+        }) as u32;
+        self.pushes += 1;
         unsafe {
-            for &(item, id) in &self.thumbs {
-                let (rect, src, opacity) = match item {
-                    Item::Lid => (self.anchor, self.lid_src, self.lid_opacity),
-                    Item::Card(i) => (self.cards[i].shown, self.cards[i].src, self.cards[i].opacity),
-                };
-                let props = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_RECTDESTINATION
-                        | DWM_TNP_RECTSOURCE
-                        | DWM_TNP_OPACITY
-                        | DWM_TNP_VISIBLE
-                        | DWM_TNP_SOURCECLIENTAREAONLY,
-                    rcDestination: rect.to_rect().to_win(),
-                    rcSource: src,
-                    opacity: opacity.round().clamp(0.0, 255.0) as u8,
-                    fVisible: (opacity >= 1.0) as _,
-                    fSourceClientAreaOnly: 0,
-                };
-                DwmUpdateThumbnailProperties(id, &props);
+            let alpha = self.backdrop_alpha.round() as u8;
+            if self.backdrop_shown != Some(alpha) {
+                let ok = SetLayeredWindowAttributes(layers.backdrop, 0, alpha, LWA_ALPHA) != 0;
+                self.backdrop_shown = ok.then_some(alpha);
             }
-            SetLayeredWindowAttributes(layers.backdrop, 0, self.backdrop_alpha.round() as u8, LWA_ALPHA);
             let canvas = self.canvas.to_win();
             InvalidateRect(layers.cards, &canvas, 0);
             InvalidateRect(layers.chrome, &canvas, 0);
@@ -787,8 +928,9 @@ impl Fan {
                 if c.opacity <= 128.0 || c.closed {
                     continue;
                 }
-                let hot = self.hovered == Some(i) || selected == Some(i);
-                let outer = c.shown.inflate(self.ring_width(hot)).to_rect();
+                let hot = self.selected_card() == Some(i) || selected == Some(i);
+                let lifted = self.highlighted() == Some(i);
+                let outer = c.shown.inflate(self.ring_width(hot || lifted)).to_rect();
                 let rgn = rect_rgn(outer);
                 let inner = rect_rgn(c.shown.to_rect());
                 CombineRgn(rgn, rgn, inner, RGN_DIFF);
@@ -796,7 +938,7 @@ impl Fan {
                 for above in &self.order[pos + 1..] {
                     let cover = match *above {
                         Item::Card(j) if self.cards[j].opacity > 128.0 => {
-                            self.cards[j].shown.inflate(self.ring_width(self.hovered == Some(j))).to_rect()
+                            self.cards[j].shown.inflate(self.ring_width(self.highlighted() == Some(j))).to_rect()
                         }
                         Item::Lid if self.lid_opacity > 128.0 => self.anchor.to_rect(),
                         _ => continue,
@@ -815,7 +957,24 @@ impl Fan {
                 if self.drag.as_ref().is_none_or(|d| !d.moved) {
                     self.paint_badge(hdc, i);
                 }
+            }
+            if let Some(i) = self.highlighted() {
                 self.paint_label(hdc, &self.cards[i]);
+            }
+            if matches!(self.phase, Phase::Closing { .. }) {
+                return;
+            }
+            let s = self.scale;
+            let cards = &self.cards;
+            vim_input::paint_hints(hdc, self.font, s, &self.vim.keys, |id| {
+                cards.iter().find(|c| c.info.hwnd as isize == id && !c.closed).map(|c| c.shown.to_rect())
+            });
+            let status = self.vim.status(|id| win::title(id as HWND));
+            let top = (self.anchor.bottom() - 56.0 * s).round() as i32;
+            let (cx, _) = self.anchor.center();
+            vim_input::paint_status(hdc, self.font, s, &status, cx.round() as i32, top, (self.anchor.w as i32).max((480.0 * s) as i32));
+            if self.vim.keys.mode() == crate::vim_keys::Mode::Help {
+                vim_input::paint_help(hdc, self.font, s, Surface::Fan, self.anchor.to_rect());
             }
         }
     }
@@ -892,6 +1051,26 @@ pub(crate) fn source_crop(hwnd: HWND) -> RECT {
 
 /// Eases `v` toward `goal` by fraction `k`, snapping once within `eps`.
 /// Returns whether it moved.
+/// Sends each thumbnail's properties with `send` where they differ from what
+/// it last accepted. A refused update isn't remembered, so it's sent again
+/// next time. Returns how many were sent.
+fn push_changed(
+    thumbs: &mut [Thumb],
+    props: impl Fn(Item) -> ThumbProps,
+    mut send: impl FnMut(isize, &ThumbProps) -> bool,
+) -> usize {
+    let mut sent = 0;
+    for t in thumbs {
+        let p = props(t.item);
+        if t.pushed == Some(p) {
+            continue;
+        }
+        sent += 1;
+        t.pushed = send(t.id, &p).then_some(p);
+    }
+    sent
+}
+
 fn approach(v: &mut f32, goal: f32, k: f32, eps: f32) -> bool {
     if *v == goal {
         return false;
@@ -1003,6 +1182,7 @@ unsafe extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_LBUTTONUP => {
             let (x, y) = win::point_from_lparam(lparam);
+            PICK.set(if wparam & MK_SHIFT != 0 { stack::Pick::TakePlace } else { stack::Pick::KeepSize });
             on_release(x, y);
             // After on_release: releasing sends WM_CAPTURECHANGED, which needs the fan state.
             if unsafe { GetCapture() } == hwnd {
@@ -1034,5 +1214,91 @@ unsafe extern "system" fn chrome_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thumbs(n: usize) -> Vec<Thumb> {
+        let mut v = vec![Thumb { item: Item::Lid, id: 100, pushed: None }];
+        v.extend((0..n).map(|i| Thumb { item: Item::Card(i), id: i as isize + 1, pushed: None }));
+        v
+    }
+
+    fn card(i: usize, dx: f32, opacity: f32) -> ThumbProps {
+        let r = RectF { x: 10.0 + i as f32 * 200.0 + dx, y: 20.0, w: 180.0, h: 120.0 };
+        ThumbProps::new(r, RECT { left: 0, top: 0, right: 800, bottom: 600 }, opacity)
+    }
+
+    fn lid() -> ThumbProps {
+        let r = RectF { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        ThumbProps::new(r, RECT { left: 0, top: 0, right: 800, bottom: 600 }, 60.0)
+    }
+
+    fn resting(item: Item) -> ThumbProps {
+        match item {
+            Item::Card(i) => card(i, 0.0, 255.0),
+            Item::Lid => lid(),
+        }
+    }
+
+    #[test]
+    fn only_the_changed_card_is_sent_again() {
+        let mut t = thumbs(5);
+        assert_eq!(push_changed(&mut t, resting, |_, _| true), 6);
+        // Card 2 lifts by a few pixels; nothing else moves.
+        let lifted = |item| match item {
+            Item::Card(2) => card(2, 3.4, 255.0),
+            other => resting(other),
+        };
+        let mut sent = Vec::new();
+        let n = push_changed(&mut t, lifted, |id, _| {
+            sent.push(id);
+            true
+        });
+        assert_eq!((n, sent), (1, vec![3]));
+        // The same frame again sends nothing.
+        assert_eq!(push_changed(&mut t, lifted, |_, _| true), 0);
+    }
+
+    #[test]
+    fn subpixel_motion_that_rounds_the_same_is_not_sent() {
+        let mut t = thumbs(1);
+        push_changed(&mut t, resting, |_, _| true);
+        let nudged = |item| match item {
+            Item::Card(i) => card(i, 0.2, 254.8),
+            other => resting(other),
+        };
+        assert_eq!(push_changed(&mut t, nudged, |_, _| true), 0);
+    }
+
+    #[test]
+    fn a_refused_update_is_tried_again() {
+        let mut t = thumbs(2);
+        assert_eq!(push_changed(&mut t, resting, |id, _| id != 2), 3);
+        let mut sent = Vec::new();
+        let n = push_changed(&mut t, resting, |id, _| {
+            sent.push(id);
+            true
+        });
+        assert_eq!((n, sent), (1, vec![2]));
+    }
+
+    #[test]
+    fn newly_registered_thumbnails_are_all_sent() {
+        let mut t = thumbs(3);
+        push_changed(&mut t, resting, |_, _| true);
+        // Restacking registers every thumbnail again under new handles.
+        let mut t = thumbs(3);
+        assert_eq!(push_changed(&mut t, resting, |_, _| true), 4);
+    }
+
+    #[test]
+    fn a_faded_out_card_is_hidden() {
+        let p = card(0, 0.0, 0.6);
+        assert!(!p.visible);
+        assert_eq!(p.opacity, 1);
     }
 }

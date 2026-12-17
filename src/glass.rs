@@ -48,10 +48,14 @@ impl Rgba {
 
 /// Renders a `w` x `h` tile.
 pub fn tile(w: usize, h: usize, icon: Option<&Pixels>, style: &Style) -> Pixels {
+    tile_rounded(w, h, icon, style, 0.24 * w.min(h) as f32)
+}
+
+/// Renders a `w` x `h` tile with corners of `radius` pixels.
+pub fn tile_rounded(w: usize, h: usize, icon: Option<&Pixels>, style: &Style, radius: f32) -> Pixels {
     let s = style.scale;
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
-    let radius = 0.24 * wf.min(hf);
     let trimmed = icon.map(trim);
     let icon = trimmed.as_ref();
     let tint = icon.map_or([0.45, 0.5, 0.6], tint_of);
@@ -235,32 +239,53 @@ pub fn draw(
     let k = src.w as f32 / size;
     let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
     let (x1, y1) = (((x + size).ceil() as usize).min(cw), ((y + size).ceil() as usize).min(ch));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // Every row samples the same columns: their source offsets and weights.
+    let cols: Vec<(usize, usize, f32)> = (x0..x1)
+        .map(|dx| {
+            let sx = ((dx as f32 + 0.5 - x) * k - 0.5).clamp(0.0, (src.w - 1) as f32);
+            let (sx0, fx) = (sx.floor() as usize, sx.fract());
+            (sx0 * 4, (sx0 + 1).min(src.w - 1) * 4, fx)
+        })
+        .collect();
+    let stride = src.w * 4;
     for dy in y0..y1 {
         let sy = ((dy as f32 + 0.5 - y) * k - 0.5).clamp(0.0, (src.h - 1) as f32);
         let (sy0, fy) = (sy.floor() as usize, sy.fract());
         let sy1 = (sy0 + 1).min(src.h - 1);
-        for dx in x0..x1 {
-            let sx = ((dx as f32 + 0.5 - x) * k - 0.5).clamp(0.0, (src.w - 1) as f32);
-            let (sx0, fx) = (sx.floor() as usize, sx.fract());
-            let sx1 = (sx0 + 1).min(src.w - 1);
-            let at = |sx: usize, sy: usize, c: usize| src.data[(sy * src.w + sx) * 4 + c] as f32;
-            let mut p = [0f32; 4];
-            for (c, v) in p.iter_mut().enumerate() {
-                let top = at(sx0, sy0, c) * (1.0 - fx) + at(sx1, sy0, c) * fx;
-                let bottom = at(sx0, sy1, c) * (1.0 - fx) + at(sx1, sy1, c) * fx;
-                *v = (top * (1.0 - fy) + bottom * fy) * opacity;
-            }
-            let a = p[3] / 255.0;
-            if a <= 0.0 {
+        let (row0, row1) = (&src.data[sy0 * stride..][..stride], &src.data[sy1 * stride..][..stride]);
+        let line = &mut canvas[(dy * cw + x0) * 4..(dy * cw + x1) * 4];
+        for (&(i0, i1, fx), out) in cols.iter().zip(line.chunks_exact_mut(4)) {
+            let (a, b, c, d) = (&row0[i0..i0 + 4], &row0[i1..i1 + 4], &row1[i0..i0 + 4], &row1[i1..i1 + 4]);
+            // Clear source all around: nothing to blend.
+            if a[3] | b[3] | c[3] | d[3] == 0 {
                 continue;
             }
-            let o = (dy * cw + dx) * 4;
-            for c in 0..3 {
-                canvas[o + c] = (p[c] * brightness + canvas[o + c] as f32 * (1.0 - a)).round().min(255.0) as u8;
+            let mut p = [0f32; 4];
+            for (ch, v) in p.iter_mut().enumerate() {
+                let top = a[ch] as f32 * (1.0 - fx) + b[ch] as f32 * fx;
+                let bottom = c[ch] as f32 * (1.0 - fx) + d[ch] as f32 * fx;
+                *v = (top * (1.0 - fy) + bottom * fy) * opacity;
             }
-            canvas[o + 3] = (p[3] + canvas[o + 3] as f32 * (1.0 - a)).round().min(255.0) as u8;
+            let alpha = p[3] / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            for ch in 0..3 {
+                out[ch] = round_u8(p[ch] * brightness + out[ch] as f32 * (1.0 - alpha));
+            }
+            out[3] = round_u8(p[3] + out[3] as f32 * (1.0 - alpha));
         }
     }
+}
+
+/// `v.round().min(255.0) as u8` for v >= 0, without the library call that
+/// `round` costs on CPUs the default target doesn't assume SSE4.1 for.
+#[inline]
+fn round_u8(v: f32) -> u8 {
+    ((v + 0.5) as u32).min(255) as u8
 }
 
 /// Draws a glowing accent ring around a rounded square at (x, y) of `size`.
@@ -284,6 +309,130 @@ pub fn draw_ring(canvas: &mut [u8], cw: usize, ch: usize, x: f32, y: f32, size: 
                 canvas[o + c] = (rgb[c] * 255.0 * a + canvas[o + c] as f32 * (1.0 - a)).round() as u8;
             }
             canvas[o + 3] = (255.0 * a + canvas[o + 3] as f32 * (1.0 - a)).round() as u8;
+        }
+    }
+}
+
+/// The canvas area `draw_here` can touch for a tile at (x, y) of `size`.
+/// The tests check the cue against it and the sphere's bitmap.
+#[cfg(test)]
+pub fn here_bounds(x: f32, y: f32, size: f32) -> (f32, f32, f32, f32) {
+    // The mask's own padding, plus rounding of its size and place.
+    let r = halo_reach(size.round()).ceil() + 2.5;
+    (x - r, y - r, x + size + r, y + size + r)
+}
+
+/// How far the halo reaches past the tile's edge.
+pub fn halo_reach(size: f32) -> f32 {
+    (0.20 * size).max(5.0)
+}
+
+/// A halo's alpha (0-255) around a tile of integer `side`, `pad` pixels of
+/// reach on each side: strongest at the tile's edge, easing out to nothing,
+/// and starting a little inside the edge so the tile hides the seam.
+struct HaloMask {
+    side: usize,
+    pad: usize,
+    alpha: Vec<u8>,
+}
+
+fn halo_mask(side: usize) -> std::rc::Rc<HaloMask> {
+    thread_local! {
+        static MASKS: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<HaloMask>>> = Default::default();
+    }
+    MASKS.with_borrow_mut(|masks| {
+        if masks.len() > 96 {
+            masks.clear();
+        }
+        masks
+            .entry(side)
+            .or_insert_with(|| {
+                let reach = halo_reach(side as f32);
+                let pad = reach.ceil() as usize + 1;
+                let n = side + 2 * pad;
+                let (c, half, radius) = (n as f32 / 2.0, side as f32 / 2.0, 0.24 * side as f32);
+                let mut alpha = vec![0u8; n * n];
+                for y in 0..n {
+                    for x in 0..n {
+                        let sd = sd_round_rect(x as f32 + 0.5 - c, y as f32 + 0.5 - c, half, half, radius);
+                        if sd <= -2.0 {
+                            continue;
+                        }
+                        let q = (1.0 - sd.max(0.0) / reach).max(0.0);
+                        alpha[y * n + x] = round_u8(255.0 * q * q * q);
+                    }
+                }
+                std::rc::Rc::new(HaloMask { side, pad, alpha })
+            })
+            .clone()
+    })
+}
+
+/// Draws the cue that a pin's app has a window on the current desktop: a
+/// soft accent glow all around its tile at (x, y) of `size`. Draw it just
+/// before the tile, so it lights the space around the tile and leaves the
+/// icon alone. `t` runs from 0 to 1 while it fades in and rests at 1;
+/// `opacity` and `brightness` follow the tile's depth, as in `draw`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_here(
+    canvas: &mut [u8],
+    cw: usize,
+    ch: usize,
+    x: f32,
+    y: f32,
+    size: f32,
+    accent: [f32; 3],
+    t: f32,
+    opacity: f32,
+    brightness: f32,
+) {
+    let t = t.clamp(0.0, 1.0);
+    let grown = t * t * (3.0 - 2.0 * t);
+    // Back tiles fade to 30%; the halo fades less, so it still finds them.
+    let a = 0.70 * grown * opacity.sqrt();
+    let m = halo_mask(size.round().max(1.0) as usize);
+    let n = m.side + 2 * m.pad;
+    let (ox, oy) = ((x + size / 2.0 - n as f32 / 2.0).round() as isize, (y + size / 2.0 - n as f32 / 2.0).round() as isize);
+    let k = (a.clamp(0.0, 1.0) * 256.0) as u32;
+    if k == 0 {
+        return;
+    }
+    let col = [accent[2] * brightness, accent[1] * brightness, accent[0] * brightness].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u32);
+    let (sx0, sy0) = ((-ox).max(0) as usize, (-oy).max(0) as usize);
+    let (sx1, sy1) = (((cw as isize - ox).max(0) as usize).min(n), ((ch as isize - oy).max(0) as usize).min(n));
+    for sy in sy0..sy1 {
+        let row = &m.alpha[sy * n..sy * n + n];
+        let dy = (oy + sy as isize) as usize;
+        for sx in sx0..sx1 {
+            let ma = row[sx] as u32;
+            if ma == 0 {
+                continue;
+            }
+            // Alpha 0-255, then a source-over blend in integers.
+            let a = (ma * k) >> 8;
+            if a == 0 {
+                continue;
+            }
+            let o = (dy * cw + (ox + sx as isize) as usize) * 4;
+            let inv = 255 - a;
+            for c in 0..3 {
+                canvas[o + c] = ((col[c] * a + canvas[o + c] as u32 * inv + 127) / 255) as u8;
+            }
+            canvas[o + 3] = ((255 * a + canvas[o + 3] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Paints `bgr` over the pixels of a tile drawn with corners of `radius`
+/// that lie wholly outside it, for a color-keyed layer to leave out.
+pub fn cut_corners(p: &mut Pixels, radius: f32, bgr: [u8; 3]) {
+    let (cx, cy) = (p.w as f32 / 2.0, p.h as f32 / 2.0);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if sd_round_rect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, cx - 0.5, cy - 0.5, radius) >= 0.5 {
+                let o = (y * p.w + x) * 4;
+                p.data[o..o + 3].copy_from_slice(&bgr);
+            }
         }
     }
 }
@@ -436,6 +585,343 @@ mod tests {
     fn tint_follows_the_icon() {
         let t = tint_of(&solid_icon([20, 40, 200]));
         assert!(t[2] > t[0] && t[2] > t[1]);
+    }
+
+    /// The original `draw`, kept to check the faster one paints the same pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_reference(
+        canvas: &mut [u8],
+        cw: usize,
+        ch: usize,
+        mips: &Mips,
+        x: f32,
+        y: f32,
+        size: f32,
+        opacity: f32,
+        brightness: f32,
+    ) {
+        let src = mips.level(size);
+        let k = src.w as f32 / size;
+        let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
+        let (x1, y1) = (((x + size).ceil() as usize).min(cw), ((y + size).ceil() as usize).min(ch));
+        for dy in y0..y1 {
+            let sy = ((dy as f32 + 0.5 - y) * k - 0.5).clamp(0.0, (src.h - 1) as f32);
+            let (sy0, fy) = (sy.floor() as usize, sy.fract());
+            let sy1 = (sy0 + 1).min(src.h - 1);
+            for dx in x0..x1 {
+                let sx = ((dx as f32 + 0.5 - x) * k - 0.5).clamp(0.0, (src.w - 1) as f32);
+                let (sx0, fx) = (sx.floor() as usize, sx.fract());
+                let sx1 = (sx0 + 1).min(src.w - 1);
+                let at = |sx: usize, sy: usize, c: usize| src.data[(sy * src.w + sx) * 4 + c] as f32;
+                let mut p = [0f32; 4];
+                for (c, v) in p.iter_mut().enumerate() {
+                    let top = at(sx0, sy0, c) * (1.0 - fx) + at(sx1, sy0, c) * fx;
+                    let bottom = at(sx0, sy1, c) * (1.0 - fx) + at(sx1, sy1, c) * fx;
+                    *v = (top * (1.0 - fy) + bottom * fy) * opacity;
+                }
+                let a = p[3] / 255.0;
+                if a <= 0.0 {
+                    continue;
+                }
+                let o = (dy * cw + dx) * 4;
+                for c in 0..3 {
+                    canvas[o + c] = (p[c] * brightness + canvas[o + c] as f32 * (1.0 - a)).round().min(255.0) as u8;
+                }
+                canvas[o + 3] = (p[3] + canvas[o + 3] as f32 * (1.0 - a)).round().min(255.0) as u8;
+            }
+        }
+    }
+
+    /// A few icon kinds: solid, a soft disc with clear margins, a gradient, none.
+    fn bench_mips() -> Vec<Mips> {
+        let disc = {
+            let mut data = vec![0u8; 64 * 64 * 4];
+            for y in 0..64 {
+                for x in 0..64 {
+                    let d = ((x as f32 - 31.5).hypot(y as f32 - 31.5) / 20.0).min(1.0);
+                    let a = ((1.0 - d) * 4.0).min(1.0);
+                    let o = (y * 64 + x) * 4;
+                    data[o..o + 4].copy_from_slice(&[(40.0 * a) as u8, (160.0 * a) as u8, (230.0 * a) as u8, (255.0 * a) as u8]);
+                }
+            }
+            Pixels { w: 64, h: 64, data }
+        };
+        let gradient = {
+            let mut data = vec![0u8; 48 * 48 * 4];
+            for (i, p) in data.chunks_exact_mut(4).enumerate() {
+                let (x, y) = ((i % 48) as u8, (i / 48) as u8);
+                p.copy_from_slice(&[x * 5, y * 5, 200, 255]);
+            }
+            Pixels { w: 48, h: 48, data }
+        };
+        let icons = [Some(solid_icon([200, 30, 30])), Some(disc), Some(gradient), None];
+        icons.iter().map(|i| Mips::new(tile(176, 176, i.as_ref(), &style(None)))).collect()
+    }
+
+    /// One sphere frame: 40 icons spread over a sphere turned by `turn`,
+    /// back to front, with depth-dependent size, opacity and brightness and
+    /// fractional placement, like the launcher's.
+    fn bench_scene(turn: f32, side: usize) -> Vec<(usize, f32, f32, f32, f32, f32)> {
+        let n = 40;
+        let (c, radius) = (side as f32 / 2.0, side as f32 * 0.36);
+        let mut items: Vec<_> = (0..n)
+            .map(|i| {
+                let yy = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+                let r = (1.0 - yy * yy).sqrt();
+                let th = i as f32 * 2.399_963 + turn;
+                let (xx, zz) = (r * th.cos(), r * th.sin());
+                let f = 1.0 / (1.0 - 0.25 * zz);
+                let size = 76.0 * f / 1.34 * if i == 7 { 1.12 } else { 1.0 };
+                let depth = (zz + 1.0) / 2.0;
+                (i % 4, c + xx * radius * f - size / 2.0, c + yy * radius * f - size / 2.0, size, zz, depth)
+            })
+            .collect();
+        items.sort_by(|a, b| a.4.total_cmp(&b.4));
+        items.into_iter().map(|(m, x, y, s, _, d)| (m, x, y, s, (0.30 + 0.70 * d), 0.55 + 0.45 * d)).collect()
+    }
+
+    fn render_scene(
+        draw_fn: fn(&mut [u8], usize, usize, &Mips, f32, f32, f32, f32, f32),
+        canvas: &mut [u8],
+        side: usize,
+        mips: &[Mips],
+        scene: &[(usize, f32, f32, f32, f32, f32)],
+    ) {
+        canvas.fill(0);
+        for &(m, x, y, s, op, br) in scene {
+            draw_fn(canvas, side, side, &mips[m], x, y, s, op, br);
+        }
+    }
+
+    #[test]
+    fn draw_matches_the_reference_pixel_for_pixel() {
+        let mips = bench_mips();
+        let side = 400;
+        let (mut a, mut b) = (vec![0u8; side * side * 4], vec![0u8; side * side * 4]);
+        for f in 0..24 {
+            let scene = bench_scene(f as f32 * 0.137, side);
+            render_scene(draw, &mut a, side, &mips, &scene);
+            render_scene(draw_reference, &mut b, side, &mips, &scene);
+            assert!(a == b, "frame {f} differs");
+        }
+        // Clipped at every edge, tiny and huge, odd opacity.
+        for &(x, y, s) in &[(-30.3, -12.7, 90.0), (350.6, 371.2, 120.5), (10.25, 200.75, 3.4), (-50.0, -50.0, 500.0)] {
+            a.fill(7);
+            b.fill(7);
+            draw(&mut a, side, side, &mips[1], x, y, s, 0.63, 0.81);
+            draw_reference(&mut b, side, side, &mips[1], x, y, s, 0.63, 0.81);
+            assert!(a == b, "edge case {x},{y},{s} differs");
+        }
+    }
+
+    /// Release-mode timing of a synthetic sphere frame, old against new draw:
+    /// `cargo test --release bench_sphere_draw -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_sphere_draw() {
+        let mips = bench_mips();
+        let side = 760;
+        let mut canvas = vec![0u8; side * side * 4];
+        let scenes: Vec<_> = (0..60).map(|f| bench_scene(f as f32 * 0.0731, side)).collect();
+        let time = |draw_fn: fn(&mut [u8], usize, usize, &Mips, f32, f32, f32, f32, f32), canvas: &mut [u8]| {
+            let t = std::time::Instant::now();
+            for scene in &scenes {
+                render_scene(draw_fn, canvas, side, &mips, scene);
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / scenes.len() as f64
+        };
+        for _ in 0..3 {
+            time(draw_reference, &mut canvas);
+            time(draw, &mut canvas);
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for _ in 0..25 {
+            old.push(time(draw_reference, &mut canvas));
+            new.push(time(draw, &mut canvas));
+        }
+        let stats = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], v[(v.len() * 95).div_ceil(100) - 1])
+        };
+        let ((om, op), (nm, np)) = (stats(&mut old), stats(&mut new));
+        println!("sphere frame {side}x{side}, 40 icons: reference median {om:.3} ms p95 {op:.3} ms; draw median {nm:.3} ms p95 {np:.3} ms; {:.2}x", om / nm);
+    }
+
+    /// A sphere tile as the launcher makes it: detail sizes at 1/128 of the side.
+    fn sphere_tile(px: usize, icon: &Pixels, running: usize) -> Mips {
+        let style = Style {
+            scale: px as f32 / 128.0,
+            accent: [0.0, 0.47, 0.84],
+            under: None,
+            running,
+            hot: false,
+            dim: running == 0,
+        };
+        Mips::new(tile(px, px, Some(icon), &style))
+    }
+
+    #[test]
+    fn here_cue_stays_in_its_bounds_and_rests() {
+        let (side, size, (x, y)) = (220usize, 114.0f32, (40.3f32, 30.7f32));
+        let base: Vec<u8> = [17u8, 14, 12, 255].iter().copied().cycle().take(side * side * 4).collect();
+        let (bx0, by0, bx1, by1) = here_bounds(x, y, size);
+        let mut rests = Vec::new();
+        for t in [0.0, 0.1, 0.3, 0.5, 0.8, 1.0, 1.7] {
+            let mut c = base.clone();
+            draw_here(&mut c, side, side, x, y, size, [0.0, 0.47, 0.84], t, 1.0, 1.0);
+            for (i, (a, b)) in c.chunks_exact(4).zip(base.chunks_exact(4)).enumerate() {
+                if a != b {
+                    let (px, py) = ((i % side) as f32 + 0.5, (i / side) as f32 + 0.5);
+                    assert!(px >= bx0 && px <= bx1 && py >= by0 && py <= by1, "{t}: ({px}, {py})");
+                }
+            }
+            if t == 0.0 {
+                assert!(c == base, "nothing before it starts");
+            }
+            if t >= 1.0 {
+                rests.push(c);
+            }
+        }
+        assert!(rests[0] == rests[1], "it rests on one picture");
+        assert!(rests[0] != base, "the resting cue shows");
+        // Clipped at every canvas edge without panicking.
+        for (x, y) in [(-60.0, 150.0), (180.0, -50.0), (200.0, 200.0)] {
+            let mut c = base.clone();
+            draw_here(&mut c, side, side, x, y, size, [0.0, 0.47, 0.84], 0.5, 1.0, 1.0);
+        }
+    }
+
+    #[test]
+    fn here_cue_leaves_the_tile_alone() {
+        let mips = sphere_tile(152, &solid_icon([30, 160, 90]), 1);
+        let (side, size, (x, y)) = (220usize, 114.0f32, (40.3f32, 30.7f32));
+        let bg: Vec<u8> = [17u8, 14, 12, 255].iter().copied().cycle().take(side * side * 4).collect();
+        let (mut plain, mut lit) = (bg.clone(), bg);
+        draw(&mut plain, side, side, &mips, x, y, size, 1.0, 1.0);
+        draw_here(&mut lit, side, side, x, y, size, [0.0, 0.47, 0.84], 1.0, 1.0, 1.0);
+        draw(&mut lit, side, side, &mips, x, y, size, 1.0, 1.0);
+        let (cx, cy, half) = (x + size / 2.0, y + size / 2.0, size / 2.0);
+        let (mut around, mut n) = (0u32, 0u32);
+        for py in 0..side {
+            for px in 0..side {
+                let sd = sd_round_rect(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, half, half, 0.24 * size);
+                let o = (py * side + px) * 4;
+                if sd < -3.0 {
+                    assert_eq!(lit[o..o + 4], plain[o..o + 4], "inside the tile at ({px}, {py})");
+                } else if sd > 1.0 && sd < 6.0 {
+                    around += (lit[o] != plain[o]) as u32;
+                    n += 1;
+                }
+            }
+        }
+        assert!(around * 10 > n * 9, "it glows all the way around: {around} of {n}");
+    }
+
+    /// Renders tiles plain, with the cue, hovered, and both, at the front,
+    /// middle and back of a 40-pin sphere and at 200%, and prints what the cue
+    /// adds around the tile, how much it changes the tile, how it shows under
+    /// the hover ring, and its cost for 40 tiles:
+    /// `HERE_SHEET=out.bmp cargo test --release here_cue_sheet -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn here_cue_sheet() {
+        let accent = [0.0, 0.47, 0.84];
+        let icons = [solid_icon([200, 30, 30]), solid_icon([30, 160, 90]), solid_icon([240, 240, 240])];
+        // (label, size, opacity, brightness, ring scale), as the launcher draws them.
+        let places = [
+            ("front", 114.0f32, 1.0f32, 1.0f32, 1.0f32),
+            ("middle", 90.0, 0.65, 0.78, 1.0),
+            ("back", 68.0, 0.30, 0.55, 1.0),
+            ("front 200%", 228.0, 1.0, 1.0, 2.0),
+        ];
+        let cell = 340usize;
+        let (w, h) = (places.len() * 4 * cell, cell);
+        let bg = [17u8, 14, 12, 255];
+        let mut canvas: Vec<u8> = bg.iter().copied().cycle().take(w * h * 4).collect();
+        let luma = |c: &[u8], o: usize| 0.0722 * c[o] as f32 + 0.7152 * c[o + 1] as f32 + 0.2126 * c[o + 2] as f32;
+        for (pi, &(label, size, op, br, ring)) in places.iter().enumerate() {
+            let px = ((size * 1.12 / 8.0).ceil() * 8.0) as usize;
+            let mips = sphere_tile(px, &icons[pi % icons.len()], 1 + pi % 2);
+            let draw_cell = |canvas: &mut Vec<u8>, col: usize, here: bool, hover: bool| -> (f32, f32, f32) {
+                let s = if hover { size * 1.12 } else { size };
+                let x = ((pi * 4 + col) * cell) as f32 + (cell as f32 - s) / 2.0;
+                let y = (cell as f32 - s) / 2.0;
+                if here {
+                    draw_here(canvas, w, h, x, y, s, accent, 1.0, op, br);
+                }
+                draw(canvas, w, h, &mips, x, y, s, op, br);
+                if hover {
+                    draw_ring(canvas, w, h, x, y, s, ring, accent);
+                }
+                (x, y, s)
+            };
+            let mut plain = canvas.clone();
+            for (col, here, hover) in [(0, false, false), (1, true, false), (2, false, true), (3, true, true)] {
+                draw_cell(&mut canvas, col, here, hover);
+            }
+            let diff = |canvas: &[u8], plain: &[u8], (x, y, s): (f32, f32, f32)| {
+                let (x0, y0, x1, y1) = here_bounds(x, y, s);
+                let (mut around, mut over, mut all) = ((0.0, 0), (0.0, 0), (0.0, 0));
+                for py in y0.max(0.0) as usize..(y1 as usize).min(h) {
+                    for px in x0.max(0.0) as usize..(x1 as usize).min(w) {
+                        let o = (py * w + px) * 4;
+                        let d = luma(canvas, o) - luma(plain, o);
+                        let sd = sd_round_rect(px as f32 + 0.5 - x - s / 2.0, py as f32 + 0.5 - y - s / 2.0, s / 2.0, s / 2.0, 0.24 * s);
+                        if sd > 1.0 {
+                            around = (around.0 + d, around.1 + 1);
+                        } else if sd < -1.0 {
+                            over = (over.0 + d.abs(), over.1 + 1);
+                        }
+                        all = (all.0 + d.abs(), all.1 + 1);
+                    }
+                }
+                let avg = |(v, n): (f32, u32)| v / n.max(1) as f32;
+                (avg(around), avg(over), avg(all))
+            };
+            let at = draw_cell(&mut plain, 1, false, false);
+            let (around, over, _) = diff(&canvas, &plain, at);
+            let at = draw_cell(&mut plain, 3, false, true);
+            let (_, _, hovered) = diff(&canvas, &plain, at);
+            println!("{label}: luma around +{around:.1}, over the tile {over:.1}, under the hover ring {hovered:.1}");
+        }
+        let mut c = vec![0u8; 760 * 760 * 4];
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            for i in 0..40 {
+                let (x, y) = ((i % 6) as f32 * 120.0, (i / 6) as f32 * 105.0);
+                draw_here(&mut c, 760, 760, x, y, 114.0, accent, 1.0, 1.0, 1.0);
+            }
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("40 cues: median {:.3} ms a frame", times[times.len() / 2]);
+        if let Ok(path) = std::env::var("HERE_SHEET") {
+            let mut file = Vec::new();
+            file.extend(b"BM");
+            file.extend(((54 + canvas.len()) as u32).to_le_bytes());
+            file.extend([0u8; 4]);
+            file.extend(54u32.to_le_bytes());
+            file.extend(40u32.to_le_bytes());
+            file.extend((w as i32).to_le_bytes());
+            file.extend((-(h as i32)).to_le_bytes());
+            file.extend(1u16.to_le_bytes());
+            file.extend(32u16.to_le_bytes());
+            file.extend([0u8; 24]);
+            file.extend(&canvas);
+            std::fs::write(&path, file).unwrap();
+        }
+    }
+
+    #[test]
+    fn round_u8_matches_round() {
+        // Every quarter step up past 255 (ties included), plus values just off them.
+        for i in 0..1100 {
+            let v = i as f32 / 4.0;
+            for v in [v, f32::from_bits(v.to_bits().saturating_sub(1)), f32::from_bits(v.to_bits() + 1)] {
+                assert_eq!(round_u8(v), v.round().min(255.0) as u8, "{v}");
+            }
+        }
     }
 
     #[test]

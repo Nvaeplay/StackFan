@@ -40,6 +40,8 @@ pub enum Action {
     StickyNote,
     QuickNote,
     Launcher,
+    /// Fans out the windows under the cursor, like the clockwise loops.
+    OpenFan,
     ToggleFan,
     /// Win+L can't be sent as keys, so locking calls LockWorkStation.
     Lock,
@@ -109,6 +111,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { group: "StackFan", label: "Quick note", action: Action::QuickNote },
     Preset { group: "StackFan", label: "Windows Sticky Note", action: Action::StickyNote },
     Preset { group: "StackFan", label: "Open the launcher", action: Action::Launcher },
+    Preset { group: "StackFan", label: "Open the fan", action: Action::OpenFan },
     Preset { group: "StackFan", label: "Fan gesture on/off", action: Action::ToggleFan },
 ];
 
@@ -130,6 +133,7 @@ impl Action {
             Action::StickyNote => "sticky-note".into(),
             Action::QuickNote => "quick-note".into(),
             Action::Launcher => "launcher".into(),
+            Action::OpenFan => "open-fan".into(),
             Action::ToggleFan => "toggle-fan".into(),
             Action::Lock => "lock".into(),
             Action::SwapWindows => "swap-windows".into(),
@@ -142,8 +146,16 @@ impl Action {
             let mut it = rest.split_whitespace();
             return Some(Action::Keys { vk: it.next()?.parse().ok()?, mods: it.next()?.parse().ok()? });
         }
-        [Action::StickyNote, Action::QuickNote, Action::Launcher, Action::ToggleFan, Action::Lock, Action::SwapWindows]
-            .into_iter()
+        [
+            Action::StickyNote,
+            Action::QuickNote,
+            Action::Launcher,
+            Action::OpenFan,
+            Action::ToggleFan,
+            Action::Lock,
+            Action::SwapWindows,
+        ]
+        .into_iter()
             .find(|a| a.id() == s)
     }
 
@@ -155,6 +167,7 @@ impl Action {
             Action::StickyNote => sticky::new_note(),
             Action::QuickNote => crate::quicknote::open(),
             Action::Launcher => launcher::open_at(x, y),
+            Action::OpenFan => crate::fan::open_at(x, y),
             Action::ToggleFan => crate::toggle_fan_gesture(control, x, y),
             Action::Lock => {
                 unsafe { LockWorkStation() };
@@ -428,6 +441,13 @@ mod tests {
     fn presets_have_their_own_names() {
         assert_eq!(Action::Keys { vk: VK_RIGHT, mods: MOD_CTRL | MOD_WIN }.label(), "Next desktop");
         assert_eq!(Action::Lock.label(), "Lock");
+    }
+
+    #[test]
+    fn every_preset_action_reads_back() {
+        for p in PRESETS {
+            assert_eq!(Action::parse(&p.action.id()), Some(p.action), "{}", p.label);
+        }
     }
 
     #[test]
