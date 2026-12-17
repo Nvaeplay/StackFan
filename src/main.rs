@@ -1,8 +1,9 @@
 //! StackFan: mouse-driven desktop tools.
 //!
 //! - Circle twice over a window to fan out the windows stacked beneath it;
-//!   click one to bring it forward in that window's place. Three
-//!   counter-clockwise circles turn this gesture off or back on.
+//!   click one to bring it forward at its own size, or Shift-click it to put
+//!   it in that window's place. Three counter-clockwise circles turn this
+//!   gesture off or back on.
 //! - Push into the primary monitor's top-right corner to toggle Task View, or
 //!   its bottom-right corner for a quick note on the current desktop.
 //! - Record your own mouse gestures (tray menu) and give them an action, such
@@ -10,9 +11,14 @@
 //!   anywhere, no button needed.
 //! - The launcher pops out every taskbar app as live previews and a sphere of
 //!   icons. Record a gesture for it in Gesture Studio.
+//! - Drag a window by its title bar onto another window's edge and pause: it
+//!   docks there, side by side. See tiling.rs.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chord;
+#[cfg(test)]
+mod chord_fixture;
 mod corner;
 mod desktop;
 mod fan;
@@ -22,12 +28,16 @@ mod glass;
 mod gesture;
 mod hooks;
 mod hud;
+mod key_gate;
 mod launcher;
 mod log;
 mod osd;
+mod pin_motion;
+mod previews;
 mod quicknote;
 mod recognizer;
 mod recorder;
+mod rim;
 mod settings;
 mod shell;
 mod sphere;
@@ -36,8 +46,19 @@ mod sticky;
 mod studio;
 mod swap;
 mod taskbar;
+mod tiling;
+mod tiling_drag;
+#[cfg(test)]
+mod tiling_fixture;
+mod tiling_model;
+mod tiling_overlay;
+mod tiling_view;
 mod tray;
+mod vim_input;
+mod vim_keys;
 mod win;
+mod window_close;
+mod zoom;
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -49,7 +70,7 @@ use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, 
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW,
-    PostQuitMessage, RegisterWindowMessageW, SW_SHOWNORMAL, TranslateMessage, WM_APP, WM_DESTROY, WS_OVERLAPPED,
+    PostQuitMessage, RegisterWindowMessageW, SW_SHOWNORMAL, TranslateMessage, WM_APP, WM_DESTROY, WM_TIMER, WS_OVERLAPPED,
 };
 
 use win::wide;
@@ -67,9 +88,11 @@ pub const WM_APP_TASK_VIEW: u32 = WM_APP + 4;
 pub const WM_APP_TOGGLE_FAN: u32 = WM_APP + 5;
 /// Posted by the hook thread: the bottom-right hot corner was pushed; open a quick note.
 pub const WM_APP_STICKY_NOTE: u32 = WM_APP + 6;
-/// Posted by the hook thread: a key (wparam = virtual-key code) typed while the
-/// launcher is open.
-pub const WM_APP_LAUNCHER_KEY: u32 = WM_APP + 9;
+/// Posted by the hook thread: a key for the open fan or launcher (wparam: the
+/// surface, see vim_input::surface_from; lparam: vim_input::pack).
+pub const WM_APP_VIM_KEY: u32 = WM_APP + 9;
+/// Posted by the hook thread: focus went to another program while a surface was open.
+pub const WM_APP_VIM_LOST: u32 = WM_APP + 7;
 /// Posted by the hook thread: a stroke matched (or nearly matched) a recorded
 /// gesture (see hooks::take_result); it ended at the point packed in `lparam`.
 pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
@@ -77,6 +100,9 @@ pub const WM_APP_GESTURE_DONE: u32 = WM_APP + 10;
 pub const WM_APP_RECORD_STROKE: u32 = WM_APP + 11;
 /// Posted by the hook thread: a key (wparam) with modifiers (lparam) for the recorder.
 pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
+/// Posted by the hook thread: left and right pressed together and swiped;
+/// switch to the desktop on the side in wparam (a chord::Side).
+pub const WM_APP_SWITCH_DESKTOP: u32 = WM_APP + 14;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
@@ -85,6 +111,11 @@ thread_local! {
 }
 
 fn main() {
+    // The one-shot elevated helper for a double-x close: it handles one window
+    // and exits before anything of the normal app (mutex, tray, hooks) starts.
+    if let Some(code) = window_close::helper_main() {
+        std::process::exit(code);
+    }
     log::init();
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
@@ -113,6 +144,33 @@ fn main() {
             }
         };
         swap::swap_or_probe(from, to, std::env::args().any(|a| a == "--dry-run"));
+        return;
+    }
+    // `--pick TARGET CARD [--keep-size]`: what clicking a card in the fan does,
+    // for window handles given in decimal, without the fan. `--restore-place
+    // HWND` puts a window back where it was before StackFan first moved it.
+    // `--stack HWND` logs the windows the fan would show over it.
+    // Used by scripts/keep_size_harness.py.
+    let args: Vec<String> = std::env::args().collect();
+    let hwnd_after = |flag: &str, n: usize| -> Option<windows_sys::Win32::Foundation::HWND> {
+        let i = args.iter().position(|a| a == flag)?;
+        Some(args.get(i + 1 + n)?.parse::<isize>().ok()? as _)
+    };
+    if let (Some(target), Some(card)) = (hwnd_after("--pick", 0), hwnd_after("--pick", 1)) {
+        let pick = if args.iter().any(|a| a == "--keep-size") { stack::Pick::KeepSize } else { stack::Pick::TakePlace };
+        stack::bring_forward(card, target, pick);
+        let focused = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(card) } != 0;
+        log!("pick ({pick:?}): \"{}\" (focused={focused})", win::title(card));
+        return;
+    }
+    if let Some(target) = hwnd_after("--stack", 0) {
+        for w in stack::stack_beneath(target, usize::MAX) {
+            log!("stack: {} \"{}\" frame={:?}", w.hwnd as isize, w.title, w.frame);
+        }
+        return;
+    }
+    if let Some(hwnd) = hwnd_after("--restore-place", 0) {
+        log!("restore-place: \"{}\" restored={}", win::title(hwnd), stack::restore_place(hwnd));
         return;
     }
     if std::env::args().any(|a| a == "--probe") {
@@ -168,6 +226,8 @@ fn main() {
         settings::load();
         gestures::load();
         osd::init(hinst);
+        tiling::init(hinst);
+        vim_input::init(control);
         tray::add(control);
         hooks::start(control);
         log!("started");
@@ -227,7 +287,14 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             launcher::cancel();
         }
         WM_APP_WARM => launcher::warm(),
-        WM_APP_LAUNCHER_KEY => launcher::on_key(wparam as u32),
+        WM_APP_VIM_KEY => match vim_input::surface_from(wparam) {
+            Some(vim_keys::Surface::Launcher) => launcher::on_key(lparam),
+            Some(vim_keys::Surface::Fan) => fan::on_key(lparam),
+            _ => {}
+        },
+        WM_APP_VIM_LOST => vim_input::dismiss_active(),
+        vim_input::WM_APP_CLOSE_DONE => vim_input::helper_done(wparam, lparam),
+        WM_TIMER if vim_input::on_timer(wparam) => {}
         WM_APP_GESTURE_DONE => {
             let (x, y) = win::point_from_lparam(lparam);
             if let Some(result) = hooks::take_result() {
@@ -253,6 +320,12 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_TASK_VIEW => corner::toggle_task_view(),
         WM_APP_STICKY_NOTE => quicknote::open(),
         WM_APP_TOGGLE_FAN => toggle_fan_gesture(hwnd, wparam as isize as i32, lparam as i32),
+        WM_APP_SWITCH_DESKTOP => {
+            // The keys of the Previous desktop and Next desktop actions.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+            let vk = if wparam == chord::Side::Left as usize { VK_LEFT } else { VK_RIGHT };
+            gestures::send_combo(vk, gestures::MOD_CTRL | gestures::MOD_WIN);
+        }
         WM_DESTROY => {
             tray::remove(hwnd);
             unsafe { PostQuitMessage(0) };

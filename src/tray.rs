@@ -9,11 +9,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
+    HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_CONTEXTMENU, WM_RBUTTONUP,
 };
 
 use crate::WM_APP_TRAY;
+use crate::rim::Contour;
+use crate::settings;
 use crate::win::wide;
 
 const ID_LOG: usize = 1;
@@ -23,6 +25,18 @@ const ID_RECORD: usize = 4;
 const ID_QUICK_NOTE: usize = 5;
 const ID_STUDIO: usize = 6;
 const ID_RELOAD: usize = 7;
+const ID_TILING: usize = 8;
+const ID_TILING_LIVE: usize = 9;
+const ID_FLOAT_ALL: usize = 10;
+const ID_TILING_HOW: usize = 11;
+/// "Launcher": one item per entry of ZOOM_PRESETS from ID_ZOOM, one per
+/// contour from ID_CONTOUR.
+const ID_ZOOM: usize = 20;
+const ID_CONTOUR: usize = 30;
+/// Launcher preview zooms offered in the menu (`launcher.zoom`), over the size
+/// previews used to grow to.
+const ZOOM_PRESETS: [(&str, f32); 4] =
+    [("Preview zoom 1.25x", 1.25), ("Preview zoom 1.5x (default)", 1.5), ("Preview zoom 2x", 2.0), ("Preview zoom 1x (as before)", 1.0)];
 const TIP: &str = "StackFan: draw a circle over a window to fan out what's beneath it";
 const TIP_OFF: &str = "StackFan: fan gesture off (circle counter-clockwise to turn it on)";
 
@@ -102,6 +116,8 @@ fn show_menu(hwnd: HWND) {
         let count = crate::gestures::active().len();
         AppendMenuW(menu, MF_STRING, ID_STUDIO, wide(&format!("Gesture Studio… ({count})")).as_ptr());
         AppendMenuW(menu, MF_STRING, ID_RECORD, wide("Record a gesture…").as_ptr());
+        AppendMenuW(menu, MF_POPUP, launcher_menu() as usize, wide("Launcher").as_ptr());
+        AppendMenuW(menu, MF_POPUP, tiling_menu() as usize, wide("Window tiling").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LOG, wide("Open log folder").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -112,13 +128,25 @@ fn show_menu(hwnd: HWND) {
         // Without this the menu won't close when the user clicks elsewhere.
         SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
-        DestroyMenu(menu);
+        DestroyMenu(menu); // and the submenu with it
         match cmd as usize {
             ID_FAN_GESTURE => crate::toggle_fan_gesture(hwnd, pt.x, pt.y),
             ID_RECORD => crate::recorder::start(),
             ID_QUICK_NOTE => crate::quicknote::open(),
             ID_STUDIO => crate::studio::open(),
             ID_RELOAD => crate::reload(hwnd),
+            ID_TILING => settings::set(settings::Settings { tiling: !settings::get().tiling, ..settings::get() }),
+            ID_TILING_LIVE => {
+                settings::set(settings::Settings { tiling_live: !settings::get().tiling_live, ..settings::get() })
+            }
+            ID_FLOAT_ALL => crate::tiling::float_everything(),
+            ID_TILING_HOW => crate::tiling::show_how_to(hwnd),
+            id if (ID_ZOOM..ID_ZOOM + ZOOM_PRESETS.len()).contains(&id) => {
+                settings::set(settings::Settings { zoom: ZOOM_PRESETS[id - ID_ZOOM].1, ..settings::get() });
+            }
+            id if (ID_CONTOUR..ID_CONTOUR + Contour::ALL.len()).contains(&id) => {
+                settings::set(settings::Settings { contour: Contour::ALL[id - ID_CONTOUR], ..settings::get() });
+            }
             ID_LOG => {
                 let dir = wide(&crate::log::data_dir().to_string_lossy());
                 ShellExecuteW(null_mut(), wide("open").as_ptr(), dir.as_ptr(), null(), null(), SW_SHOWNORMAL);
@@ -128,5 +156,49 @@ fn show_menu(hwnd: HWND) {
             }
             _ => {}
         }
+    }
+}
+
+/// The "Window tiling" submenu: on/off, whether windows make way before the
+/// release, every arranged window floating again, and how it works.
+unsafe fn tiling_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
+    let s = settings::get();
+    let check = |on: bool| if on { MF_CHECKED } else { 0 };
+    unsafe {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING | check(s.tiling), ID_TILING, wide("Dock windows by dragging (pause on an edge)").as_ptr());
+        AppendMenuW(menu, MF_STRING | check(s.tiling_live), ID_TILING_LIVE, wide("Windows make way before you let go").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_FLOAT_ALL, wide("Float all arranged windows	Ctrl+Alt+F").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TILING_HOW, wide("How tiling works…").as_ptr());
+        menu
+    }
+}
+
+/// The "Launcher" submenu: how much bigger than before a window preview the
+/// cursor rests on grows (each window can be set apart from it with a
+/// right-click on its preview), and the glass around previews. The next
+/// opening of the launcher uses them. A zoom set by hand in settings.txt that
+/// isn't a preset shows as a checked, grayed line.
+unsafe fn launcher_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
+    let s = settings::get();
+    unsafe {
+        let menu = CreatePopupMenu();
+        let mut preset = false;
+        for (n, (label, zoom)) in ZOOM_PRESETS.iter().enumerate() {
+            let on = (s.zoom - zoom).abs() < 0.005;
+            preset |= on;
+            AppendMenuW(menu, MF_STRING | if on { MF_CHECKED } else { 0 }, ID_ZOOM + n, wide(label).as_ptr());
+        }
+        if !preset {
+            let label = format!("Preview zoom {:.2}x (from settings.txt)", s.zoom);
+            AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        for (n, c) in Contour::ALL.iter().enumerate() {
+            let on = if s.contour == *c { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, MF_STRING | on, ID_CONTOUR + n, wide(c.label()).as_ptr());
+        }
+        menu
     }
 }
