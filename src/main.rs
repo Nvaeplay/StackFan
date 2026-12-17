@@ -53,6 +53,7 @@ mod tray;
 #[allow(dead_code)] // until the surfaces route keys to it
 mod vim_keys;
 mod win;
+mod window_close;
 mod zoom;
 
 use std::mem::zeroed;
