@@ -50,6 +50,8 @@ mod tiling_model;
 mod tiling_overlay;
 mod tiling_view;
 mod tray;
+#[allow(dead_code)] // until the surfaces route keys to it
+mod vim_keys;
 mod win;
 mod zoom;
 
