@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_TAB,
+    VK_UP, VK_DOWN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
@@ -27,9 +27,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
+use crate::key_gate::{Decision, Focus, Opening, Router};
+use crate::vim_keys::Surface;
 use crate::{
-    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY,
-    WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN, corner, log,
+    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN,
+    WM_APP_VIM_KEY, WM_APP_VIM_LOST, corner, log, vim_input,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -40,6 +42,11 @@ static FAN_OPEN: AtomicBool = AtomicBool::new(false);
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
 /// Whether a clockwise circle opens the fan. A counter-clockwise circle toggles it.
 static FAN_GESTURE_ON: AtomicBool = AtomicBool::new(true);
+/// Bumped each time a surface (fan, launcher, overview) opens, with when and
+/// what had the focus then, so the key gate starts afresh for it.
+static SURFACE_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static SURFACE_OPENED_AT: AtomicUsize = AtomicUsize::new(0);
+static SURFACE_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 
 /// While the gesture recorder is open, it gets Esc and nothing else reacts.
 static RECORDER_OPEN: AtomicBool = AtomicBool::new(false);
@@ -111,8 +118,6 @@ thread_local! {
         RefCell::new(LoopCounter::new(OPEN_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, 0));
     static TOGGLE_LOOPS: RefCell<LoopCounter> =
         RefCell::new(LoopCounter::new(TOGGLE_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, TOGGLE_COOLDOWN_MS));
-    /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
-    static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     /// Cuts ordinary movement into strokes, matched against recorded gestures.
     /// No button is involved: a quick stroke that stops is a candidate.
     static STROKES: RefCell<Segmenter> = RefCell::new(Segmenter::new(SegmentConfig::default()));
@@ -129,6 +134,9 @@ thread_local! {
     static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
     /// A press on a seam between docked windows, over the desktop.
     static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
+    /// Which keys are the open surface's, and which StackFan owns until
+    /// they're released (see key_gate).
+    static ROUTER: RefCell<Router> = const { RefCell::new(Router::new()) };
 }
 
 pub fn start(control: HWND) {
@@ -154,11 +162,63 @@ pub fn start(control: HWND) {
 }
 
 pub fn set_fan_open(open: bool) {
+    if open && !FAN_OPEN.load(Ordering::SeqCst) {
+        surface_opened();
+    }
     FAN_OPEN.store(open, Ordering::SeqCst);
 }
 
 pub fn set_launcher_open(open: bool) {
+    if open && !LAUNCHER_OPEN.load(Ordering::SeqCst) {
+        surface_opened();
+    }
     LAUNCHER_OPEN.store(open, Ordering::SeqCst);
+}
+
+/// A surface that takes keys just opened (the tiling overview calls this;
+/// the fan and launcher do through `set_*_open`).
+pub fn surface_opened() {
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    SURFACE_OPENED_AT.store(now as usize, Ordering::SeqCst);
+    SURFACE_FOREGROUND.store(fg as usize, Ordering::SeqCst);
+    SURFACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The surface that takes keys now, if any. The launcher and the fan never
+/// show together; the overview comes last.
+fn active_surface() -> Option<Surface> {
+    if LAUNCHER_OPEN.load(Ordering::SeqCst) {
+        Some(Surface::Launcher)
+    } else if FAN_OPEN.load(Ordering::SeqCst) {
+        Some(Surface::Fan)
+    } else if crate::tiling::enabled() && crate::tiling::view_open() {
+        Some(Surface::Overview)
+    } else {
+        None
+    }
+}
+
+/// The focus is still where the surface opened, or StackFan's own; or that
+/// window went away (closed with `x`) and Windows focused the next one,
+/// which is then where the focus counts as being.
+fn focus_ours() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
+    let fg = unsafe { GetForegroundWindow() };
+    let recorded = SURFACE_FOREGROUND.load(Ordering::SeqCst) as HWND;
+    let mut pid = 0;
+    if !fg.is_null() {
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    }
+    let alive = !recorded.is_null() && unsafe { IsWindow(recorded) } != 0;
+    match crate::key_gate::focus(fg as isize, recorded as isize, pid == std::process::id(), alive) {
+        Focus::Ours => true,
+        Focus::Reanchor => {
+            SURFACE_FOREGROUND.store(fg as usize, Ordering::SeqCst);
+            true
+        }
+        Focus::Other => false,
+    }
 }
 
 /// The fan or the launcher is showing.
@@ -552,7 +612,7 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let vk = info.vkCode as usize & 0xFF;
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
+        if !down && ROUTER.with_borrow_mut(|r| r.up(vk)) {
             return 1;
         }
         if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
@@ -563,7 +623,7 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
             CAPTURE_KEYS.store(false, Ordering::SeqCst);
             post(WM_APP_RECORD_KEY, vk, mods as LPARAM);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            take(vk);
             return 1;
         }
         // The recorder takes Esc, and while it waits for a key combination,
@@ -573,26 +633,20 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if vk as u16 == VK_ESCAPE || capture {
                 let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
                 post(WM_APP_RECORD_KEY, vk, mods as LPARAM);
-                SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+                take(vk);
                 return 1;
             }
         }
         // Tiling's shortcuts, after the recorder (which may be waiting for one
         // of these combinations).
         if down && tiling_key(vk as u16) {
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            take(vk);
             return 1;
         }
-        // While the launcher is open, typing goes to its search line. Shortcuts
-        // with Ctrl, Alt or Win still reach Windows.
-        if down && LAUNCHER_OPEN.load(Ordering::SeqCst) && launcher_key(vk as u16) && !modifier_down() {
-            post(WM_APP_LAUNCHER_KEY, vk, 0);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
-            return 1;
-        }
-        if down && info.vkCode == VK_ESCAPE as u32 && FAN_OPEN.load(Ordering::SeqCst) {
-            post(WM_APP_CANCEL, 0, 0);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+        // An open surface (launcher, fan, overview) takes its plain keys, the
+        // ones the gate says the user meant for it. Shortcuts with Ctrl, Alt
+        // or Win still reach Windows.
+        if down && surface_key(vk, info.time) {
             return 1;
         }
     }
@@ -663,11 +717,6 @@ fn tiling_key(vk: u16) -> bool {
     }
     let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
     let (ctrl, alt, shift, win) = (held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT), held(VK_LWIN) || held(VK_RWIN));
-    // The open overview takes its keys.
-    if tiling::view_open() && !ctrl && !alt && !win && [VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_RETURN, VK_TAB].contains(&vk) {
-        tiling::post_cmd(Cmd::ViewKey, vk as isize);
-        return true;
-    }
     if !(ctrl && alt) || shift || win {
         return false;
     }
@@ -687,11 +736,41 @@ fn tiling_key(vk: u16) -> bool {
     true
 }
 
-/// Keys the launcher uses: letters, digits, space, Backspace, Enter and Esc
-/// for its search, and + / - to zoom the targeted window preview.
-fn launcher_key(vk: u16) -> bool {
-    matches!(vk, 0x30..=0x39 | 0x41..=0x5A)
-        || [VK_SPACE, VK_BACK, VK_RETURN, VK_ESCAPE, VK_OEM_PLUS, VK_OEM_MINUS, VK_ADD, VK_SUBTRACT].contains(&vk)
+/// A key StackFan took for itself: its autorepeat and key-up are swallowed
+/// too, and it doesn't count as typing into an app.
+fn take(vk: usize) {
+    ROUTER.with_borrow_mut(|r| r.taken(vk));
+}
+
+/// Hands a key to the open surface if it's the surface's, and keeps keys
+/// StackFan took until they're released (see key_gate). True when swallowed.
+fn surface_key(vk: usize, time: u32) -> bool {
+    let surface = active_surface();
+    let opening = surface.map(|_| Opening {
+        epoch: SURFACE_EPOCH.load(Ordering::SeqCst),
+        at: SURFACE_OPENED_AT.load(Ordering::SeqCst) as u32,
+    });
+    let claimed = surface.is_some_and(|s| vim_input::claims(s, vk as u16)) && !modifier_down();
+    let focus = surface.is_none() || focus_ours();
+    let decision = ROUTER.with_borrow_mut(|r| r.down(vk, time, opening, claimed, is_modifier(vk as u16), focus));
+    match (decision, surface) {
+        (Decision::Forward { repeat }, Some(s)) => {
+            let shift = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } as u16 & 0x8000 != 0;
+            let packed = vim_input::pack(vk as u16, repeat, shift);
+            match s {
+                Surface::Overview => crate::tiling::post_cmd(crate::tiling::Cmd::ViewKey, packed),
+                _ => post(WM_APP_VIM_KEY, s as usize, packed),
+            }
+            true
+        }
+        (Decision::Lost { swallow }, _) => {
+            log!("focus left the open surface: closing it");
+            post(WM_APP_VIM_LOST, 0, 0);
+            swallow
+        }
+        (Decision::Swallow | Decision::Forward { .. }, _) => true,
+        (Decision::Pass, _) => false,
+    }
 }
 
 fn is_modifier(vk: u16) -> bool {
