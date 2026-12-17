@@ -20,13 +20,23 @@
 //! report, is refused. These checks run at every press, once more just
 //! before the WM_CLOSE is posted, and in the elevated helper after consent.
 //!
+//! The virtual desktop manager lives in Explorer, which can hang. Its
+//! questions go to one COM worker thread through a short queue, and each
+//! press waits at most `PRESS_BUDGET_MS` for all of its answers. No answer
+//! in time means the press closes nothing ("Windows didn't answer"); a late
+//! answer finds no one waiting and is dropped. The worker only reads.
+//!
 //! The state machine is generic over `Platform` so tests drive it with a
 //! synthetic privilege layer and a simulated clock; `Win32` is the real one.
 
 #![allow(dead_code)] // Wired up by the window-command views.
 
+use std::cell::Cell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
@@ -67,6 +77,13 @@ pub const HELPER_DEADLINE_MS: u32 = 120_000;
 const HELPER_GRACE_MS: u32 = 5_000;
 /// How long the worker waits for the consented helper to finish its check.
 const HELPER_EXIT_WAIT_MS: u32 = 10_000;
+/// The most one press waits for the virtual desktop manager, all of its
+/// questions together. A healthy Explorer answers in microseconds.
+pub const PRESS_BUDGET_MS: u64 = 150;
+/// The elevated helper starts COM cold, so it may wait longer.
+const HELPER_BUDGET_MS: u64 = 2_000;
+/// Questions waiting for the desktop worker; more are refused at once.
+const QUERY_QUEUE: usize = 2;
 
 /// The one command line the helper accepts, after the program path.
 pub const HELPER_FLAG: &str = "--stackfan-close-window";
@@ -140,6 +157,8 @@ pub enum Why {
     /// Held key auto-repeat (only with `key`).
     Repeat,
     Chatter,
+    /// Windows (the virtual desktop manager) didn't answer in time.
+    NoAnswer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +212,7 @@ impl Outcome {
                 Why::Shell => "That's part of the Windows shell".into(),
                 Why::System => "That window belongs to Windows itself".into(),
                 Why::OtherSession | Why::OtherDesktop => "That window is on another desktop".into(),
+                Why::NoAnswer => "Windows didn't answer in time; nothing closed".into(),
                 _ => "That window can't be closed from here".into(),
             },
         })
@@ -258,6 +278,9 @@ pub trait Platform {
     fn launch_helper(&mut self, ticket: u32, req: HelperRequest) -> bool;
     /// System time, FILETIME ticks.
     fn now_filetime(&self) -> u64;
+    /// A press (or the helper's run) starts: its checks share one time budget.
+    fn begin_press(&self) {}
+    fn end_press(&self) {}
 }
 
 enum State {
@@ -318,8 +341,16 @@ impl<P: Platform> Closer<P> {
         }
     }
 
-    /// One fresh x press with `hwnd` selected.
+    /// One fresh x press with `hwnd` selected. Returns within
+    /// `PRESS_BUDGET_MS` (plus local Win32 calls) even if Explorer hangs.
     pub fn close_key(&mut self, hwnd: isize, now: u32) -> Outcome {
+        self.platform.begin_press();
+        let out = self.press(hwnd, now);
+        self.platform.end_press();
+        out
+    }
+
+    fn press(&mut self, hwnd: isize, now: u32) -> Outcome {
         self.expire(now);
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => self.first(hwnd, now),
@@ -496,7 +527,14 @@ pub fn helper_main() -> Option<i32> {
 /// The helper's whole job, after consent: check that the deadline holds and
 /// that the window is still exactly the one asked about and still closable,
 /// then post one WM_CLOSE.
-pub fn helper_run<P: Platform>(p: &P, mut req: HelperRequest) -> i32 {
+pub fn helper_run<P: Platform>(p: &P, req: HelperRequest) -> i32 {
+    p.begin_press();
+    let result = helper_check_and_post(p, req);
+    p.end_press();
+    result
+}
+
+fn helper_check_and_post<P: Platform>(p: &P, mut req: HelperRequest) -> i32 {
     let now = p.now_filetime();
     if now > req.deadline {
         return code::EXPIRED;
@@ -507,6 +545,7 @@ pub fn helper_run<P: Platform>(p: &P, mut req: HelperRequest) -> i32 {
     let target = match p.inspect(req.id.hwnd) {
         Ok(t) => t,
         Err(Why::Gone | Why::Stale) => return code::STALE,
+        Err(Why::NoAnswer) => return code::NO_ANSWER,
         Err(_) => return code::INELIGIBLE,
     };
     // The request can't name a session; it must be the helper's own, which
@@ -530,32 +569,80 @@ pub struct Win32 {
     own_integrity: u32,
     /// Test fixtures close their own windows; StackFan never does.
     allow_own: bool,
+    /// Test fixtures pretend their windows and themselves are elevated, to
+    /// drive the x x path without UAC.
+    fake_elevation: bool,
+    desktops: Option<Arc<DesktopQueries>>,
+    budget: Duration,
+    /// When the current press's budget runs out.
+    press_deadline: Cell<Option<Instant>>,
 }
 
 const INTEGRITY_HIGH: u32 = 0x3000;
 const INTEGRITY_SYSTEM: u32 = 0x4000;
 
 impl Win32 {
-    /// Call on the thread that will use it (StackFan's UI thread, or the
-    /// helper's only thread): it makes sure COM is initialized there for
-    /// the virtual desktop manager.
+    /// Starts the process's desktop worker on first use (it warms up the
+    /// virtual desktop manager at once, so the first press isn't slow).
     fn new(notify: HWND, notify_msg: u32) -> Win32 {
-        crate::shell::init();
+        Win32::with_desktops(notify, notify_msg, DesktopQueries::shared(), PRESS_BUDGET_MS)
+    }
+
+    fn with_desktops(notify: HWND, notify_msg: u32, desktops: Option<Arc<DesktopQueries>>, budget_ms: u64) -> Win32 {
         let own_pid = unsafe { GetCurrentProcessId() };
         let mut own_session = u32::MAX;
         unsafe { ProcessIdToSessionId(own_pid, &mut own_session) };
         let own_integrity = unsafe { process_token(GetCurrentProcess()) }.map_or(0, |t| t.integrity);
-        Win32 { notify: notify as isize, notify_msg, own_pid, own_session, own_integrity, allow_own: false }
+        Win32 {
+            notify: notify as isize,
+            notify_msg,
+            own_pid,
+            own_session,
+            own_integrity,
+            allow_own: false,
+            fake_elevation: false,
+            desktops,
+            budget: Duration::from_millis(budget_ms),
+            press_deadline: Cell::new(None),
+        }
     }
 
     fn helper() -> Win32 {
-        Win32::new(null_mut(), 0)
+        Win32::with_desktops(null_mut(), 0, DesktopQueries::shared(), HELPER_BUDGET_MS)
     }
 
     /// For tests with windows of their own process on a hidden desktop.
     #[cfg(test)]
     pub fn for_tests(notify: HWND, notify_msg: u32) -> Win32 {
         Win32 { allow_own: true, ..Win32::new(notify, notify_msg) }
+    }
+
+    /// Where the virtual desktop manager stands: Ok(Some(here)) when it
+    /// answered, Ok(None) when it couldn't (no shell), Err(NoAnswer) when the
+    /// press's budget ran out or the worker is busy or gone.
+    fn membership(&self, hwnd: HWND) -> Result<Option<bool>, Why> {
+        let deadline = self.press_deadline.get().unwrap_or_else(|| Instant::now() + self.budget);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(desktops) = &self.desktops else { return Err(Why::NoAnswer) };
+        if left.is_zero() {
+            return Err(Why::NoAnswer);
+        }
+        desktops.ask(hwnd as isize, left).ok_or(Why::NoAnswer)
+    }
+
+    /// Shown on the current virtual desktop: DWM must say the window isn't
+    /// cloaked (windows on other virtual desktops are cloaked by the shell),
+    /// and the virtual desktop manager must not place it on another desktop.
+    /// When DWM can't answer, it's refused; when the manager says it can't
+    /// (Explorer restarting, no shell), DWM's answer stands; when it doesn't
+    /// answer in time, it's refused. Minimized windows and those pinned to
+    /// all desktops are uncloaked and pass.
+    fn shown_here(&self, hwnd: HWND) -> Result<(), Why> {
+        uncloaked(hwnd)?;
+        if self.membership(hwnd)? == Some(false) {
+            return Err(Why::OtherDesktop);
+        }
+        Ok(())
     }
 
     fn on_my_desktop(hwnd: HWND) -> bool {
@@ -573,13 +660,8 @@ impl Win32 {
     }
 }
 
-/// Shown on the current virtual desktop: DWM must say the window isn't
-/// cloaked (windows on other virtual desktops are cloaked by the shell), and
-/// the virtual desktop manager must not place it on another desktop. When
-/// DWM can't answer, it's refused; when only the manager can't (Explorer
-/// restarting, no shell), DWM's answer stands. Minimized windows and those
-/// pinned to all desktops are uncloaked and pass. Uses COM on this thread.
-fn shown_here(hwnd: HWND) -> Result<(), Why> {
+/// DWM reports the window as not cloaked; an unreadable state is refused.
+fn uncloaked(hwnd: HWND) -> Result<(), Why> {
     let mut cloaked = 0u32;
     let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as _, (&mut cloaked as *mut u32).cast(), 4) };
     if hr != 0 {
@@ -591,10 +673,69 @@ fn shown_here(hwnd: HWND) -> Result<(), Why> {
     if cloaked != 0 {
         return Err(Why::Hidden);
     }
-    if crate::desktop::on_current(hwnd) == Some(false) {
-        return Err(Why::OtherDesktop);
-    }
     Ok(())
+}
+
+/// One question for the desktop worker; the answer goes back on `reply`
+/// if anyone is still waiting for it.
+struct Query {
+    hwnd: isize,
+    reply: SyncSender<Option<bool>>,
+}
+
+/// One COM-initialized worker thread that asks the virtual desktop manager
+/// which desktop a window is on, so a hung Explorer can't stall the caller.
+/// It only reads, never posts or closes anything, and never waits on the
+/// process: it ends when its queue is dropped, or with the process.
+pub struct DesktopQueries {
+    queue: SyncSender<Query>,
+}
+
+impl DesktopQueries {
+    /// The process's one worker, started on first use. None if no thread
+    /// could be started (every press is then refused).
+    fn shared() -> Option<Arc<DesktopQueries>> {
+        static SHARED: OnceLock<Option<Arc<DesktopQueries>>> = OnceLock::new();
+        SHARED.get_or_init(|| DesktopQueries::spawn(production_ask, true).map(Arc::new)).clone()
+    }
+
+    fn spawn(ask: fn(isize) -> Option<bool>, com: bool) -> Option<DesktopQueries> {
+        let (queue, rx) = sync_channel::<Query>(QUERY_QUEUE);
+        std::thread::Builder::new()
+            .name("stackfan-desktop-queries".into())
+            .spawn(move || desktop_worker(rx, ask, com))
+            .ok()?;
+        Some(DesktopQueries { queue })
+    }
+
+    /// The manager's answer for `hwnd`, waiting at most `wait`. None when
+    /// the queue is full, the worker is gone, or time ran out; an answer
+    /// that comes later is dropped by the worker.
+    fn ask(&self, hwnd: isize, wait: Duration) -> Option<Option<bool>> {
+        let (reply, answer) = sync_channel(1);
+        match self.queue.try_send(Query { hwnd, reply }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => return None,
+        }
+        answer.recv_timeout(wait).ok()
+    }
+}
+
+fn production_ask(hwnd: isize) -> Option<bool> {
+    crate::desktop::on_current(hwnd as HWND)
+}
+
+fn desktop_worker(rx: Receiver<Query>, ask: fn(isize) -> Option<bool>, com: bool) {
+    if com {
+        crate::shell::init();
+        // Make the manager now, not on the first press.
+        ask(unsafe { GetDesktopWindow() } as isize);
+    }
+    while let Ok(q) = rx.recv() {
+        let answer = ask(q.hwnd);
+        // Whoever asked may have given up; then this goes nowhere.
+        let _ = q.reply.try_send(answer);
+    }
 }
 
 struct TokenFacts {
@@ -661,7 +802,7 @@ impl Platform for Win32 {
             if IsWindowVisible(hwnd) == 0 {
                 return Err(Why::Hidden);
             }
-            shown_here(hwnd)?;
+            self.shown_here(hwnd)?;
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if ex & WS_EX_NOACTIVATE != 0
                 || (ex & WS_EX_APPWINDOW == 0 && (ex & WS_EX_TOOLWINDOW != 0 || !GetWindow(hwnd, GW_OWNER).is_null()))
@@ -696,6 +837,7 @@ impl Platform for Win32 {
                 Some(t) if t.integrity > self.own_integrity => Privilege::Elevated,
                 // Elevated StackFan still wants x x for an elevated window.
                 Some(t) if t.integrity >= INTEGRITY_HIGH => Privilege::Elevated,
+                Some(_) if self.fake_elevation => Privilege::Elevated,
                 Some(_) => Privilege::Normal,
                 // An elevated app of this user usually hides its token from a
                 // non-elevated StackFan; the helper, once elevated, reads it
@@ -715,13 +857,14 @@ impl Platform for Win32 {
     }
 
     fn self_elevated(&self) -> bool {
-        self.own_integrity >= INTEGRITY_HIGH
+        self.fake_elevation || self.own_integrity >= INTEGRITY_HIGH
     }
 
     fn post_close(&self, hwnd: isize) -> bool {
         // Closest possible to the post: a window moved to another virtual
-        // desktop (or cloaked) since `inspect` gets nothing.
-        if shown_here(hwnd as HWND).is_err() {
+        // desktop (cloaked) since the last full check gets nothing. DWM only:
+        // the manager was asked in that check, moments ago.
+        if uncloaked(hwnd as HWND).is_err() {
             return false;
         }
         unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) != 0 }
@@ -739,6 +882,14 @@ impl Platform for Win32 {
                 unsafe { PostMessageW(notify as HWND, msg, ticket as WPARAM, result as LPARAM) };
             })
             .is_ok()
+    }
+
+    fn begin_press(&self) {
+        self.press_deadline.set(Some(Instant::now() + self.budget));
+    }
+
+    fn end_press(&self) {
+        self.press_deadline.set(None);
     }
 
     fn now_filetime(&self) -> u64 {
@@ -1527,6 +1678,208 @@ mod tests {
                 assert!(matches!(c.close_key(h, 1000), Outcome::Closing { .. }));
                 pump();
                 assert!(!alive(h));
+            });
+        }
+
+        // -------- the desktop worker, simulated: hung, slow, other desktop
+
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicU8;
+
+        const ANSWER_HERE: u8 = 0;
+        const HANG: u8 = 1;
+        const ANSWER_ELSEWHERE: u8 = 2;
+        const ANSWER_UNKNOWN: u8 = 3;
+        const SLOW_HERE: u8 = 4;
+        /// Here for the first question, elsewhere after.
+        const MOVES_AWAY: u8 = 5;
+
+        static MODE: AtomicU8 = AtomicU8::new(ANSWER_HERE);
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static RELEASE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+        fn simulated_ask(_hwnd: isize) -> Option<bool> {
+            let n = ASKED.fetch_add(1, Ordering::SeqCst);
+            match MODE.load(Ordering::SeqCst) {
+                HANG => {
+                    let (lock, cv) = &RELEASE;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                    Some(true)
+                }
+                ANSWER_ELSEWHERE => Some(false),
+                ANSWER_UNKNOWN => None,
+                SLOW_HERE => {
+                    std::thread::sleep(Duration::from_millis(30));
+                    Some(true)
+                }
+                MOVES_AWAY => Some(n == 0),
+                _ => Some(true),
+            }
+        }
+
+        fn simulated(mode: u8, fake_elevation: bool) -> Win32 {
+            MODE.store(mode, Ordering::SeqCst);
+            ASKED.store(0, Ordering::SeqCst);
+            *RELEASE.0.lock().unwrap() = false;
+            let q = DesktopQueries::spawn(simulated_ask, false).map(Arc::new);
+            Win32 { allow_own: true, fake_elevation, ..Win32::with_desktops(null_mut(), 0, q, PRESS_BUDGET_MS) }
+        }
+
+        fn release_hung_queries() {
+            MODE.store(ANSWER_HERE, Ordering::SeqCst);
+            let (lock, cv) = &RELEASE;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        #[test]
+        fn hung_desktop_query_returns_promptly_and_late_answers_do_nothing() {
+            on_hidden_desktop("hung", || {
+                VETOED.store(0, Ordering::SeqCst);
+                let a = window("StackFanCloseTestVeto", "A", 0, null_mut());
+                let b = window("StackFanCloseTestPlain", "B", 0, null_mut());
+                // Pretend elevation (window and StackFan): x x posts directly, no UAC.
+                let mut c = Closer::with_platform(simulated(HANG, true));
+                let mut slowest = Duration::ZERO;
+                for (i, now) in [1000u32, 2000, 3000, 4000, 5000].into_iter().enumerate() {
+                    let t = Instant::now();
+                    let out = c.close_key(a, now);
+                    slowest = slowest.max(t.elapsed());
+                    assert_eq!(out, Outcome::Rejected(Why::NoAnswer), "press {i}");
+                    assert!(!c.busy(), "nothing armed on a press without an answer");
+                }
+                eprintln!("hung Explorer: slowest press returned in {slowest:?}");
+                assert!(slowest < Duration::from_millis(PRESS_BUDGET_MS + 150), "{slowest:?}");
+                assert_eq!(Outcome::Rejected(Why::NoAnswer).status().unwrap(), "Windows didn't answer in time; nothing closed");
+                // The worker took one question and hangs on it; the queue
+                // holds two more; the rest were refused at once.
+                assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+
+                // Explorer recovers: the stale questions get answered (here!)
+                // with no one waiting.
+                release_hung_queries();
+                let t = Instant::now();
+                while ASKED.load(Ordering::SeqCst) < 1 + QUERY_QUEUE as u32 && t.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                pump();
+                assert_eq!(VETOED.load(Ordering::SeqCst), 0, "late answers closed nothing");
+                assert!(alive(a));
+                assert!(!c.busy());
+
+                // A new target arms and closes on its own answers only.
+                assert!(matches!(c.close_key(b, 9000), Outcome::Armed { hwnd, .. } if hwnd == b));
+                assert!(matches!(c.close_key(b, 9200), Outcome::Closing { hwnd, .. } if hwnd == b));
+                pump();
+                assert!(!alive(b) && alive(a));
+                assert_eq!(VETOED.load(Ordering::SeqCst), 0);
+                unsafe { DestroyWindow(a as HWND) };
+            });
+        }
+
+        #[test]
+        fn explorer_hanging_between_taps_closes_nothing() {
+            on_hidden_desktop("hung-between", || {
+                VETOED.store(0, Ordering::SeqCst);
+                let a = window("StackFanCloseTestVeto", "A", 0, null_mut());
+                let mut c = Closer::with_platform(simulated(ANSWER_HERE, true));
+                assert!(matches!(c.close_key(a, 1000), Outcome::Armed { .. }));
+                MODE.store(HANG, Ordering::SeqCst);
+                let t = Instant::now();
+                assert_eq!(c.close_key(a, 1200), Outcome::Rejected(Why::NoAnswer));
+                assert!(t.elapsed() < Duration::from_millis(PRESS_BUDGET_MS + 150));
+                release_hung_queries();
+                std::thread::sleep(Duration::from_millis(30));
+                pump();
+                assert_eq!(VETOED.load(Ordering::SeqCst), 0);
+                // The late answer didn't re-arm anything: a press now is a first x.
+                assert_eq!(c.close_key(a, 1300), Outcome::Ignored(Why::Cooldown));
+                assert!(matches!(c.close_key(a, 1200 + DOUBLE_MS + 1), Outcome::Armed { .. }));
+                unsafe { DestroyWindow(a as HWND) };
+            });
+        }
+
+        #[test]
+        fn slow_but_timely_answers_still_close() {
+            on_hidden_desktop("slow", || {
+                let h = window("StackFanCloseTestPlain", "Slow shell", 0, null_mut());
+                let mut c = Closer::with_platform(simulated(SLOW_HERE, false));
+                let t = Instant::now();
+                assert!(matches!(c.close_key(h, 1000), Outcome::Closing { .. }));
+                eprintln!("two 30 ms answers: press took {:?}", t.elapsed());
+                pump();
+                assert!(!alive(h));
+            });
+        }
+
+        #[test]
+        fn manager_placing_the_window_elsewhere_closes_nothing() {
+            on_hidden_desktop("elsewhere", || {
+                VETOED.store(0, Ordering::SeqCst);
+                let h = window("StackFanCloseTestVeto", "Elsewhere", 0, null_mut());
+                let mut c = Closer::with_platform(simulated(ANSWER_ELSEWHERE, false));
+                assert_eq!(c.close_key(h, 1000), Outcome::Rejected(Why::OtherDesktop));
+                // Here at the tap, moved by the check right before the post.
+                let mut c = Closer::with_platform(simulated(MOVES_AWAY, false));
+                assert_eq!(c.close_key(h, 1000), Outcome::Rejected(Why::OtherDesktop));
+                // Moved while the (simulated) UAC prompt was up.
+                let p = simulated(ANSWER_HERE, false);
+                let id = p.inspect(h).unwrap().id;
+                MODE.store(ANSWER_ELSEWHERE, Ordering::SeqCst);
+                let deadline = p.now_filetime() + HELPER_DEADLINE_MS as u64 * 10_000;
+                assert_eq!(helper_run(&p, HelperRequest { id, deadline }), code::INELIGIBLE);
+                // Explorer hung after consent: the helper gives up, posts nothing.
+                MODE.store(HANG, Ordering::SeqCst);
+                assert_eq!(helper_run(&p, HelperRequest { id, deadline }), code::NO_ANSWER);
+                release_hung_queries();
+                std::thread::sleep(Duration::from_millis(20));
+                pump();
+                assert_eq!(VETOED.load(Ordering::SeqCst), 0);
+                unsafe { DestroyWindow(h as HWND) };
+            });
+        }
+
+        #[test]
+        fn manager_unavailable_falls_back_to_dwm() {
+            on_hidden_desktop("no-manager", || {
+                let h = window("StackFanCloseTestPlain", "No shell", 0, null_mut());
+                let mut c = Closer::with_platform(simulated(ANSWER_UNKNOWN, false));
+                assert!(matches!(c.close_key(h, 1000), Outcome::Closing { .. }));
+                pump();
+                assert!(!alive(h));
+            });
+        }
+
+        #[test]
+        fn one_desktop_worker_per_process() {
+            let a = Win32::for_tests(null_mut(), 0);
+            let b = Win32::helper();
+            let (Some(a), Some(b)) = (&a.desktops, &b.desktops) else { panic!("worker started") };
+            assert!(Arc::ptr_eq(a, b), "every Win32 shares the one worker");
+            assert!(Arc::ptr_eq(a, &DesktopQueries::shared().unwrap()));
+        }
+
+        #[test]
+        fn ordinary_press_latency_with_the_real_desktop_worker() {
+            on_hidden_desktop("latency", || {
+                let p = Win32::for_tests(null_mut(), 0);
+                let h = window("StackFanCloseTestVeto", "Latency", 0, null_mut());
+                // First use may still be warming up the manager.
+                p.inspect(h).ok();
+                let t = Instant::now();
+                for _ in 0..50 {
+                    p.begin_press();
+                    p.inspect(h).expect("eligible");
+                    p.end_press();
+                }
+                let each = t.elapsed() / 50;
+                eprintln!("real worker: one full check takes {each:?}");
+                assert!(each < Duration::from_millis(20), "{each:?}");
+                unsafe { DestroyWindow(h as HWND) };
             });
         }
 
