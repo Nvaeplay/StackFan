@@ -1015,6 +1015,8 @@ fn tiling_key(vk: u16) -> bool {
         VK_DOWN if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepIn,
         VK_RETURN if tiling::foreground_arranged() => Cmd::Focus,
         VK_BACK if tiling::foreground_arranged() => Cmd::Back,
+        // Works whatever tiling thinks is going on (a stale drag included).
+        0x52 /* R */ if tiling::refresh_applies() => Cmd::Refresh,
         _ => return false,
     };
     tiling::post_cmd(cmd, at);

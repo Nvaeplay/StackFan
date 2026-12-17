@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::geom::Rect;
 use crate::stack::{self, Place};
-use crate::tiling_drag::{Change, Dwell, Edge, Kind, PULL_OUT_PX, float_origin, grow_to_fit, resized_edge};
+use crate::tiling_drag::{Change, Dwell, Edge, FreshEntry, Kind, Watchdog, float_origin, grow_to_fit, pull_out_threshold, resized_edge};
 use crate::tiling_model::{Layout, ModelError, Placed, Side, Target};
 use crate::tiling_overlay::{self as overlay, StripAction};
 use crate::tiling_view::{self as view, Panel, TilingView, ViewKey};
@@ -89,12 +89,15 @@ pub enum Cmd {
     /// Ctrl+Alt+Up / Down: step out / in around the focused window.
     KeyStepOut = 11,
     KeyStepIn = 12,
+    /// Ctrl+Alt+R (or the tray menu): cancel whatever tiling has pending and
+    /// forget stale drag state, keeping every committed arrangement.
+    Refresh = 13,
 }
 
 impl Cmd {
     fn from(v: usize) -> Option<Cmd> {
         use Cmd::*;
-        [StepIn, StepOut, Overview, Focus, Back, FloatAll, ViewKey, SeamDown, SeamMove, SeamUp, KeyStepOut, KeyStepIn]
+        [StepIn, StepOut, Overview, Focus, Back, FloatAll, ViewKey, SeamDown, SeamMove, SeamUp, KeyStepOut, KeyStepIn, Refresh]
             .into_iter()
             .find(|c| *c as usize == v)
     }
@@ -147,6 +150,13 @@ pub fn foreground_arranged() -> bool {
 
 pub fn anything_arranged() -> bool {
     ARRANGED.lock().map(|a| !a.is_empty()).unwrap_or(false)
+}
+
+/// Ctrl+Alt+R means something to tiling: an arrangement, or a drag, seam
+/// drag or overview it thinks is going on (maybe stale). Otherwise the key
+/// is left to the focused app.
+pub fn refresh_applies() -> bool {
+    anything_arranged() || dragging() || SEAM_DRAG.load(Ordering::SeqCst) || view_open()
 }
 
 /// A gap between docked windows, over the desktop, at (x, y).
@@ -232,8 +242,18 @@ struct Drag {
     resize: Option<bool>,
     /// The arrangement the window was docked in.
     from: Option<u64>,
-    /// It left its arrangement (moved more than PULL_OUT_PX).
+    /// Windows' drag threshold (px): the pointer moves this far before the
+    /// drag counts, for targets and for leaving an arrangement.
+    threshold: i32,
+    /// The pointer has moved past the threshold.
+    under_way: bool,
+    /// It left its arrangement.
     pulled: bool,
+    /// What was under the pointer when targeting started is ignored until
+    /// the pointer has been elsewhere.
+    entry: FreshEntry<Drop>,
+    /// Drops the drag if its end event never comes.
+    watchdog: Watchdog,
     /// The arrangement as it was, for Esc.
     snapshot: Option<Arr>,
     dwell: Dwell<Drop>,
@@ -301,6 +321,9 @@ struct Engine {
     view_panels: Vec<Panel>,
     /// The last message shown for a refused or failed drop (tests).
     last_feedback: Option<&'static str>,
+    /// The window whose move/size end is being handled: its move loop is over
+    /// even if Windows hasn't said so yet.
+    ending: isize,
 }
 
 thread_local! {
@@ -314,6 +337,8 @@ thread_local! {
     static SIM_NOW: Cell<u32> = const { Cell::new(0) };
     static SIM_SHIFT: Cell<bool> = const { Cell::new(false) };
     static SIM_FG: Cell<isize> = const { Cell::new(0) };
+    /// The window in a (simulated) move loop.
+    static SIM_MOVE_LOOP: Cell<isize> = const { Cell::new(0) };
 }
 
 /// Creates the tiling host and listens for window events. UI thread.
@@ -355,6 +380,50 @@ pub fn sim_foreground(h: isize) {
 /// The focused window (simulated in fixtures: a hidden desktop has no focus to give).
 fn foreground() -> isize {
     if TEST.get() { SIM_FG.get() } else { (unsafe { GetForegroundWindow() }) as isize }
+}
+
+#[cfg(test)]
+/// Test fixtures: the window whose move loop is running (0: none).
+pub fn sim_move_loop(h: isize) {
+    SIM_MOVE_LOOP.set(h);
+}
+
+/// Windows is moving or sizing `h` in its move loop right now (its thread
+/// says so). A window in that loop belongs to the user's drag.
+fn in_move_loop(h: isize) -> bool {
+    if TEST.get() {
+        return SIM_MOVE_LOOP.get() == h;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo};
+    let thread = unsafe { GetWindowThreadProcessId(h as HWND, null_mut()) };
+    if thread == 0 {
+        return false;
+    }
+    let mut gi: GUITHREADINFO = unsafe { zeroed() };
+    gi.cbSize = size_of::<GUITHREADINFO>() as u32;
+    let ok = unsafe { GetGUIThreadInfo(thread, &mut gi) } != 0;
+    ok && gi.flags & GUI_INMOVESIZE != 0
+}
+
+/// Windows' drag threshold in px.
+fn drag_threshold() -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+    if TEST.get() {
+        return pull_out_threshold(4, 4);
+    }
+    pull_out_threshold(unsafe { GetSystemMetrics(SM_CXDRAG) }, unsafe { GetSystemMetrics(SM_CYDRAG) })
+}
+
+/// "Show window contents while dragging" is off: Windows drags an outline
+/// and moves the window itself only on release.
+fn outline_drag() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETDRAGFULLWINDOWS, SystemParametersInfoW};
+    if TEST.get() {
+        return false;
+    }
+    let mut full: i32 = 1;
+    unsafe { SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, &mut full as *mut i32 as *mut _, 0) };
+    full == 0
 }
 
 #[cfg(test)]
@@ -687,8 +756,13 @@ impl Engine {
 
     fn drag_start(&mut self, h: isize) {
         let h = unsafe { GetAncestor(h as HWND, GA_ROOT) } as isize;
-        if self.drag.is_some() || self.view.is_some() {
+        if self.view.is_some() {
             return;
+        }
+        // A new native drag always wins: one still tracked is stale (its end
+        // never came), and is dropped without committing anything.
+        if self.drag.is_some() {
+            self.abandon_drag("a new drag started");
         }
         let member = self.arr_of(h);
         if member.is_none() && !eligible(h) {
@@ -708,13 +782,20 @@ impl Engine {
         if resize != Some(true) {
             self.measure(h);
         }
+        if outline_drag() {
+            log!("tiling: Windows drags an outline here; the window follows on release");
+        }
         self.drag = Some(Drag {
             hwnd: h,
             start_pt: pt,
             start_frame,
             resize,
             from,
+            threshold: drag_threshold(),
+            under_way: false,
             pulled: false,
+            entry: FreshEntry::default(),
+            watchdog: Watchdog::default(),
             snapshot,
             dwell: Dwell::new(),
             preview: None,
@@ -730,8 +811,19 @@ impl Engine {
     }
 
     fn drag_update(&mut self) {
+        self.drag_step(true);
+    }
+
+    /// One look at the drag. Everything here follows the pointer, never the
+    /// window: with outline dragging the window doesn't move until release.
+    /// `live` false is the last look at the release: it can still disarm,
+    /// but never arm what wasn't already shown.
+    fn drag_step(&mut self, live: bool) {
         let Some(d) = self.drag.as_mut() else { return };
         let h = d.hwnd;
+        if live && d.watchdog.update(in_move_loop(h), now()) {
+            return self.abandon_drag("its move loop ended without an end event");
+        }
         let Some(now_frame) = frame(h) else { return };
         let pt = cursor();
         if d.resize.is_none() {
@@ -751,11 +843,13 @@ impl Engine {
             None => return,
             Some(false) => {}
         }
-        if d.from.is_some() && !d.pulled {
-            let far = (pt.0 - d.start_pt.0).abs().max((pt.1 - d.start_pt.1).abs()) > PULL_OUT_PX;
-            if !far {
+        if !d.under_way {
+            if (pt.0 - d.start_pt.0).abs().max((pt.1 - d.start_pt.1).abs()) < d.threshold {
                 return;
             }
+            d.under_way = true;
+        }
+        if d.from.is_some() && !d.pulled {
             self.pull_out();
         }
         let escaped = DRAG_ESCAPED.load(Ordering::SeqCst);
@@ -769,6 +863,7 @@ impl Engine {
             self.drop_at(pt, h)
         };
         let d = self.drag.as_mut().unwrap();
+        let target = d.entry.filter(target);
         let change = d.dwell.update(target, pt, now());
         // A refused target's red mark goes once the pointer leaves it.
         if d.refused.is_some_and(|(r, _)| target.is_none_or(|(t, _)| t != r)) {
@@ -776,9 +871,9 @@ impl Engine {
             overlay::hide_highlight();
         }
         match change {
-            Change::Arm => self.arm(),
+            Change::Arm if live => self.arm(),
             Change::Disarm => self.disarm(),
-            Change::None => {}
+            Change::Arm | Change::None => {}
         }
     }
 
@@ -1115,15 +1210,24 @@ impl Engine {
 
     fn drag_end(&mut self, h: isize) {
         let h = unsafe { GetAncestor(h as HWND, GA_ROOT) } as isize;
+        // An end for a drag no longer tracked (refreshed, superseded or
+        // stale) changes nothing.
         if self.drag.as_ref().is_none_or(|d| d.hwnd != h) {
             return;
         }
+        self.ending = h;
+        self.finish_drag(h);
+        self.ending = 0;
+    }
+
+    fn finish_drag(&mut self, h: isize) {
         unsafe { KillTimer(HOST_HWND.get(), DRAG_TIMER) };
         DRAGGING.store(false, Ordering::SeqCst);
         let escaped = DRAG_ESCAPED.swap(false, Ordering::SeqCst);
-        // The last stretch of the drag, in case it ended between ticks.
+        // The last stretch of the drag, in case it ended between ticks. Only
+        // a preview already on screen can be committed.
         if !escaped {
-            self.drag_update();
+            self.drag_step(false);
         }
         let d = self.drag.take().unwrap();
         overlay::hide_highlight();
@@ -1175,6 +1279,90 @@ impl Engine {
         self.forget_noted();
         self.was_zoomed.clear();
         self.prune();
+    }
+
+    /// Stops tracking the drag without committing anything: windows that made
+    /// way go back, the highlight goes, and the dragged window is left to
+    /// Windows wherever the user takes it. A window already pulled out of its
+    /// arrangement stays out (the rest already closed up); a border drag's
+    /// live seam goes back to where it was committed.
+    fn abandon_drag(&mut self, why: &str) {
+        unsafe { KillTimer(HOST_HWND.get(), DRAG_TIMER) };
+        DRAGGING.store(false, Ordering::SeqCst);
+        DRAG_ESCAPED.store(false, Ordering::SeqCst);
+        overlay::hide_highlight();
+        let Some(mut d) = self.drag.take() else { return };
+        for (w, r) in std::mem::take(&mut d.moved) {
+            self.put_back(w, r);
+        }
+        if d.resize == Some(true) {
+            if let Some(snap) = d.snapshot {
+                let id = snap.id;
+                match self.arr_index(id) {
+                    Some(i) => self.arrs[i] = snap,
+                    None => self.arrs.push(snap),
+                }
+                let i = self.arr_index(id).unwrap();
+                // Never pull a window out from under the user's pointer.
+                if in_move_loop(d.hwnd) {
+                    self.place_live(i, Some(d.hwnd));
+                } else {
+                    self.relayout(i, None, Vec::new());
+                }
+            }
+        }
+        self.forget_noted();
+        self.was_zoomed.clear();
+        self.prune();
+        log!("tiling: stopped following \"{}\": {why}", win::title(d.hwnd as HWND));
+    }
+
+    /// Ctrl+Alt+R: whatever is pending is cancelled and stale state
+    /// forgotten. Committed arrangements (layouts, weights, tabs, framing,
+    /// own places) stay exactly as they are; only windows that made way for
+    /// a preview go back. Nothing is committed later because of it: an end
+    /// event for the cancelled drag is ignored, and the next drag starts fresh.
+    fn refresh(&mut self, pt: (i32, i32)) {
+        let mut what = Vec::new();
+        if self.drag.is_some() {
+            self.abandon_drag("refresh");
+            what.push("drag");
+        }
+        if let Some(s) = self.seam.take() {
+            // Seams are moved by StackFan itself, never by a move loop.
+            if let Some(i) = self.arr_index(s.arr) {
+                self.arrs[i] = s.snapshot;
+                self.relayout(i, None, Vec::new());
+            }
+            what.push("seam drag");
+        }
+        if self.view.is_some() {
+            self.close_view();
+            what.push("overview");
+        }
+        unsafe { KillTimer(HOST_HWND.get(), DRAG_TIMER) };
+        DRAGGING.store(false, Ordering::SeqCst);
+        DRAG_ESCAPED.store(false, Ordering::SeqCst);
+        SEAM_DRAG.store(false, Ordering::SeqCst);
+        VIEW_OPEN.store(false, Ordering::SeqCst);
+        overlay::cancel_press();
+        overlay::hide_highlight();
+        // Events still queued are handled in order after this: a tick or an
+        // end for the cancelled drag finds nothing to act on, and a drag that
+        // starts after the press is followed from its start.
+        self.forget_noted();
+        self.was_zoomed.clear();
+        self.unmovable.clear();
+        self.prune();
+        self.update_strips();
+        self.publish();
+        let text = match what.first() {
+            None => "Tiling refreshed: nothing was pending",
+            Some(&"drag") => "Tiling refreshed: pending drop cancelled",
+            Some(_) => "Tiling refreshed: pending change cancelled",
+        };
+        log!("tiling: refresh ({})", if what.is_empty() { "nothing pending".to_string() } else { what.join(", ") });
+        self.feedback(text, pt);
     }
 
     /// Applies an armed drop: `planned` is the layout it previewed. On
@@ -1331,7 +1519,7 @@ impl Engine {
         let tabbed = Self::tabbed(&a.layout);
         let Ok(placed) = a.layout.place_view(&self.min_fn(&tabbed), gap()) else { return };
         for p in &placed {
-            if Some(p.id) == skip || !p.visible {
+            if Some(p.id) == skip || !p.visible || self.moving(p.id) {
                 continue;
             }
             let r = member_rect(p, tabbed.contains(&p.id));
@@ -1418,6 +1606,12 @@ impl Engine {
                     continue;
                 }
                 if self.arrs[i].zoomed.contains(&p.id) && unsafe { IsZoomed(p.id as HWND) } != 0 {
+                    slots.insert(p.id, (r, p.group));
+                    continue;
+                }
+                // A window the user is dragging (even one tiling lost track
+                // of) is never pulled back to its slot under the pointer.
+                if self.moving(p.id) {
                     slots.insert(p.id, (r, p.group));
                     continue;
                 }
@@ -1540,6 +1734,11 @@ impl Engine {
         }
     }
 
+    /// `h` is in a native move/size loop, other than the one ending now.
+    fn moving(&self, h: isize) -> bool {
+        h != self.ending && in_move_loop(h)
+    }
+
     /// Drops members that closed or became another window behind the same handle.
     fn prune_dead(&mut self, i: usize) {
         let a = &mut self.arrs[i];
@@ -1613,7 +1812,7 @@ impl Engine {
     /// Maximize and restore of a docked window (double-click on its title
     /// bar): maximized it has the whole screen; restored it goes back to its slot.
     fn on_location(&mut self, h: isize) {
-        if self.drag.as_ref().is_some_and(|d| d.hwnd == h) {
+        if self.drag.as_ref().is_some_and(|d| d.hwnd == h) || self.moving(h) {
             return;
         }
         let Some(i) = self.arr_of(h) else { return };
@@ -1664,6 +1863,7 @@ impl Engine {
 
     fn on_cmd(&mut self, cmd: Cmd, pt: (i32, i32), extra: u32) {
         match cmd {
+            Cmd::Refresh => return self.refresh(pt),
             Cmd::SeamDown => return self.seam_down(pt),
             Cmd::SeamMove => return self.seam_move(pt),
             Cmd::SeamUp => return self.seam_up(pt),
@@ -1990,10 +2190,19 @@ Ctrl+Alt+Space: overview of every window on this monitor (arrows, Enter, Tab, Es
 Ctrl+Alt+Down / Up: step in / out around the focused window. Ctrl+Alt+Enter: the focused window alone, \
 and back. Ctrl+Alt+Backspace: back to the previous view.\n\
 Ctrl+Alt+F (or the tray menu): every arranged window on this monitor floats again, at its own place.\n\n\
+Ctrl+Alt+R (or the tray menu): refresh tiling. A pending split or tab preview is cancelled, windows that \
+made way go back, and the next drag starts fresh; every arrangement already made stays as it is. Use it if \
+a drag ever feels stuck or a preview won't go away.\n\n\
+A window behind the one you grab is never a target until you move onto it on purpose.\n\
 Shift while dragging leaves the drag to FancyZones; the very edge of the screen is left to Windows Snap.";
 
 pub fn show_how_to(owner: HWND) {
     unsafe { MessageBoxW(owner, wide(HOW_TO).as_ptr(), wide("StackFan tiling").as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+/// Cancels whatever tiling has pending (tray menu).
+pub fn refresh_now() {
+    push(Ev::Cmd(Cmd::Refresh, cursor(), 0));
 }
 
 /// Every arranged window floats again (tray menu).

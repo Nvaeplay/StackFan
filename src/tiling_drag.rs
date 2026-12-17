@@ -14,9 +14,19 @@ pub const REST_SLOP: i32 = 6;
 pub const EDGE_DWELL_MS: u32 = 220;
 /// How long it rests on the middle of a window before a tab group is armed.
 pub const CENTER_DWELL_MS: u32 = 650;
-/// A docked window must be dragged this far (px) before it leaves its place,
-/// so a click or a nudge on its title bar leaves the arrangement alone.
-pub const PULL_OUT_PX: i32 = 24;
+/// A move loop that Windows says is over (the window's thread is no longer
+/// in it) for this long (ms) without its end event arriving: the drag is
+/// stale and is dropped without committing anything. Long enough that a
+/// late end event always wins.
+pub const STALE_DRAG_MS: u32 = 500;
+
+/// How far (px) a docked window must be dragged before it leaves its place:
+/// Windows' own drag threshold (SM_CXDRAG / SM_CYDRAG), so a click leaves the
+/// arrangement alone and any real drag takes the window out at once, the way
+/// any other drag on Windows starts.
+pub fn pull_out_threshold(cx_drag: i32, cy_drag: i32) -> i32 {
+    cx_drag.max(cy_drag).max(2)
+}
 
 /// The kind of drop target under the pointer. The caller keeps the details
 /// (which window, which side); the dwell only needs to know whether the
@@ -108,6 +118,74 @@ impl<T: PartialEq + Clone> Dwell<T> {
         self.current = None;
         self.armed = false;
         if was { Change::Disarm } else { Change::None }
+    }
+}
+
+/// Drop targets have to be entered on purpose. Whatever is under the pointer
+/// when targeting starts (the window behind the grab point, or the
+/// neighbour that just filled the dragged window's old slot) is ignored
+/// until the pointer has been on something else, so a pause right after
+/// grabbing never docks onto what happened to be underneath.
+#[derive(Debug)]
+pub struct FreshEntry<T> {
+    state: Entry<T>,
+}
+
+#[derive(Debug)]
+enum Entry<T> {
+    /// Targeting hasn't started.
+    Unset,
+    /// This target was under the pointer when it started.
+    Ignoring(T, Kind),
+    /// Every target counts.
+    Free,
+}
+
+impl<T: PartialEq + Clone> Default for FreshEntry<T> {
+    fn default() -> Self {
+        FreshEntry { state: Entry::Unset }
+    }
+}
+
+impl<T: PartialEq + Clone> FreshEntry<T> {
+    /// The target that counts, given the one under the pointer.
+    pub fn filter(&mut self, target: Option<(T, Kind)>) -> Option<(T, Kind)> {
+        match &self.state {
+            Entry::Unset => {
+                self.state = match &target {
+                    Some((t, k)) => Entry::Ignoring(t.clone(), *k),
+                    None => Entry::Free,
+                };
+                if matches!(self.state, Entry::Free) { target } else { None }
+            }
+            Entry::Ignoring(t, k) => {
+                if target.as_ref().is_some_and(|(t2, k2)| t2 == t && k2 == k) {
+                    return None;
+                }
+                self.state = Entry::Free;
+                target
+            }
+            Entry::Free => target,
+        }
+    }
+}
+
+/// Notices a drag whose end event never came: Windows says the window's
+/// thread left its move loop, and it stays out for `STALE_DRAG_MS`.
+#[derive(Debug, Default)]
+pub struct Watchdog {
+    out_since: Option<u32>,
+}
+
+impl Watchdog {
+    /// True once the drag is stale.
+    pub fn update(&mut self, in_move_loop: bool, now: u32) -> bool {
+        if in_move_loop {
+            self.out_since = None;
+            return false;
+        }
+        let since = *self.out_since.get_or_insert(now);
+        now.wrapping_sub(since) >= STALE_DRAG_MS
     }
 }
 
@@ -215,6 +293,48 @@ mod tests {
         assert_eq!(d.update(Some((2, Kind::Edge)), (0, 0), 310 + EDGE_DWELL_MS), Change::Arm);
         assert_eq!(d.clear(), Change::Disarm);
         assert_eq!(d.clear(), Change::None);
+    }
+
+    #[test]
+    fn what_was_underneath_at_the_start_needs_a_fresh_entry() {
+        let mut f = FreshEntry::default();
+        // Under the pointer when targeting starts: ignored, however long.
+        assert_eq!(f.filter(Some((1, Kind::Edge))), None);
+        assert_eq!(f.filter(Some((1, Kind::Edge))), None);
+        // The middle of the same window is another target: it counts.
+        assert_eq!(f.filter(Some((1, Kind::Center))), Some((1, Kind::Center)));
+        // Back on the first target after leaving it: now it counts too.
+        assert_eq!(f.filter(Some((1, Kind::Edge))), Some((1, Kind::Edge)));
+
+        // Nothing underneath at the start: everything counts at once.
+        let mut f = FreshEntry::default();
+        assert_eq!(f.filter(None), None);
+        assert_eq!(f.filter(Some((2, Kind::Edge))), Some((2, Kind::Edge)));
+
+        // Leaving to nothing frees it as well.
+        let mut f = FreshEntry::default();
+        assert_eq!(f.filter(Some((3, Kind::Edge))), None);
+        assert_eq!(f.filter(None), None);
+        assert_eq!(f.filter(Some((3, Kind::Edge))), Some((3, Kind::Edge)));
+    }
+
+    #[test]
+    fn a_move_loop_that_ended_silently_goes_stale_only_after_a_while() {
+        let mut w = Watchdog::default();
+        assert!(!w.update(true, 0));
+        assert!(!w.update(false, 100));
+        assert!(!w.update(false, 100 + STALE_DRAG_MS - 1));
+        // Back in the loop (a late flag): the wait starts over.
+        assert!(!w.update(true, 700));
+        assert!(!w.update(false, 800));
+        assert!(w.update(false, 800 + STALE_DRAG_MS));
+    }
+
+    #[test]
+    fn the_pull_out_threshold_is_windows_drag_threshold() {
+        assert_eq!(pull_out_threshold(4, 4), 4);
+        assert_eq!(pull_out_threshold(10, 6), 10);
+        assert_eq!(pull_out_threshold(0, 0), 2);
     }
 
     #[test]
