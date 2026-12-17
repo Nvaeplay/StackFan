@@ -48,6 +48,10 @@ impl Rect {
         }
     }
 
+    pub fn inflate(&self, d: i32) -> Rect {
+        Rect { left: self.left - d, top: self.top - d, right: self.right + d, bottom: self.bottom + d }
+    }
+
     pub fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect { left: self.left + dx, top: self.top + dy, right: self.right + dx, bottom: self.bottom + dy }
     }

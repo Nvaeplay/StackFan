@@ -5,31 +5,43 @@
 //! that respond too slowly.
 
 use std::cell::{Cell, RefCell};
-use std::mem::zeroed;
+use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThreadId, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_DOWN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
-    XBUTTON2,
+    CallNextHookEx, DispatchMessageW, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLMHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WHEEL_DELTA, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
+use crate::chord::{self, Button, Chord, Kind, Verdict};
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
+use crate::key_gate::{Decision, Focus, Opening, Router};
+use crate::vim_keys::Surface;
 use crate::{
-    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_LAUNCHER_KEY, WM_APP_RECORD_KEY,
-    WM_APP_RECORD_STROKE, WM_APP_TOGGLE_FAN, corner, log,
+    WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE,
+    WM_APP_SWITCH_DESKTOP, WM_APP_TOGGLE_FAN, WM_APP_VIM_KEY, WM_APP_VIM_LOST, corner, log, vim_input,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -40,6 +52,11 @@ static FAN_OPEN: AtomicBool = AtomicBool::new(false);
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
 /// Whether a clockwise circle opens the fan. A counter-clockwise circle toggles it.
 static FAN_GESTURE_ON: AtomicBool = AtomicBool::new(true);
+/// Bumped each time a surface (fan, launcher, overview) opens, with when and
+/// what had the focus then, so the key gate starts afresh for it.
+static SURFACE_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static SURFACE_OPENED_AT: AtomicUsize = AtomicUsize::new(0);
+static SURFACE_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 
 /// While the gesture recorder is open, it gets Esc and nothing else reacts.
 static RECORDER_OPEN: AtomicBool = AtomicBool::new(false);
@@ -111,8 +128,6 @@ thread_local! {
         RefCell::new(LoopCounter::new(OPEN_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, 0));
     static TOGGLE_LOOPS: RefCell<LoopCounter> =
         RefCell::new(LoopCounter::new(TOGGLE_LOOP_COUNT, TOGGLE_LOOP_GAP_MS, TOGGLE_COOLDOWN_MS));
-    /// Keys whose key-down went to the launcher; their key-ups are swallowed too.
-    static SWALLOWED: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
     /// Cuts ordinary movement into strokes, matched against recorded gestures.
     /// No button is involved: a quick stroke that stops is a candidate.
     static STROKES: RefCell<Segmenter> = RefCell::new(Segmenter::new(SegmentConfig::default()));
@@ -122,13 +137,45 @@ thread_local! {
     static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
     /// The left press that started a drawing was swallowed, so its release is too.
     static LEFT_TAKEN: Cell<bool> = const { Cell::new(false) };
+    /// Alt+wheel steps taken while Alt is held: a masking key was sent so
+    /// letting Alt go doesn't open the app's menu bar.
+    static ALT_MASKED: Cell<bool> = const { Cell::new(false) };
+    /// Wheel movement toward the next tiling step (high-resolution wheels send less than a notch).
+    static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
+    /// A press on a seam between docked windows, over the desktop.
+    static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
+    /// Which keys are the open surface's, and which StackFan owns until
+    /// they're released (see key_gate).
+    static ROUTER: RefCell<Router> = const { RefCell::new(Router::new()) };
+    /// Left and right pressed together, then a swipe (see chord.rs).
+    static CHORD: RefCell<Chord> = RefCell::new(Chord::new());
+    /// Held events waiting to be sent again, and any that arrive behind them.
+    static REPLAY: RefCell<Vec<chord::Event>> = const { RefCell::new(Vec::new()) };
+    /// When the replay thread was handed the last batch (clock_ms), until it's sent.
+    static IN_FLIGHT: Cell<Option<u32>> = const { Cell::new(None) };
+    static CLOCK: std::time::Instant = std::time::Instant::now();
+    /// The high-resolution timer for held presses (null if Windows has none).
+    static HOLD_TIMER: Cell<HANDLE> = const { Cell::new(null_mut()) };
 }
+
+/// Posted to the hook thread by the replay thread: the batch it was handed is sent.
+const WM_CHORD_SENT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x40;
+/// A batch still not sent after this long (ms) is given up on, so a lost
+/// message can't leave the mouse swallowed.
+const IN_FLIGHT_LIMIT_MS: u32 = 500;
+/// Batches of held events for the replay thread.
+static REPLAYER: Mutex<Option<std::sync::mpsc::Sender<Vec<chord::Event>>>> = Mutex::new(None);
+
+/// `dwExtraInfo` on the presses and moves StackFan sends again after holding
+/// them for a chord, so the hook lets them through ("SFCH").
+const REPLAYED: usize = 0x5346_4348;
 
 pub fn start(control: HWND) {
     CONTROL.store(control as usize, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("input-hooks".into())
         .spawn(|| unsafe {
+            start_replayer(GetCurrentThreadId());
             let hinst = GetModuleHandleW(null());
             let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0);
             let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hinst, 0);
@@ -137,21 +184,93 @@ pub fn start(control: HWND) {
             }
             corner::start_raw_input();
             SetTimer(null_mut(), 0, STROKE_TICK_MS, Some(stroke_tick));
+            // A held press goes out on a high-resolution timer: a plain one
+            // fires on the 15.6 ms system tick, adding up to that to every click.
+            let hold = CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            HOLD_TIMER.set(hold);
+            let handles = [hold];
+            let count = if hold.is_null() { 0 } else { 1 };
             let mut msg: MSG = zeroed();
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            loop {
+                let woke = MsgWaitForMultipleObjectsEx(count, handles.as_ptr(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if count == 1 && woke == WAIT_OBJECT_0 {
+                    chord_due();
+                }
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    if msg.hwnd.is_null() && msg.message == WM_CHORD_SENT {
+                        IN_FLIGHT.set(None);
+                        flush_replay();
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         })
         .expect("spawn input hook thread");
 }
 
 pub fn set_fan_open(open: bool) {
+    if open && !FAN_OPEN.load(Ordering::SeqCst) {
+        surface_opened();
+    }
     FAN_OPEN.store(open, Ordering::SeqCst);
 }
 
 pub fn set_launcher_open(open: bool) {
+    if open && !LAUNCHER_OPEN.load(Ordering::SeqCst) {
+        surface_opened();
+    }
     LAUNCHER_OPEN.store(open, Ordering::SeqCst);
+}
+
+/// A surface that takes keys just opened (the tiling overview calls this;
+/// the fan and launcher do through `set_*_open`).
+pub fn surface_opened() {
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    SURFACE_OPENED_AT.store(now as usize, Ordering::SeqCst);
+    SURFACE_FOREGROUND.store(fg as usize, Ordering::SeqCst);
+    SURFACE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The surface that takes keys now, if any. The launcher and the fan never
+/// show together; the overview comes last.
+fn active_surface() -> Option<Surface> {
+    if LAUNCHER_OPEN.load(Ordering::SeqCst) {
+        Some(Surface::Launcher)
+    } else if FAN_OPEN.load(Ordering::SeqCst) {
+        Some(Surface::Fan)
+    } else if crate::tiling::enabled() && crate::tiling::view_open() {
+        Some(Surface::Overview)
+    } else {
+        None
+    }
+}
+
+/// The focus is still where the surface opened, or StackFan's own; or that
+/// window went away (closed with `x`) and Windows focused the next one,
+/// which is then where the focus counts as being.
+fn focus_ours() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow};
+    let fg = unsafe { GetForegroundWindow() };
+    let recorded = SURFACE_FOREGROUND.load(Ordering::SeqCst) as HWND;
+    let mut pid = 0;
+    if !fg.is_null() {
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    }
+    let alive = !recorded.is_null() && unsafe { IsWindow(recorded) } != 0;
+    match crate::key_gate::focus(fg as isize, recorded as isize, pid == std::process::id(), alive) {
+        Focus::Ours => true,
+        Focus::Reanchor => {
+            SURFACE_FOREGROUND.store(fg as usize, Ordering::SeqCst);
+            true
+        }
+        Focus::Other => false,
+    }
 }
 
 /// The fan or the launcher is showing.
@@ -373,6 +492,12 @@ fn check_drawing(now: u32) {
 /// Strokes end while the cursor rests, when no move events arrive; so do
 /// clicked drawings in the recorder.
 unsafe extern "system" fn stroke_tick(_: HWND, _: u32, _: usize, now: u32) {
+    // A backstop, should the replay thread's answer get lost.
+    if IN_FLIGHT.get().is_some_and(|t| clock_ms().wrapping_sub(t) > IN_FLIGHT_LIMIT_MS) {
+        log!("desktop swipe: a replay went unanswered");
+        IN_FLIGHT.set(None);
+    }
+    flush_replay();
     check_drawing(now);
     let done = STROKES.with_borrow_mut(|s| s.tick(now).map(|p| (p, s.last_duration())));
     if let Some((path, ms)) = done
@@ -428,6 +553,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let (x, y, t) = (info.pt.x, info.pt.y, info.time);
+        // First, so a held press reaches everything below only once it's
+        // known not to be a chord, as the replayed event.
+        if let Some(r) = chord_mouse(wparam as u32, info) {
+            return r;
+        }
+        if let Some(r) = tiling_mouse(wparam as u32, info) {
+            return r;
+        }
         if wparam as u32 == WM_MOUSEMOVE {
             corner::on_move(x, y);
             // A drawing in the recorder has the mouse to itself.
@@ -542,15 +675,18 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let vk = info.vkCode as usize & 0xFF;
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if !down && SWALLOWED.with_borrow_mut(|s| std::mem::take(&mut s[vk])) {
+        if !down && ROUTER.with_borrow_mut(|r| r.up(vk)) {
             return 1;
+        }
+        if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
+            ALT_MASKED.set(false);
         }
         // The Gesture Studio waiting for a key combination gets the next one.
         if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
             CAPTURE_KEYS.store(false, Ordering::SeqCst);
             post(WM_APP_RECORD_KEY, vk, mods as LPARAM);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+            take(vk);
             return 1;
         }
         // The recorder takes Esc, and while it waits for a key combination,
@@ -560,31 +696,366 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             if vk as u16 == VK_ESCAPE || capture {
                 let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
                 post(WM_APP_RECORD_KEY, vk, mods as LPARAM);
-                SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+                take(vk);
                 return 1;
             }
         }
-        // While the launcher is open, typing goes to its search line. Shortcuts
-        // with Ctrl, Alt or Win still reach Windows.
-        if down && LAUNCHER_OPEN.load(Ordering::SeqCst) && launcher_key(vk as u16) && !modifier_down() {
-            post(WM_APP_LAUNCHER_KEY, vk, 0);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+        // Tiling's shortcuts, after the recorder (which may be waiting for one
+        // of these combinations).
+        if down && tiling_key(vk as u16) {
+            take(vk);
             return 1;
         }
-        if down && info.vkCode == VK_ESCAPE as u32 && FAN_OPEN.load(Ordering::SeqCst) {
-            post(WM_APP_CANCEL, 0, 0);
-            SWALLOWED.with_borrow_mut(|s| s[vk] = true);
+        // An open surface (launcher, fan, overview) takes its plain keys, the
+        // ones the gate says the user meant for it. Shortcuts with Ctrl, Alt
+        // or Win still reach Windows.
+        if down && surface_key(vk, info.time) {
             return 1;
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// Keys the launcher uses: letters, digits, space, Backspace, Enter and Esc
-/// for its search, and + / - to zoom the targeted window preview.
-fn launcher_key(vk: u16) -> bool {
-    matches!(vk, 0x30..=0x39 | 0x41..=0x5A)
-        || [VK_SPACE, VK_BACK, VK_RETURN, VK_ESCAPE, VK_OEM_PLUS, VK_OEM_MINUS, VK_ADD, VK_SUBTRACT].contains(&vk)
+/// Pressing left and right together, then swiping (see chord.rs). Some(result)
+/// when the event was taken. Events from other programs (and StackFan's own
+/// replays) pass straight on, so automation and remote input are never held.
+fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
+    if info.dwExtraInfo == REPLAYED || (info.flags & LLMHF_INJECTED != 0 && !simulated(info)) {
+        return None;
+    }
+    let kind = match msg {
+        WM_LBUTTONDOWN => Kind::Down(Button::Left),
+        WM_RBUTTONDOWN => Kind::Down(Button::Right),
+        WM_LBUTTONUP => Kind::Up(Button::Left),
+        WM_RBUTTONUP => Kind::Up(Button::Right),
+        WM_MOUSEMOVE => Kind::Move,
+        m => Kind::Other(m),
+    };
+    let absolute = kind == Kind::Move && corner::absolute_mouse();
+    let (x, y, data, stamp) = (info.pt.x, info.pt.y, info.mouseData, info.time);
+    let event = chord::Event { kind, x, y, t: clock_ms(), stamp, data, absolute };
+    // Events behind a replay that hasn't gone out yet go after it, so they keep their place.
+    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| !r.is_empty()) {
+        REPLAY.with_borrow_mut(|r| r.push(event));
+        flush_replay();
+        return Some(1);
+    }
+    let verdict = CHORD.with_borrow_mut(|c| {
+        // Ordinary movement costs nothing here.
+        if c.idle() && !matches!(kind, Kind::Down(_)) {
+            return Verdict::Pass;
+        }
+        let (may_start, scale) = match kind {
+            Kind::Down(b) => (chord_may_start(b), dpi_scale(info.pt.x, info.pt.y)),
+            _ => (false, 1.0),
+        };
+        let started = c.idle();
+        let v = c.on_event(event, may_start, scale);
+        if started && let Some(due) = c.deadline() {
+            // A press is held: hand it back if the other button doesn't follow.
+            arm_hold_timer(due.wrapping_sub(event.t));
+        }
+        if v == Verdict::Take && matches!(kind, Kind::Down(_)) && c.in_chord() {
+            // Like any click, a chord starts the loop counts over.
+            reset_detectors();
+            STROKES.with_borrow_mut(|s| s.reset());
+            corner::on_button_down();
+        }
+        v
+    });
+    match verdict {
+        Verdict::Pass => None,
+        Verdict::Take => Some(1),
+        Verdict::Replay(events) => {
+            REPLAY.with_borrow_mut(|r| r.extend(events));
+            flush_replay();
+            Some(1)
+        }
+        Verdict::Switch(side) => {
+            log!("desktop swipe: to the {side:?}");
+            post(WM_APP_SWITCH_DESKTOP, side as usize, 0);
+            Some(1)
+        }
+    }
+}
+
+/// Whether a press of `b` may wait for the other button: the gesture is on,
+/// nothing else has the mouse, and Windows doesn't already have the other
+/// button down (a drag in progress, say).
+fn chord_may_start(b: Button) -> bool {
+    let other = if b == Button::Left { VK_RBUTTON } else { VK_LBUTTON };
+    crate::settings::get().builtin_on(Builtin::DesktopSwipe)
+        && !RECORDER_OPEN.load(Ordering::SeqCst)
+        && !overlay_open()
+        && !crate::tiling::view_open()
+        && unsafe { GetAsyncKeyState(other as i32) } as u16 & 0x8000 == 0
+}
+
+/// Milliseconds on a finer clock than the hook's own times, which step in
+/// 15.6 ms ticks: too coarse to time the chord.
+fn clock_ms() -> u32 {
+    CLOCK.with(|c| c.elapsed().as_millis() as u32)
+}
+
+/// Calls chord_due in `ms`.
+fn arm_hold_timer(ms: u32) {
+    let hold = HOLD_TIMER.get();
+    if hold.is_null() {
+        unsafe { SetTimer(null_mut(), 0, ms, Some(chord_tick)) };
+    } else {
+        // Negative: relative, in 100 ns units.
+        let due = -(ms as i64) * 10_000;
+        unsafe { SetWaitableTimer(hold, &due, 0, None, null(), 0) };
+    }
+}
+
+/// The plain timer, when there's no high-resolution one.
+unsafe extern "system" fn chord_tick(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe { KillTimer(null_mut(), id) };
+    chord_due();
+}
+
+/// A held press's time may be up. If the timer fired a little early, it
+/// looks again shortly.
+fn chord_due() {
+    let now = clock_ms();
+    let (events, due) = CHORD.with_borrow_mut(|c| (c.tick(now), c.deadline()));
+    if let Some(events) = events {
+        REPLAY.with_borrow_mut(|r| r.extend(events));
+        flush_replay();
+    } else if let Some(due) = due {
+        arm_hold_timer(due.wrapping_sub(now).max(1));
+    }
+}
+
+/// Hands the waiting held events to the replay thread, unless it's still
+/// sending the last batch (then they follow when it's done).
+fn flush_replay() {
+    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| r.is_empty()) {
+        return;
+    }
+    let events = REPLAY.with_borrow_mut(std::mem::take);
+    let sender = REPLAYER.lock().ok().and_then(|r| r.clone());
+    if let Some(sender) = sender
+        && sender.send(events).is_ok()
+    {
+        IN_FLIGHT.set(Some(clock_ms()));
+    } else {
+        log!("desktop swipe: no replay thread; held events dropped");
+    }
+}
+
+/// Starts the thread that sends held events again. Not the hook thread:
+/// SendInput there waits for the hook to answer for the events it sends,
+/// which it can't until SendInput returns, so Windows gives up on the hook
+/// (after 300 ms in tests) and lets later events through first.
+fn start_replayer(hook_thread: u32) {
+    let (sender, batches) = std::sync::mpsc::channel::<Vec<chord::Event>>();
+    if let Ok(mut r) = REPLAYER.lock() {
+        *r = Some(sender);
+    }
+    std::thread::Builder::new()
+        .name("chord-replay".into())
+        .spawn(move || {
+            for events in batches {
+                send_events(&events);
+                unsafe { PostThreadMessageW(hook_thread, WM_CHORD_SENT, 0, 0) };
+            }
+        })
+        .expect("spawn chord replay thread");
+}
+
+/// Sends held events again, in order and with their own times, marked so the
+/// hook lets them through. Moves go to where the cursor was headed; presses
+/// and releases happen wherever those moves left it.
+fn send_events(events: &[chord::Event]) {
+    let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+    let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    let inputs: Vec<INPUT> = events
+        .iter()
+        .map(|e| {
+            let wheel = (e.data >> 16) as u16 as i16 as i32;
+            let (flags, data) = match e.kind {
+                Kind::Down(Button::Left) => (MOUSEEVENTF_LEFTDOWN, 0),
+                Kind::Up(Button::Left) => (MOUSEEVENTF_LEFTUP, 0),
+                Kind::Down(Button::Right) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                Kind::Up(Button::Right) => (MOUSEEVENTF_RIGHTUP, 0),
+                Kind::Move => (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0),
+                Kind::Other(WM_MBUTTONDOWN) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                Kind::Other(WM_MBUTTONUP) => (MOUSEEVENTF_MIDDLEUP, 0),
+                Kind::Other(WM_XBUTTONDOWN) => (MOUSEEVENTF_XDOWN, wheel),
+                Kind::Other(WM_XBUTTONUP) => (MOUSEEVENTF_XUP, wheel),
+                Kind::Other(WM_MOUSEWHEEL) => (MOUSEEVENTF_WHEEL, wheel),
+                Kind::Other(WM_MOUSEHWHEEL) => (MOUSEEVENTF_HWHEEL, wheel),
+                Kind::Other(_) => (0, 0),
+            };
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: normalized(e.x - vx, vw),
+                        dy: normalized(e.y - vy, vh),
+                        mouseData: data as u32,
+                        dwFlags: flags,
+                        time: e.stamp,
+                        dwExtraInfo: REPLAYED,
+                    },
+                },
+            }
+        })
+        .collect();
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        log!("desktop swipe: a held click was blocked (an elevated window may have focus)");
+    }
+}
+
+/// SendInput's 0-65535 absolute coordinate for pixel `p` of `size`. Windows
+/// maps a coordinate n to pixel n * size / 65536, rounded down; this is the
+/// smallest n that lands on `p`.
+pub(crate) fn normalized(p: i32, size: i32) -> i32 {
+    if size <= 0 {
+        return 0;
+    }
+    ((p as i64 * 65536 + size as i64 - 1) / size as i64) as i32
+}
+
+/// The DPI scale of the monitor at screen point (x, y).
+fn dpi_scale(x: i32, y: i32) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+    dx.max(96) as f32 / 96.0
+}
+
+/// Test input that stands in for a real mouse (see chord_fixture.rs).
+#[cfg(test)]
+fn simulated(info: &MSLLHOOKSTRUCT) -> bool {
+    info.dwExtraInfo == crate::chord_fixture::SIMULATED
+}
+
+#[cfg(not(test))]
+fn simulated(_: &MSLLHOOKSTRUCT) -> bool {
+    false
+}
+
+/// Tiling's mouse input: Alt+wheel over arranged windows steps in and out,
+/// and a press on the desktop between two docked windows drags their seam.
+/// Some(result) when the event was taken.
+fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
+    use crate::tiling::{self, Cmd};
+    let (x, y) = (info.pt.x, info.pt.y);
+    match msg {
+        WM_MOUSEMOVE if SEAM_PRESS.get() => {
+            tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y));
+            None
+        }
+        WM_LBUTTONUP if SEAM_PRESS.replace(false) => {
+            tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y));
+            Some(1)
+        }
+        WM_LBUTTONDOWN
+            if tiling::enabled() && !RECORDER_OPEN.load(Ordering::SeqCst) && tiling::seam_at(x, y) && desktop_at(x, y) =>
+        {
+            SEAM_PRESS.set(true);
+            tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y));
+            Some(1)
+        }
+        WM_MOUSEWHEEL if tiling::enabled() && !tiling::view_open() && alt_only() && tiling::arranged_at(x, y) => {
+            let delta = (info.mouseData >> 16) as u16 as i16 as i32;
+            let sum = WHEEL_SUM.get() + delta;
+            if sum.abs() >= WHEEL_DELTA as i32 {
+                WHEEL_SUM.set(0);
+                if !ALT_MASKED.replace(true) {
+                    // Alt pressed and released alone opens the menu bar; this
+                    // makes it a combination instead.
+                    corner::send_keys(&[corner::key(0xE8, false), corner::key(0xE8, true)]);
+                }
+                tiling::post_cmd(if sum > 0 { Cmd::StepIn } else { Cmd::StepOut }, tiling::pack(x, y));
+            } else {
+                WHEEL_SUM.set(sum);
+            }
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Alt held, without Ctrl, Shift or Win.
+fn alt_only() -> bool {
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    held(VK_MENU) && !held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_LWIN) && !held(VK_RWIN)
+}
+
+/// The desktop (not a window) is under screen point (x, y).
+fn desktop_at(x: i32, y: i32) -> bool {
+    crate::stack::window_at(x, y).is_some_and(|h| matches!(crate::win::class_name(h).as_str(), "Progman" | "WorkerW"))
+}
+
+/// Tiling's keys. True when the key was taken.
+fn tiling_key(vk: u16) -> bool {
+    use crate::tiling::{self, Cmd};
+    if vk == VK_ESCAPE {
+        tiling::note_escape();
+    }
+    if !tiling::enabled() {
+        return false;
+    }
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    let (ctrl, alt, shift, win) = (held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT), held(VK_LWIN) || held(VK_RWIN));
+    if !(ctrl && alt) || shift || win {
+        return false;
+    }
+    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+    let at = tiling::pack(pt.x, pt.y);
+    let cmd = match vk {
+        VK_SPACE => Cmd::Overview,
+        0x46 /* F */ if tiling::anything_arranged() => Cmd::FloatAll,
+        VK_UP if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepOut,
+        VK_DOWN if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepIn,
+        VK_RETURN if tiling::foreground_arranged() => Cmd::Focus,
+        VK_BACK if tiling::foreground_arranged() => Cmd::Back,
+        _ => return false,
+    };
+    tiling::post_cmd(cmd, at);
+    true
+}
+
+/// A key StackFan took for itself: its autorepeat and key-up are swallowed
+/// too, and it doesn't count as typing into an app.
+fn take(vk: usize) {
+    ROUTER.with_borrow_mut(|r| r.taken(vk));
+}
+
+/// Hands a key to the open surface if it's the surface's, and keeps keys
+/// StackFan took until they're released (see key_gate). True when swallowed.
+fn surface_key(vk: usize, time: u32) -> bool {
+    let surface = active_surface();
+    let opening = surface.map(|_| Opening {
+        epoch: SURFACE_EPOCH.load(Ordering::SeqCst),
+        at: SURFACE_OPENED_AT.load(Ordering::SeqCst) as u32,
+    });
+    let claimed = surface.is_some_and(|s| vim_input::claims(s, vk as u16)) && !modifier_down();
+    let focus = surface.is_none() || focus_ours();
+    let decision = ROUTER.with_borrow_mut(|r| r.down(vk, time, opening, claimed, is_modifier(vk as u16), focus));
+    match (decision, surface) {
+        (Decision::Forward { repeat }, Some(s)) => {
+            let shift = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } as u16 & 0x8000 != 0;
+            let packed = vim_input::pack(vk as u16, repeat, shift);
+            match s {
+                Surface::Overview => crate::tiling::post_cmd(crate::tiling::Cmd::ViewKey, packed),
+                _ => post(WM_APP_VIM_KEY, s as usize, packed),
+            }
+            true
+        }
+        (Decision::Lost { swallow }, _) => {
+            log!("focus left the open surface: closing it");
+            post(WM_APP_VIM_LOST, 0, 0);
+            swallow
+        }
+        (Decision::Swallow | Decision::Forward { .. }, _) => true,
+        (Decision::Pass, _) => false,
+    }
 }
 
 fn is_modifier(vk: u16) -> bool {

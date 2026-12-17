@@ -224,6 +224,25 @@ pub fn remember_place(hwnd: HWND) {
     unsafe { SetPropW(hwnd, wide(SAVED).as_ptr(), (1 | (p.maximized as isize) << 1) as _) };
 }
 
+/// Notes `place` as `hwnd`'s own place (tiling: the frame it had when a drag
+/// started), unless StackFan already noted one.
+pub fn remember_place_as(hwnd: HWND, p: Place) {
+    if remembered_place(hwnd).is_some() {
+        return;
+    }
+    let set = |name: &str, (a, b): (i32, i32)| unsafe { SetPropW(hwnd, wide(name).as_ptr(), pack(a, b) as _) };
+    set(SAVED_TOP_LEFT, (p.frame.left, p.frame.top));
+    set(SAVED_BOTTOM_RIGHT, (p.frame.right, p.frame.bottom));
+    unsafe { SetPropW(hwnd, wide(SAVED).as_ptr(), 1 as _) };
+}
+
+/// Forgets the place `remember_place` noted, without moving the window.
+pub fn forget_place(hwnd: HWND) {
+    for name in SAVED_PROPS {
+        unsafe { RemovePropW(hwnd, wide(name).as_ptr()) };
+    }
+}
+
 /// The place `remember_place` noted for `hwnd`, if any, and for a maximized
 /// window its normal position.
 pub fn remembered_place(hwnd: HWND) -> Option<(Place, Option<Rect>)> {
