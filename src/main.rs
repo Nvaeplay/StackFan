@@ -51,6 +51,7 @@ mod tiling_overlay;
 mod tiling_view;
 mod tray;
 mod win;
+mod window_close;
 mod zoom;
 
 use std::mem::zeroed;
