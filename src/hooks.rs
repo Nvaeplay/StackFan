@@ -750,6 +750,9 @@ fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
             _ => (false, 1.0),
         };
         let started = c.idle();
+        if started {
+            c.set_interval(crate::settings::get().chord_ms);
+        }
         let v = c.on_event(event, may_start, scale);
         if started && let Some(due) = c.deadline() {
             // A press is held: hand it back if the other button doesn't follow.

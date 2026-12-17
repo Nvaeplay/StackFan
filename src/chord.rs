@@ -17,11 +17,12 @@
 //! add those steps up. A pen or a remote session reports positions instead
 //! (`Event::absolute`), which are used as they are.
 
-/// The second button must go down this soon after the first (ms) for the two
-/// to be a chord. Every left or right press reaches its app this much later,
-/// unless it comes back up sooner (then the click goes out at once). X.org's
-/// evdev driver waits as long to tell both buttons from one. To measure your
-/// own presses: `cargo test --release chord_fixture::probe -- --ignored --nocapture`.
+/// The default chord interval (ms; `gesture.chord_ms` in settings.txt): the
+/// second button must go down this soon after the first for the two to be a
+/// chord. Every left or right press reaches its app this much later, unless it
+/// comes back up sooner (then the click goes out at once). X.org's evdev driver
+/// waits as long to tell both buttons from one. To measure your own presses:
+/// `cargo test --release chord_fixture::probe -- --ignored --nocapture`.
 pub const CHORD_MS: u32 = 50;
 /// A held press that moves further than this (px at 96 DPI) is a drag: it
 /// goes out at once. Windows' own drag threshold (SM_CXDRAG).
@@ -120,6 +121,8 @@ enum State {
 #[derive(Debug)]
 pub struct Chord {
     state: State,
+    /// The chord interval (ms), read when a press starts waiting.
+    interval: u32,
 }
 
 impl Default for Chord {
@@ -130,7 +133,14 @@ impl Default for Chord {
 
 impl Chord {
     pub fn new() -> Self {
-        Chord { state: State::Idle }
+        Chord { state: State::Idle, interval: CHORD_MS }
+    }
+
+    /// Sets the chord interval (ms) for presses from now on.
+    pub fn set_interval(&mut self, ms: u32) {
+        if matches!(self.state, State::Idle) {
+            self.interval = ms;
+        }
     }
 
     /// Nothing held and no chord: every event but a press passes.
@@ -146,7 +156,7 @@ impl Chord {
     /// When a held press goes out if nothing else happens first: call `tick`.
     pub fn deadline(&self) -> Option<u32> {
         match self.state {
-            State::Holding { since, .. } => Some(since.wrapping_add(CHORD_MS)),
+            State::Holding { since, .. } => Some(since.wrapping_add(self.interval)),
             _ => None,
         }
     }
@@ -154,7 +164,7 @@ impl Chord {
     /// Time's up for a held press that's still waiting: the events to send again.
     pub fn tick(&mut self, now: u32) -> Option<Vec<Event>> {
         match &self.state {
-            State::Holding { since, .. } if now.wrapping_sub(*since) >= CHORD_MS => match self.reset() {
+            State::Holding { since, .. } if now.wrapping_sub(*since) >= self.interval => match self.reset() {
                 State::Holding { held, .. } => Some(held),
                 _ => None,
             },
@@ -183,7 +193,7 @@ impl Chord {
                 _ => Verdict::Pass,
             },
             State::Holding { first, since, at, to, slop, held } => {
-                let late = e.t.wrapping_sub(*since) > CHORD_MS;
+                let late = e.t.wrapping_sub(*since) > self.interval;
                 match e.kind {
                     Kind::Down(b) if b != *first && !late => {
                         let at = (e.x, e.y);
@@ -484,4 +494,18 @@ mod tests {
         let up = ev(Kind::Up(L), 300, 300, 5010);
         assert_eq!(c.on_event(up, true, 1.0), Verdict::Replay(vec![down, up]));
     }
-}
+
+    #[test]
+    fn the_interval_comes_from_the_setting() {
+        let (a, b) = (ev(Kind::Down(L), 5, 5, 1000), ev(Kind::Down(R), 5, 5, 1070));
+        let mut c = Chord::new();
+        c.set_interval(80);
+        assert_eq!(c.on_event(a, true, 1.0), Verdict::Take);
+        assert_eq!(c.deadline(), Some(1080));
+        assert_eq!(c.on_event(b, true, 1.0), Verdict::Take);
+        assert!(c.in_chord());
+        // The default interval is too short for the same presses.
+        let mut c = Chord::new();
+        c.on_event(a, true, 1.0);
+        assert_eq!(c.on_event(b, true, 1.0), Verdict::Replay(vec![a, b]));
+    }}

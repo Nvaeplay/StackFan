@@ -32,7 +32,9 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   within 50 ms of the first), then swipe sideways about 60 px (at 100%
   scaling; further on a high-DPI monitor). Like a touchpad, the content
   follows your hand: swipe left for the desktop on the right, right for the
-  one on the left. One switch per swipe; a mostly vertical or short motion, or
+  one on the left. The swipe is measured from where the buttons went down,
+  and the switch happens as soon as it's far enough, without waiting for you
+  to let go. One switch per swipe; a mostly vertical or short motion, or
   letting go without swiping, does nothing. While the buttons are held the
   cursor stays put and the app under it gets nothing: no click, no menu, no
   text selection. To tell a chord from a click, each left or right press
@@ -40,7 +42,9 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   cursor moves more than 4 px); releases aren't delayed, and double-clicks,
   drags and right-click menus work as before. Input from other programs and
   remote tools is never held. Switch it off in Gesture Studio for instant
-  presses. Timings are at the top of `src/chord.rs`.
+  presses. The 50 ms is `gesture.chord_ms` in `settings.txt` (20-150): raise it
+  if chords get missed, lower it for snappier clicks. The swipe distance is
+  at the top of `src/chord.rs`.
 - **Pick a window:** hover to lift a card and see its title; click it.
 - **Close a window:** grab a card and flick it away (or drag it well off its
   spot and let go), or click the X badge on the hovered card's top-right
