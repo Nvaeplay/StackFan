@@ -47,6 +47,13 @@ pub struct Settings {
     pub zoom: f32,
     /// The glass contour around launcher previews (`launcher.contour`).
     pub contour: Contour,
+    /// Tiling by dragging a window onto another's edge (`tiling.enabled`).
+    pub tiling: bool,
+    /// Gap between docked windows, px (`tiling.gap`).
+    pub tiling_gap: i32,
+    /// Windows make way while a drag is paused over them, before the release
+    /// (`tiling.live`); off, only the highlight shows.
+    pub tiling_live: bool,
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -58,16 +65,20 @@ pub enum Builtin {
     CloseShake,
     /// Three counter-clockwise loops turn the fan gesture on or off.
     ToggleLoops,
+    /// Left and right pressed together, then a sideways swipe, switch
+    /// virtual desktops (see chord.rs).
+    DesktopSwipe,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 3] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops];
+    pub const ALL: [Builtin; 4] = [Builtin::OpenLoop, Builtin::CloseShake, Builtin::ToggleLoops, Builtin::DesktopSwipe];
 
     pub fn label(self) -> &'static str {
         match self {
             Builtin::OpenLoop => "Open the fan",
             Builtin::CloseShake => "Close",
             Builtin::ToggleLoops => "Fan gesture on/off",
+            Builtin::DesktopSwipe => "Switch desktops",
         }
     }
 
@@ -76,6 +87,7 @@ impl Builtin {
             Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
             Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
             Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
+            Builtin::DesktopSwipe => "Press left and right together, then swipe sideways",
         }
     }
 
@@ -84,6 +96,7 @@ impl Builtin {
             Builtin::OpenLoop => "open-loop",
             Builtin::CloseShake => "close-shake",
             Builtin::ToggleLoops => "toggle-loops",
+            Builtin::DesktopSwipe => "desktop-swipe",
         }
     }
 
@@ -101,6 +114,7 @@ impl Settings {
 pub const TOLERANCE_RANGE: (f32, f32) = (0.6, 1.8);
 pub const PAUSE_RANGE: (u32, u32) = (80, 500);
 pub const COOLDOWN_RANGE: (u32, u32) = (0, 1500);
+pub const GAP_RANGE: (i32, i32) = (0, 40);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -114,6 +128,9 @@ impl Default for Settings {
             builtin: [true; Builtin::ALL.len()],
             zoom: DEFAULT_ZOOM,
             contour: Contour::Slim,
+            tiling: true,
+            tiling_gap: 6,
+            tiling_live: true,
         }
     }
 }
@@ -211,6 +228,14 @@ fn format(s: &Settings) -> String {
         s.zoom,
         s.contour.id()
     ));
+    out.push_str(&format!(
+        "# Tiling: drag a window onto another's edge and pause. Tray menu > Window tiling.
+         tiling.enabled = {}
+tiling.gap = {}
+tiling.live = {}
+",
+        s.tiling, s.tiling_gap, s.tiling_live
+    ));
     out
 }
 
@@ -231,6 +256,9 @@ fn parse(text: &str) -> Settings {
             }
             "gesture.hud" => s.hud = v != "false",
             "launcher.zoom" => s.zoom = v.parse().unwrap_or(s.zoom).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
+            "tiling.enabled" => s.tiling = v != "false",
+            "tiling.gap" => s.tiling_gap = v.parse().unwrap_or(s.tiling_gap).clamp(GAP_RANGE.0, GAP_RANGE.1),
+            "tiling.live" => s.tiling_live = v != "false",
             "launcher.contour" => s.contour = Contour::ALL.into_iter().find(|c| c.id() == v).unwrap_or(s.contour),
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
@@ -255,9 +283,12 @@ mod tests {
             pause_ms: 220,
             cooldown_ms: 0,
             hud: false,
-            builtin: [true, false, true],
+            builtin: [true, false, true, false],
             zoom: 2.0,
             contour: Contour::Lens,
+            tiling: false,
+            tiling_gap: 12,
+            tiling_live: false,
         };
         assert_eq!(parse(&format(&s)), s);
     }

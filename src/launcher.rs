@@ -19,6 +19,12 @@
 //! Shift+click or middle-click starts a new instance. Esc clears the search,
 //! then closes.
 //!
+//! Keys (see vim_input): the launcher opens in search, where every key types.
+//! Tab switches to commands, shown in the search line: h/j/k/l or the arrows
+//! select a window, `f` shows letter hints, Enter switches, `x` closes the
+//! selected window (`x x` for one running as administrator), `/` or Tab goes
+//! back to search, `?` shows help, Esc closes. Pins are never closed.
+//!
 //! Seven topmost windows over the monitor, bottom to top:
 //! - backdrop: dims the screen and takes all mouse input;
 //! - windows: color-keyed, the search line, the bar and minimized windows' tiles;
@@ -66,8 +72,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_ADD, VK_BACK, VK_ESCAPE, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_RETURN, VK_SPACE, VK_SUBTRACT,
+    ReleaseCapture, SetCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_SUBTRACT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -89,6 +94,8 @@ use crate::glass::{self, Mips, Pixels};
 use crate::pin_motion::{self, PinMotion};
 use crate::previews::{self, Preview};
 use crate::rim::{self, Look};
+use crate::vim_input::{self, Session, Step};
+use crate::vim_keys::{self, Mode};
 use crate::zoom::{self, WindowId};
 use crate::sphere::{self, Mat3, Vec3};
 use crate::taskbar::{self, App, Launch};
@@ -227,6 +234,8 @@ struct WinCard {
     /// Where on its spot (0-1 across, 0-1 down) the cursor rested when it
     /// began to grow: the grown preview keeps that point under the cursor.
     anchor: Option<(f32, f32)>,
+    /// Closed with `x`: no longer shown.
+    closed: bool,
 }
 
 /// A pinned app on the sphere.
@@ -350,6 +359,8 @@ struct Launcher {
     held: Option<usize>,
     /// Pins making way for the grown preview in front of the sphere.
     pins: PinMotion,
+    /// Search and command mode, keyboard selection, hints and help.
+    vim: Session,
 }
 
 /// The inputs to one picture of the sphere.
@@ -642,6 +653,7 @@ pub fn open_at(x: i32, y: i32) {
             id: WindowId::of(hwnd),
             live,
             anchor: None,
+            closed: false,
         });
     }
     zoom::prune();
@@ -770,6 +782,7 @@ pub fn open_at(x: i32, y: i32) {
         rim_busy: 0.0,
         held: None,
         pins: PinMotion::new(),
+        vim: Session::new(vim_keys::Surface::Launcher, (x - mon.left, y - mon.top)),
     };
     launcher.relayout();
     // Opens at the size for what's shown; only later changes spring.
@@ -883,33 +896,53 @@ fn hide() {
     hooks::set_launcher_open(false);
 }
 
-/// A key typed while the launcher is open (forwarded by the keyboard hook).
-pub fn on_key(vk: u32) {
+/// A key typed while the launcher is open (forwarded by the keyboard hook;
+/// see vim_input for the packing).
+pub fn on_key(packed: isize) {
     enum Then {
         Nothing,
         Cancel,
         Pick(Pick),
     }
+    let (vk, _) = vim_input::unpack(packed);
     let then = LAUNCHER.with_borrow_mut(|l| {
         let Some(l) = l.as_mut() else { return Then::Nothing };
-        match vk as u16 {
-            VK_ESCAPE if l.query.is_empty() => return Then::Cancel,
-            VK_ESCAPE => l.query.clear(),
-            VK_BACK => {
-                l.query.pop();
-            }
-            VK_RETURN => return l.selected().map_or(Then::Nothing, Then::Pick),
-            VK_SPACE => l.query.push(' '),
-            VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT => {
-                // Zoom the targeted preview; the hover stays.
-                l.zoom_step(if matches!(vk as u16, VK_OEM_PLUS | VK_ADD) { 1 } else { -1 });
-                return Then::Nothing;
-            }
-            k @ (0x30..=0x39 | 0x41..=0x5A) => l.query.push((k as u8 as char).to_ascii_lowercase()),
-            _ => return Then::Nothing,
+        if matches!(vk, VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT) {
+            // Zoom the targeted preview; the hover stays.
+            l.zoom_step(if matches!(vk, VK_OEM_PLUS | VK_ADD) { 1 } else { -1 });
+            return Then::Nothing;
         }
-        l.hovered = None;
-        l.relayout();
+        // In search, Enter picks as it always has: the hovered thing (pins
+        // included), else the first match.
+        if vk == VK_RETURN && l.vim.keys.mode() == Mode::Search && l.vim.keys.selected().is_none() {
+            return l.selected().map_or(Then::Nothing, Then::Pick);
+        }
+        let targets = l.targets();
+        let step = l.vim.key(packed, &targets, |_| Ok(()));
+        match step {
+            Step::Nothing | Step::Redraw => {}
+            Step::Search => {
+                l.query = l.vim.keys.query().to_lowercase();
+                l.hovered = None;
+                l.relayout();
+                let targets = l.targets();
+                l.vim.refresh(&targets);
+            }
+            Step::Activate(id) => {
+                return l.windows.iter().position(|c| c.hwnd as isize == id && !c.closed).map_or(Then::Nothing, |i| Then::Pick(Pick::Window(i)));
+            }
+            Step::Dismiss => return Then::Cancel,
+            Step::Closing(id) => {
+                if let Some(c) = l.windows.iter_mut().find(|c| c.hwnd as isize == id) {
+                    c.closed = true;
+                    (c.thumb, c.focus_thumb) = (None, None);
+                }
+                l.hovered = None;
+                l.relayout();
+                let targets = l.targets();
+                l.vim.refresh(&targets);
+            }
+        }
         Then::Nothing
     });
     match then {
@@ -921,6 +954,13 @@ pub fn on_key(vk: u32) {
             send_keys(&[key(0xE8, false), key(0xE8, true)]);
             choose(p, false);
         }
+    }
+}
+
+/// Repaints the search line and chrome (the status line changed).
+pub fn redraw() {
+    if is_open() {
+        invalidate_all();
     }
 }
 
@@ -1287,8 +1327,28 @@ impl Launcher {
         !on_card
     }
 
-    /// What Enter would pick: the hovered thing, or the first match while searching.
+    /// The window cards the keys can reach, where they are drawn now.
+    /// Pins are never targets.
+    fn targets(&self) -> Vec<vim_keys::Target> {
+        (0..self.windows.len())
+            .filter(|&i| self.windows[i].visible)
+            .map(|i| vim_keys::Target { id: self.windows[i].hwnd as isize, rect: self.drawn(i) })
+            .collect()
+    }
+
+    /// What is outlined, and what Enter would pick. In commands, only the
+    /// keyboard's (or the moved pointer's) selection, which `x` closes: the
+    /// first match is never outlined there. In search, as always: the hovered
+    /// thing, or the first match.
     fn selected(&self) -> Option<Pick> {
+        if let Some(id) = self.vim.keys.selected() {
+            if let Some(i) = self.windows.iter().position(|c| c.hwnd as isize == id && c.visible) {
+                return Some(Pick::Window(i));
+            }
+        }
+        if self.vim.keys.mode() != Mode::Search {
+            return None;
+        }
         self.hovered.or_else(|| {
             if self.query.is_empty() {
                 return None;
@@ -1408,7 +1468,8 @@ impl Launcher {
         self.search = Rect { left: (w - sw) / 2, top: self.px(22.0), right: (w + sw) / 2, bottom: self.px(22.0) + sh };
 
         for i in 0..self.windows.len() {
-            self.windows[i].visible = self.filter != Filter::Pinned && self.matches(&self.windows[i].haystack.clone());
+            self.windows[i].visible =
+                !self.windows[i].closed && self.filter != Filter::Pinned && self.matches(&self.windows[i].haystack.clone());
         }
         for i in 0..self.icons.len() {
             self.icons[i].matched = self.matches(&self.icons[i].haystack.clone());
@@ -1609,6 +1670,13 @@ impl Launcher {
             };
             if self.hovered != self.hover_seen.0 {
                 self.hover_seen = (self.hovered, now);
+            }
+            let over = match self.hovered {
+                Some(Pick::Window(i)) => Some(self.windows[i].hwnd as isize),
+                _ => None,
+            };
+            if self.vim.pointer((mx, my), over) {
+                invalidate_all();
             }
         }
 
@@ -2078,8 +2146,17 @@ impl Launcher {
             SelectObject(hdc, old_pen);
             DeleteObject(pen);
             let field = Rect { left: r.left + self.px(42.0), right: r.right - self.px(18.0), ..r };
-            if self.query.is_empty() {
-                text(hdc, self.fonts.search, TEXT_DIM, "Type to search", field, DT_LEFT);
+            let commands = self.vim.keys.mode() != Mode::Search;
+            if let Some(status) = vim_input::status() {
+                text(hdc, self.fonts.search, self.accent, &status, field, DT_LEFT);
+            } else if commands {
+                // Commands: say so, and what x would close.
+                let windows = &self.windows;
+                let line = self.vim.status(|id| windows.iter().find(|c| c.hwnd as isize == id).map_or_else(String::new, |c| c.title.clone()));
+                let line = if self.query.is_empty() { line } else { format!("“{}” · {line}", self.query) };
+                text(hdc, self.fonts.search, self.accent, &line, field, DT_LEFT);
+            } else if self.query.is_empty() {
+                text(hdc, self.fonts.search, TEXT_DIM, "Type to search  ·  Tab for commands", field, DT_LEFT);
             } else {
                 text(hdc, self.fonts.search, TEXT, &format!("{}▏", self.query), field, DT_LEFT);
             }
@@ -2109,6 +2186,20 @@ impl Launcher {
 
     /// Chrome layer: a ring around the selected window, and the tooltip.
     unsafe fn paint_chrome(&self, hdc: HDC) {
+        unsafe {
+            let windows = &self.windows;
+            let rect_of = |id: isize| windows.iter().position(|c| c.hwnd as isize == id && c.visible).map(|i| self.drawn(i));
+            vim_input::paint_hints(hdc, self.fonts.title, self.scale, &self.vim.keys, rect_of);
+            if self.vim.keys.mode() == Mode::Help {
+                let (w, h) = self.size;
+                vim_input::paint_help(hdc, self.fonts.title, self.scale, vim_keys::Surface::Launcher, Rect { left: 0, top: 0, right: w, bottom: h });
+                return;
+            }
+            self.paint_selection(hdc);
+        }
+    }
+
+    unsafe fn paint_selection(&self, hdc: HDC) {
         let Some(pick) = self.selected() else { return };
         let r = self.anchor(pick);
         let (title, subtitle) = match pick {
@@ -2624,6 +2715,7 @@ mod tests {
                     id: WindowId::fake(n),
                     live: false,
                     anchor: None,
+                    closed: false,
                 }
             })
             .collect();
@@ -2705,6 +2797,7 @@ mod tests {
             rim_busy: 0.0,
             held: None,
             pins: PinMotion::new(),
+            vim: Session::new(vim_keys::Surface::Launcher, (0, 0)),
         };
         l.relayout();
         l.radius = Spring::new(l.radius_to);

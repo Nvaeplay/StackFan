@@ -115,6 +115,15 @@ thread_local! {
     static STATE: Cell<State> = const {
         Cell::new(State { spots: [IDLE; 2], right: 0, top: 0, bottom: 0, monitor_checked: None })
     };
+    /// The mouse reports positions rather than steps (a pen, a remote session).
+    static ABSOLUTE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the last device to move the mouse reports positions rather than
+/// steps (a pen, a touchscreen, a remote session). Programs' injected input,
+/// StackFan's own included, doesn't count. Hook thread only.
+pub fn absolute_mouse() -> bool {
+    ABSOLUTE.get()
 }
 
 /// Starts receiving raw mouse motion on this thread. Call from the hook thread
@@ -235,6 +244,9 @@ unsafe extern "system" fn raw_input_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         };
         if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
             let mouse = unsafe { raw.data.mouse };
+            if !raw.header.hDevice.is_null() && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+                ABSOLUTE.set(mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0);
+            }
             if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
                 on_raw_motion(mouse.lLastX, mouse.lLastY);
             }
