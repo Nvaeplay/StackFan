@@ -186,7 +186,16 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   *pause* with the pointer on the edge of another window. That window makes way
   at once and a blue highlight shows the slot yours will take; let go to dock
   it there. Keep moving instead, or press Esc, and everything goes back. Passing
-  over windows without pausing is an ordinary drag.
+  over windows without pausing is an ordinary drag. The window under the grab
+  point (the one behind yours, or the neighbour that fills a docked window's
+  place as it leaves) is no target at all, on any edge or its middle, until
+  you move off it and back on, so a pause right after grabbing never splits or
+  tabs with whatever happened to be underneath. From empty desktop, the first
+  window you reach counts at once. A window that fills the whole work area
+  can't be left, so for that one moving into the strip along the work area's
+  edge (24 px; the last pixel stays Windows Snap's) is the way in; any other
+  window has to be left and re-entered. A preview has to be on screen before
+  you let go to count.
   - **Sizes:** before anything is offered, both windows are asked their own
     minimum size (`WM_GETMINMAXINFO`), so the highlight never promises a slot
     a window can't take. If the two don't fit in the target's frame, the pair
@@ -205,7 +214,8 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
     tab off the strip to take that window out.
   - **Resize:** drag the gap between docked windows, or a docked window's own
     border; the neighbours follow live.
-  - **Float again:** drag a docked window away (more than 24 px) and drop it on
+  - **Float again:** drag a docked window away (past Windows' usual drag
+    threshold, a few px; a plain click leaves it docked) and drop it on
     nothing; it gets its own size back. Ctrl+Alt+F, or tray > Window tiling >
     Float all arranged windows, floats every arranged window on that monitor at
     the place it had before docking.
@@ -221,6 +231,22 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
     or wheel steps into a tab group, Esc steps out of a group, then closes; a
     right-click closes. Nothing is selected when it opens. `f`, `x` and `?`
     work as in the fan (see the keys below).
+  - **Refresh:** Ctrl+Alt+R, or tray > Window tiling > Refresh tiling, cancels
+    whatever tiling has pending: a split or tab preview (windows that made way
+    go back), a seam drag, the overview, and any drag state it lost track of.
+    Arrangements already made stay exactly as they are (layouts, sizes, tabs,
+    framing), nothing is docked later because of it, and the next drag starts
+    fresh. A window you're still dragging or resizing is left alone until
+    Windows lets go of it; then, once: back in its slot if it hardly moved
+    (as after a click) or was being resized, floating at its own size if you
+    dragged it away (refreshing before it left its place doesn't dock it
+    again). If Windows never reports the release, this happens half a second
+    after the move ends; grabbing another window, or the window closing,
+    settles or forgets it too. Ctrl+Alt+R is only taken while something is
+    arranged or pending, so apps get it otherwise, and AltGr+R (a character
+    on some layouts) is never taken. A drag whose end Windows never reports is
+    also dropped by itself after half a second. A press on a seam whose
+    release got lost ends with the next click, which reaches its app whole.
   - Shift while dragging leaves the drag to FancyZones. Only normal, resizable
     app windows take part (Explorer, Arke and the like); the desktop, taskbar,
     dialogs, tool windows and other virtual desktops are left alone. Nothing is
@@ -366,6 +392,10 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
   are, floating. A monitor or DPI change doesn't re-lay out an arrangement (drag
   a window or step in/out to refresh it). Apps that move their window with their
   own drag loop instead of Windows' (rare) can't be docked by dragging.
+  With "Show window contents while dragging" off, Windows drags an outline and
+  moves the window only on release; tiling follows the pointer, so previews and
+  docking work the same, but the window itself jumps on release (the log says
+  when a drag is an outline).
   Ctrl+Alt+Up/Down are rotate-screen keys on some older Intel graphics drivers;
   StackFan only takes them while an arranged window has the focus.
 

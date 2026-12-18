@@ -177,6 +177,7 @@ impl Fx {
         let grab = (f.width() / 2, 12);
         let pt = (f.left + grab.0, f.top + grab.1);
         tiling::sim_pointer(pt, self.now);
+        tiling::sim_move_loop(h);
         tiling::on_win_event(EVENT_SYSTEM_MOVESIZESTART, h);
         Drag { h, grab, pt }
     }
@@ -195,6 +196,27 @@ impl Fx {
         }
     }
 
+    /// Like `move_to`, but with outline dragging ("Show window contents
+    /// while dragging" off): only the pointer (and Windows' outline) moves;
+    /// the window stays where it was until the release.
+    fn outline_to(&mut self, d: &mut Drag, to: (i32, i32)) {
+        let steps = ((to.0 - d.pt.0).abs().max((to.1 - d.pt.1).abs()) / 40).max(1);
+        let from = d.pt;
+        for i in 1..=steps {
+            let p = (from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
+            d.pt = p;
+            self.tick(p, 16);
+        }
+    }
+
+    /// The release of an outline drag: Windows moves the window to where the
+    /// outline was, then ends the loop.
+    fn outline_release(&mut self, d: Drag, start: Rect) {
+        let to = start.offset(d.pt.0 - d.grab.0 - start.left, d.pt.1 - d.grab.1 - start.top);
+        crate::stack::put(d.h as HWND, crate::stack::Place { frame: to, maximized: false });
+        self.release(d);
+    }
+
     fn rest(&mut self, d: &Drag, ms: u32) {
         for _ in 0..ms.div_ceil(16) {
             self.tick(d.pt, 16);
@@ -208,6 +230,7 @@ impl Fx {
 
     fn release(&mut self, d: Drag) {
         tiling::sim_pointer(d.pt, self.now);
+        tiling::sim_move_loop(0);
         tiling::on_win_event(EVENT_SYSTEM_MOVESIZEEND, d.h);
     }
 
@@ -215,6 +238,7 @@ impl Fx {
     fn escape(&mut self, d: Drag, start: Rect) {
         tiling::note_escape();
         crate::stack::put(d.h as HWND, crate::stack::Place { frame: start, maximized: false });
+        tiling::sim_move_loop(0);
         tiling::on_win_event(EVENT_SYSTEM_MOVESIZEEND, d.h);
     }
 
@@ -496,6 +520,25 @@ fn dwell_on(fx: &mut Fx, h: isize, target: isize, side: char) -> Drag {
     d
 }
 
+/// Like `dwell_on` for a window that starts over `target`: off it first
+/// (past its bottom-right corner), then back onto it on purpose.
+fn dwell_from_outside(fx: &mut Fx, h: isize, target: isize, side: char) -> Drag {
+    let t = frame(target);
+    let (cx, cy) = centre(t);
+    let pt = match side {
+        'L' => (t.left + t.width() / 10, cy),
+        'R' => (t.right - t.width() / 10, cy),
+        'T' => (cx, t.top + t.height() / 10 + 26),
+        'B' => (cx, t.bottom - t.height() / 10),
+        _ => (cx, cy),
+    };
+    let mut d = fx.grab(h);
+    fx.move_to(&mut d, (t.right + 40, t.bottom + 40));
+    fx.move_to(&mut d, pt);
+    fx.rest(&d, if side == 'C' { CENTER_DWELL_MS + 50 } else { EDGE_DWELL_MS + 50 });
+    d
+}
+
 /// Pulls a docked window well clear of everything and drops it there.
 fn pull_away(fx: &mut Fx, h: isize) {
     let mut d = fx.grab(h);
@@ -620,7 +663,12 @@ fn when_neither_side_fits_it_says_so_in_red_and_offers_tabs() {
         fx.set_min(a, mw, mh);
         fx.set_min(b, mw, mh);
         let (a_before, b_before) = (frame(a), frame(b));
-        let d = dwell_on(fx, b, a, 'R');
+        // B starts over A: off A first, then back onto its edge on purpose.
+        let t = frame(a);
+        let mut d = fx.grab(b);
+        fx.move_to(&mut d, (t.right + 40, t.bottom + 40));
+        fx.move_to(&mut d, (t.right - t.width() / 10, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS + 50);
         assert_eq!(overlay::mark(), Some(overlay::Mark::Refused), "red, not a false blue slot");
         assert_eq!(frame(a), a_before, "nothing made way");
         assert_eq!(tiling::last_feedback_here(), Some("Too small side by side: pause in the middle for tabs"));
@@ -630,13 +678,13 @@ fn when_neither_side_fits_it_says_so_in_red_and_offers_tabs() {
         assert_eq!(frame(a), a_before);
         // Esc on a refused target is quiet.
         crate::stack::put(b as HWND, crate::stack::Place { frame: b_before, maximized: false });
-        let d = dwell_on(fx, b, a, 'B');
+        let d = dwell_from_outside(fx, b, a, 'B');
         assert_eq!(tiling::last_feedback_here(), Some("Too small one above the other: pause in the middle for tabs"));
         fx.escape(d, b_before);
         assert!(tiling::last_feedback_here().is_none());
         assert!(overlay::highlight_rect().is_none());
         // Tabs do fit.
-        let d = dwell_on(fx, b, a, 'C');
+        let d = dwell_from_outside(fx, b, a, 'C');
         assert_eq!(overlay::mark(), Some(overlay::Mark::Slot));
         fx.release(d);
         assert_eq!(frame(a), frame(b));
@@ -676,6 +724,7 @@ fn dragging_a_docked_border_moves_the_seam_live() {
             Rect::from(w)
         };
         tiling::sim_pointer((wr.right - 2, centre(fa).1), fx.now);
+        tiling::sim_move_loop(a);
         tiling::on_win_event(EVENT_SYSTEM_MOVESIZESTART, a);
         unsafe {
             SetWindowPos(a as HWND, null_mut(), wr.left, wr.top, wr.width() + 80, wr.height(), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -685,6 +734,7 @@ fn dragging_a_docked_border_moves_the_seam_live() {
         assert_eq!(la.right, fa.right + 80);
         assert_side_by_side(la, lb, gap());
         assert_eq!(lb.right, fb.right);
+        tiling::sim_move_loop(0);
         tiling::on_win_event(EVENT_SYSTEM_MOVESIZEEND, a);
         assert_side_by_side(frame(a), frame(b), gap());
         assert_eq!(frame(b).right, fb.right);
@@ -738,11 +788,18 @@ fn outer_edge_of_a_full_screen_arrangement_docks_along_all_of_it() {
         let a = fx.window("A", r(0, 0, w, h));
         let b = fx.window("B", r(100, 100, 500, 300));
         let c = fx.window("C", r(200, 200, 500, 300));
-        fx.dock(b, a, 'R');
+        // B starts over A, which fills the screen: the edge band is the way in.
+        let t = frame(a);
+        let mut d = fx.grab(b);
+        fx.move_to(&mut d, (t.right - 12, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS + 50);
+        fx.release(d);
         let fa = frame(a);
         assert_eq!(frame(b).right, fx.work.right);
         // Near the left edge of the screen, but not on it (that's Windows Snap's).
+        // C starts over A, which doesn't fill the screen: by way of B first.
         let mut d = fx.grab(c);
+        fx.move_to(&mut d, centre(frame(b)));
         fx.move_to(&mut d, (fa.left + 10, centre(fa).1));
         fx.rest(&d, EDGE_DWELL_MS + 40);
         fx.release(d);
@@ -792,7 +849,8 @@ fn a_maximized_window_that_made_way_comes_back_maximized() {
         unsafe { ShowWindow(a as HWND, SW_MAXIMIZE) };
         let t = frame(a);
         let mut d = fx.grab(b);
-        fx.move_to(&mut d, (t.right - 80, centre(t).1));
+        // A fills the screen and can't be left: the edge band is the way in.
+        fx.move_to(&mut d, (t.right - 12, centre(t).1));
         fx.rest(&d, EDGE_DWELL_MS + 40);
         assert!(unsafe { IsZoomed(a as HWND) } == 0, "A made way");
         assert!(overlay::highlight_rect().is_some());
@@ -1076,5 +1134,523 @@ fn a_dock_that_doesnt_happen_while_stepped_in_leaves_the_framing_alone() {
         fx.command(Cmd::StepOut, centre(frame(b)));
         assert_eq!((frame(a), frame(b), frame(c)), outside);
         assert!(tiling::framed_here(b).is_none());
+    });
+}
+
+// ---------------------------------------------------------------- regrabs, stale drags and refresh
+
+/// The window behind the grab point is no target anywhere (middle, any
+/// edge) until the pointer leaves it and comes back; then it is.
+#[test]
+fn the_window_behind_the_grab_point_is_never_a_target_by_accident() {
+    on_hidden_desktop("behind", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        // B lies over A's middle, so its title bar is over A too.
+        let b = fx.window("B", r(400, 300, 500, 300));
+        let a_before = frame(a);
+        let t = frame(a);
+        let mut d = fx.grab(b);
+        let start = d.pt;
+        // Middle, right edge, bottom edge, left edge: all still A.
+        for to in [(start.0 + 10, start.1 + 8), centre(t), (t.right - 40, centre(t).1), (centre(t).0, t.bottom - 40), (t.left + 40, centre(t).1)] {
+            fx.move_to(&mut d, to);
+            fx.rest(&d, CENTER_DWELL_MS + 100);
+            assert!(overlay::highlight_rect().is_none(), "nothing on A armed at {to:?}");
+            assert_eq!(frame(a), a_before);
+        }
+        // Off A onto the desktop, and back onto its right edge: deliberate.
+        fx.move_to(&mut d, (t.left + 40, t.bottom + 80));
+        fx.move_to(&mut d, (t.right - 40, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS + 40);
+        assert!(overlay::highlight_rect().is_some(), "a deliberate edge still docks");
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots().len(), 1);
+    });
+}
+
+/// Shift (FancyZones) at the start doesn't hide what was underneath: the
+/// window behind still needs a fresh entry once Shift is let go. From empty
+/// desktop the first window reached counts as soon as Shift is up.
+#[test]
+fn shift_at_the_start_neither_frees_nor_blocks_the_first_target() {
+    on_hidden_desktop("shift-start", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(400, 300, 500, 300));
+        let t = frame(a);
+        tiling::sim_shift(true);
+        let mut d = fx.grab(b);
+        fx.move_to(&mut d, (t.right - 40, centre(t).1));
+        tiling::sim_shift(false);
+        fx.rest(&d, EDGE_DWELL_MS * 3);
+        assert!(overlay::highlight_rect().is_none(), "A was underneath at the start");
+        fx.release(d);
+        assert!(tiling::arrangement_slots().is_empty());
+
+        // From empty desktop, with Shift up only on arrival.
+        let c = fx.window("C", r(300, 760, 400, 260));
+        tiling::sim_shift(true);
+        let mut d = fx.grab(c);
+        fx.move_to(&mut d, (t.left + 40, centre(t).1));
+        tiling::sim_shift(false);
+        fx.rest(&d, EDGE_DWELL_MS + 40);
+        assert!(overlay::highlight_rect().is_some(), "no extra entry needed from empty desktop");
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots().len(), 1);
+    });
+}
+
+/// Pulling a docked window out: the neighbour that fills its old slot is
+/// under the pointer at once, and none of it (outer band, edges, middle)
+/// becomes a target until the pointer leaves it.
+#[test]
+fn pulling_out_never_docks_onto_the_neighbour_that_fills_the_slot() {
+    on_hidden_desktop("refill", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        let mut d = fx.grab(b);
+        let start = d.pt;
+        // Just past Windows' drag threshold: out at once, no 24 px pull.
+        fx.move_to(&mut d, (start.0 - 6, start.1 + 6));
+        assert_eq!(tiling::arrangement_slots()[0].len(), 1, "B left at the drag threshold");
+        let fa = frame(a);
+        for to in [(start.0 - 6, start.1 + 6), centre(fa), (fa.left + 30, centre(fa).1), (centre(fa).0, fa.bottom - 30)] {
+            fx.move_to(&mut d, to);
+            fx.rest(&d, CENTER_DWELL_MS + 100);
+            assert!(overlay::highlight_rect().is_none(), "nothing armed on A at {to:?}");
+        }
+        let fb = frame(b);
+        fx.release(d);
+        assert!(tiling::arrangement_slots().is_empty(), "B floats; A alone is no arrangement");
+        assert_ne!(frame(b), fb, "B got its own size back");
+    });
+}
+
+/// A plain click on a docked window's title bar (no movement) leaves it docked.
+#[test]
+fn a_click_on_a_docked_title_bar_leaves_it_docked() {
+    on_hidden_desktop("click", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        let slots = tiling::arrangement_slots();
+        let d = fx.grab(b);
+        fx.rest(&d, 200);
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots(), slots);
+    });
+}
+
+/// With outline dragging the window doesn't move until release; tiling goes
+/// by the pointer, so previews, docking and floating out work the same.
+#[test]
+fn outline_dragging_docks_and_floats_out_by_the_pointer() {
+    on_hidden_desktop("outline", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let own_b = frame(b);
+        let a_before = frame(a);
+        let mut d = fx.grab(b);
+        let t = frame(a);
+        fx.outline_to(&mut d, (t.right - 60, centre(t).1));
+        assert_eq!(frame(b), own_b, "the window itself stays put");
+        fx.rest(&d, EDGE_DWELL_MS + 40);
+        let hl = overlay::highlight_rect().expect("preview from the pointer alone");
+        assert!(frame(a).right < a_before.right - 300, "A made way");
+        fx.outline_release(d, own_b);
+        assert_eq!(frame(b), hl, "B lands in the slot that was shown");
+        assert_eq!(tiling::arrangement_slots().len(), 1);
+
+        // Out again by outline: B floats at its own size where it's dropped.
+        let fb = frame(b);
+        let mut d = fx.grab(b);
+        let to = (fx.work.left + 300, fx.work.bottom - 200);
+        fx.outline_to(&mut d, to);
+        assert_eq!(frame(b), fb, "still in its slot until release");
+        fx.outline_release(d, fb);
+        let f = frame(b);
+        assert_eq!((f.width(), f.height()), (own_b.width(), own_b.height()));
+        assert!(tiling::arrangement_slots().is_empty());
+    });
+}
+
+/// An end that arrives before the pause was over (between ticks) never
+/// commits a preview that was never on screen.
+#[test]
+fn a_late_end_never_commits_an_unseen_preview() {
+    on_hidden_desktop("late-end", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let a_before = frame(a);
+        let mut d = fx.grab(b);
+        let t = frame(a);
+        fx.move_to(&mut d, (t.right - 60, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS - 40);
+        assert!(overlay::highlight_rect().is_none());
+        // The end comes 200 ms later with no tick in between.
+        fx.now += 200;
+        fx.release(d);
+        assert!(tiling::arrangement_slots().is_empty());
+        assert_eq!(frame(a), a_before);
+        assert!(overlay::highlight_rect().is_none());
+    });
+}
+
+/// A new drag wins over one whose end never came: the stale one is dropped
+/// without committing, and its end arriving later changes nothing.
+#[test]
+fn a_new_drag_wins_over_a_stale_one() {
+    on_hidden_desktop("regrab", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 400, 260));
+        let c = fx.window("C", r(800, 760, 400, 260));
+        let a_before = frame(a);
+        let t = frame(a);
+        let d = dwell_on(fx, b, a, 'R');
+        assert_ne!(frame(a), a_before, "A made way for B");
+        // B's end is lost. The user grabs C.
+        let mut dc = fx.grab(c);
+        assert_eq!(frame(a), a_before, "the stale preview is put back");
+        assert!(overlay::highlight_rect().is_none());
+        fx.move_to(&mut dc, (t.left + 60, centre(t).1));
+        fx.rest(&dc, EDGE_DWELL_MS + 40);
+        assert!(overlay::highlight_rect().is_some());
+        fx.release(dc);
+        let slots = tiling::arrangement_slots();
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].iter().all(|(w, _)| *w != b), "B was never docked");
+        // B's end, very late.
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots(), slots);
+    });
+}
+
+/// Windows says the move loop is over but no end event comes: after a
+/// while the drag is dropped, put back, and nothing commits later.
+#[test]
+fn a_drag_whose_end_never_comes_is_dropped() {
+    on_hidden_desktop("stale", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let a_before = frame(a);
+        let d = dwell_on(fx, b, a, 'R');
+        assert_ne!(frame(a), a_before);
+        tiling::sim_move_loop(0);
+        // Shortly after, a late end would still win; the drag is still followed.
+        fx.rest(&d, 100);
+        assert!(tiling::is_dragging_here());
+        fx.rest(&d, crate::tiling_drag::STALE_DRAG_MS);
+        assert!(!tiling::is_dragging_here());
+        assert_eq!(frame(a), a_before);
+        assert!(overlay::highlight_rect().is_none());
+        fx.release(d);
+        assert!(tiling::arrangement_slots().is_empty());
+    });
+}
+
+/// Ctrl+Alt+R during a preview: what made way goes back, the committed
+/// arrangement is untouched, the release commits nothing, and the next drag
+/// docks as usual.
+#[test]
+fn refresh_cancels_a_pending_preview_and_keeps_the_arrangement() {
+    on_hidden_desktop("refresh", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        let committed = (frame(a), frame(b));
+        let slots = tiling::arrangement_slots();
+        let c_before = frame(c);
+        let d = dwell_on(fx, c, b, 'B');
+        assert_ne!(frame(b), committed.1, "B made way");
+        let c_moving = frame(c);
+        fx.command(Cmd::Refresh, d.pt);
+        assert_eq!((frame(a), frame(b)), committed, "back to the committed slots");
+        assert_eq!(tiling::arrangement_slots(), slots);
+        assert_eq!(frame(c), c_moving, "the dragged window isn't touched");
+        assert!(overlay::highlight_rect().is_none());
+        assert!(!tiling::is_dragging_here());
+        assert_eq!(tiling::last_feedback_here(), Some("Tiling refreshed: pending drop cancelled"));
+        // Ticks and the end for the cancelled drag do nothing.
+        fx.rest(&d, EDGE_DWELL_MS * 2);
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots(), slots);
+        assert_eq!((frame(a), frame(b)), committed);
+
+        // The next drag is free.
+        crate::stack::put(c as HWND, crate::stack::Place { frame: c_before, maximized: false });
+        fx.dock(c, b, 'B');
+        assert_eq!(tiling::arrangement_slots()[0].len(), 3);
+    });
+}
+
+/// Ctrl+Alt+R with nothing pending changes nothing: not where windows are,
+/// not the arrangement, not what is framed.
+#[test]
+fn refresh_while_idle_changes_nothing() {
+    on_hidden_desktop("refresh-idle", |fx| {
+        fx.command(Cmd::Refresh, (10, 10));
+        assert_eq!(tiling::last_feedback_here(), Some("Tiling refreshed: nothing was pending"));
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        fx.command(Cmd::StepIn, centre(frame(b)));
+        let framed = tiling::framed_here(b);
+        assert!(framed.is_some());
+        let before = (frame(a), frame(b), frame(c), tiling::arrangement_slots());
+        fx.command(Cmd::Refresh, centre(frame(b)));
+        assert_eq!((frame(a), frame(b), frame(c), tiling::arrangement_slots()), before);
+        assert_eq!(tiling::framed_here(b), framed);
+        fx.command(Cmd::StepOut, centre(frame(b)));
+        assert!(tiling::framed_here(b).is_none());
+    });
+}
+
+/// Ctrl+Alt+R during a seam drag puts the seam back where it was committed;
+/// the rest of the press does nothing.
+#[test]
+fn refresh_during_a_seam_drag_puts_the_seam_back() {
+    on_hidden_desktop("refresh-seam", |fx| {
+        let a = fx.window("A", r(100, 100, 1000, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        fx.dock(b, a, 'R');
+        let committed = (frame(a), frame(b));
+        let seam_x = frame(a).right + gap() / 2;
+        let y = centre(frame(a)).1;
+        fx.command(Cmd::SeamDown, (seam_x, y));
+        fx.command(Cmd::SeamMove, (seam_x - 120, y));
+        assert_ne!(frame(a), committed.0);
+        fx.command(Cmd::Refresh, (seam_x - 120, y));
+        assert_eq!((frame(a), frame(b)), committed);
+        fx.command(Cmd::SeamMove, (seam_x - 200, y));
+        fx.command(Cmd::SeamUp, (seam_x - 200, y));
+        assert_eq!((frame(a), frame(b)), committed);
+    });
+}
+
+/// Ctrl+Alt+R while a docked window is grabbed never moves it, nothing pulls
+/// it back while the drag goes on (even a relayout of its arrangement), and
+/// once Windows lets go it floats at its own size: dragged away, it isn't
+/// docked again just because the refresh came before the pull-out.
+#[test]
+fn refresh_never_moves_the_window_being_dragged() {
+    on_hidden_desktop("refresh-drag", |fx| {
+        let a = fx.window("A", r(100, 100, 1000, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let c = fx.window("C", r(900, 760, 500, 300));
+        let own_c = frame(c);
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        // Grabbed but not yet past the threshold: still docked.
+        let mut d = fx.grab(c);
+        fx.command(Cmd::Refresh, d.pt);
+        assert!(!tiling::is_dragging_here());
+        // The drag goes on, untracked; a seam drag lays out the arrangement.
+        fx.move_to(&mut d, (fx.work.left + 200, fx.work.bottom - 120));
+        let fc = frame(c);
+        let seam_x = frame(a).right + gap() / 2;
+        let y = centre(frame(a)).1;
+        fx.command(Cmd::SeamDown, (seam_x, y));
+        fx.command(Cmd::SeamMove, (seam_x - 60, y));
+        fx.command(Cmd::SeamUp, (seam_x - 60, y));
+        assert_eq!(frame(c), fc, "C stays under the pointer");
+        fx.rest(&d, 1000);
+        assert_eq!(frame(c), fc, "still untouched while Windows moves it");
+        fx.release(d);
+        let f = frame(c);
+        assert_eq!((f.width(), f.height()), (own_c.width(), own_c.height()), "C floats at its own size");
+        let slots = tiling::arrangement_slots();
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].iter().all(|(w, _)| *w != c), "C wasn't docked again");
+    });
+}
+
+/// Ctrl+Alt+R with a docked window grabbed but hardly moved: on release it
+/// goes back to its committed slot, as a click would.
+#[test]
+fn refresh_then_a_click_release_keeps_the_window_docked() {
+    on_hidden_desktop("refresh-click", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        fx.dock(b, a, 'R');
+        let committed = (frame(a), frame(b));
+        let slots = tiling::arrangement_slots();
+        let d = fx.grab(b);
+        fx.command(Cmd::Refresh, d.pt);
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots(), slots);
+        assert_eq!((frame(a), frame(b)), committed);
+    });
+}
+
+/// Ctrl+Alt+R during a border resize: the neighbour goes back at once, the
+/// window being resized is left alone until Windows lets go, then it takes
+/// its committed slot again. Nothing jumps later.
+#[test]
+fn refresh_during_a_border_resize_settles_on_release() {
+    on_hidden_desktop("refresh-resize", |fx| {
+        let a = fx.window("A", r(100, 100, 1000, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        fx.dock(b, a, 'R');
+        let committed = (frame(a), frame(b));
+        let wr = win::window_rect(a as HWND).unwrap();
+        tiling::sim_pointer((wr.right - 2, centre(committed.0).1), fx.now);
+        tiling::sim_move_loop(a);
+        tiling::on_win_event(EVENT_SYSTEM_MOVESIZESTART, a);
+        unsafe { SetWindowPos(a as HWND, null_mut(), wr.left, wr.top, wr.width() + 80, wr.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
+        fx.tick((wr.right + 78, centre(committed.0).1), 16);
+        assert_ne!(frame(b), committed.1, "B followed live");
+        let grown = frame(a);
+        fx.command(Cmd::Refresh, (wr.right + 78, centre(committed.0).1));
+        assert_eq!(frame(b), committed.1, "B back at once");
+        assert_eq!(frame(a), grown, "A is still being resized: untouched");
+        tiling::sim_move_loop(0);
+        tiling::on_win_event(EVENT_SYSTEM_MOVESIZEEND, a);
+        assert_eq!((frame(a), frame(b)), committed, "A takes its committed slot on release");
+    });
+}
+
+/// Ctrl+Alt+R after a docked window was pulled out: it stays out, and on
+/// release floats at its own size like any pulled-out window.
+#[test]
+fn refresh_after_pulling_out_floats_it_on_release() {
+    on_hidden_desktop("refresh-pulled", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 450, 280));
+        let own_c = frame(c);
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        let mut d = fx.grab(c);
+        fx.move_to(&mut d, (fx.work.left + 300, fx.work.bottom - 100));
+        assert_eq!(tiling::arrangement_slots()[0].len(), 2, "pulled out");
+        fx.command(Cmd::Refresh, d.pt);
+        let fc = frame(c);
+        fx.move_to(&mut d, (fx.work.left + 360, fx.work.bottom - 140));
+        assert_ne!(frame(c), fc, "the drag goes on freely");
+        fx.release(d);
+        let f = frame(c);
+        assert_eq!((f.width(), f.height()), (own_c.width(), own_c.height()));
+        assert_eq!(tiling::arrangement_slots()[0].len(), 2);
+    });
+}
+
+/// Refresh, then Windows lets go without an end event: the window is still
+/// settled after a while, keeping where it was put.
+#[test]
+fn refresh_then_a_missing_end_still_settles() {
+    on_hidden_desktop("refresh-noend", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 450, 280));
+        let own_c = frame(c);
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        let mut d = fx.grab(c);
+        fx.command(Cmd::Refresh, d.pt);
+        fx.move_to(&mut d, (fx.work.left + 300, fx.work.top + 100));
+        let fc = frame(c);
+        tiling::sim_move_loop(0);
+        fx.rest(&d, 100);
+        assert_eq!(frame(c), fc, "a late end could still come");
+        fx.rest(&d, crate::tiling_drag::STALE_DRAG_MS + 200);
+        let f = frame(c);
+        assert_eq!((f.left, f.top), (fc.left, fc.top), "it keeps its place");
+        assert_eq!((f.width(), f.height()), (own_c.width(), own_c.height()), "at its own size");
+        assert!(tiling::arrangement_slots()[0].iter().all(|(w, _)| *w != c));
+        // The end, much later, changes nothing.
+        fx.release(d);
+        assert_eq!(frame(c), f);
+    });
+}
+
+/// Refresh, the end is lost, and another window is grabbed: the first one is
+/// settled at once (only one move loop runs at a time); the new drag works.
+#[test]
+fn a_new_drag_settles_a_window_left_after_refresh() {
+    on_hidden_desktop("refresh-regrab", |fx| {
+        let a = fx.window("A", r(60, 60, 1200, 700));
+        let b = fx.window("B", r(200, 780, 400, 260));
+        let c = fx.window("C", r(700, 780, 450, 280));
+        let own_c = frame(c);
+        fx.dock(b, a, 'R');
+        fx.dock(c, b, 'B');
+        let mut d = fx.grab(c);
+        fx.command(Cmd::Refresh, d.pt);
+        fx.move_to(&mut d, (fx.work.left + 300, fx.work.bottom - 100));
+        // C's end is lost; the user drags B out.
+        let mut db = fx.grab(b);
+        let f = frame(c);
+        assert_eq!((f.width(), f.height()), (own_c.width(), own_c.height()), "C settled as the new drag began");
+        fx.move_to(&mut db, (fx.work.right - 300, fx.work.bottom - 100));
+        assert!(tiling::is_dragging_here());
+        fx.release(db);
+        assert!(tiling::arrangement_slots().is_empty());
+        fx.release(d);
+    });
+}
+
+/// A window closed while being dragged, or while left to the user after a
+/// refresh: what made way goes back, its arrangement closes up, and no timer
+/// keeps acting for it.
+#[test]
+fn closing_a_dragged_window_stops_everything_for_it() {
+    on_hidden_desktop("close-drag", |fx| {
+        let a = fx.window("A", r(100, 100, 900, 600));
+        let b = fx.window("B", r(300, 760, 500, 300));
+        let a_before = frame(a);
+        let d = dwell_on(fx, b, a, 'R');
+        assert_ne!(frame(a), a_before);
+        unsafe { DestroyWindow(b as HWND) };
+        tiling::on_win_event(EVENT_OBJECT_DESTROY, b);
+        assert!(!tiling::is_dragging_here());
+        assert_eq!(frame(a), a_before, "A back");
+        assert!(overlay::highlight_rect().is_none());
+        fx.rest(&d, 1000);
+        assert_eq!(frame(a), a_before);
+
+        // Left to the user after a refresh, then closed.
+        let c = fx.window("C", r(300, 760, 500, 300));
+        let e = fx.window("E", r(900, 760, 500, 300));
+        fx.dock(c, a, 'R');
+        fx.dock(e, c, 'B');
+        let mut d = fx.grab(e);
+        fx.command(Cmd::Refresh, d.pt);
+        fx.move_to(&mut d, (fx.work.left + 300, fx.work.bottom - 100));
+        unsafe { DestroyWindow(e as HWND) };
+        tiling::on_win_event(EVENT_OBJECT_DESTROY, e);
+        let slots = tiling::arrangement_slots();
+        assert_eq!(slots[0].len(), 2, "the others closed the gap");
+        tiling::sim_move_loop(0);
+        fx.rest(&d, crate::tiling_drag::STALE_DRAG_MS + 200);
+        assert_eq!(tiling::arrangement_slots(), slots);
+    });
+}
+
+/// The edge band along the screen is a way in only for a window that fills
+/// the whole work area. A window beside which there is room (here the left
+/// half, against three screen edges) has to be left and re-entered.
+#[test]
+fn the_edge_band_only_opens_a_window_that_fills_the_screen() {
+    on_hidden_desktop("edge-band", |fx| {
+        let (w, h) = (fx.work.width(), fx.work.height());
+        let a = fx.window("A", r(0, 0, w / 2, h));
+        let b = fx.window("B", r(100, 200, 500, 300));
+        let a_before = frame(a);
+        let t = frame(a);
+        let mut d = fx.grab(b);
+        fx.move_to(&mut d, (t.left + 10, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS * 3);
+        assert!(overlay::highlight_rect().is_none(), "A can be left: its edge band is no way in");
+        assert_eq!(frame(a), a_before);
+        // Off A (the empty right half) and back to its edge band: deliberate.
+        fx.move_to(&mut d, (t.right + 200, centre(t).1));
+        fx.move_to(&mut d, (t.left + 10, centre(t).1));
+        fx.rest(&d, EDGE_DWELL_MS + 40);
+        assert!(overlay::highlight_rect().is_some());
+        fx.release(d);
+        assert_eq!(tiling::arrangement_slots().len(), 1);
     });
 }

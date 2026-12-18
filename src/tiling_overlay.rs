@@ -138,6 +138,17 @@ fn show_mark(r: Rect, kind: Mark) {
     }
 }
 
+/// Forgets a press on a tab strip (refresh). The capture is released only
+/// when one of our strips holds it; anyone else's is left alone.
+pub fn cancel_press() {
+    let Some(p) = PRESS.take() else { return };
+    let held = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
+    if !held.is_null() && held == p.strip {
+        unsafe { ReleaseCapture() };
+    }
+    ACTIONS.with_borrow_mut(|a| a.clear());
+}
+
 pub fn hide_highlight() {
     hide_area();
     let h = HIGHLIGHT.get();

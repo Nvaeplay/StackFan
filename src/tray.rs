@@ -29,6 +29,7 @@ const ID_TILING: usize = 8;
 const ID_TILING_LIVE: usize = 9;
 const ID_FLOAT_ALL: usize = 10;
 const ID_TILING_HOW: usize = 11;
+const ID_TILING_REFRESH: usize = 12;
 /// "Launcher": one item per entry of ZOOM_PRESETS from ID_ZOOM, one per
 /// contour from ID_CONTOUR.
 const ID_ZOOM: usize = 20;
@@ -143,6 +144,7 @@ fn show_menu(hwnd: HWND) {
             }
             ID_FLOAT_ALL if crate::tiling::BUILT => crate::tiling::float_everything(),
             ID_TILING_HOW if crate::tiling::BUILT => crate::tiling::show_how_to(hwnd),
+            ID_TILING_REFRESH if crate::tiling::BUILT => crate::tiling::refresh_now(),
             id if (ID_ZOOM..ID_ZOOM + ZOOM_PRESETS.len()).contains(&id) => {
                 settings::set(settings::Settings { zoom: ZOOM_PRESETS[id - ID_ZOOM].1, ..settings::get() });
             }
@@ -162,7 +164,8 @@ fn show_menu(hwnd: HWND) {
 }
 
 /// The "Window tiling" submenu: on/off, whether windows make way before the
-/// release, every arranged window floating again, and how it works.
+/// release, cancelling whatever is pending, every arranged window floating
+/// again, and how it works.
 unsafe fn tiling_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
     let s = settings::get();
     let check = |on: bool| if on { MF_CHECKED } else { 0 };
@@ -171,6 +174,7 @@ unsafe fn tiling_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
         AppendMenuW(menu, MF_STRING | check(s.tiling), ID_TILING, wide("Dock windows by dragging (pause on an edge)").as_ptr());
         AppendMenuW(menu, MF_STRING | check(s.tiling_live), ID_TILING_LIVE, wide("Windows make way before you let go").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_TILING_REFRESH, wide("Refresh tiling (cancel a pending drop)	Ctrl+Alt+R").as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FLOAT_ALL, wide("Float all arranged windows	Ctrl+Alt+F").as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TILING_HOW, wide("How tiling works…").as_ptr());
         menu
