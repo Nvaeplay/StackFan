@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WHEEL_DELTA, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
-use crate::chord::{self, Button, Chord, Kind, Verdict};
+use crate::chord::{self, Button, Gate, Hook, Kind};
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
@@ -142,17 +142,18 @@ thread_local! {
     static ALT_MASKED: Cell<bool> = const { Cell::new(false) };
     /// Wheel movement toward the next tiling step (high-resolution wheels send less than a notch).
     static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
-    /// A press on a seam between docked windows, over the desktop.
+    /// A press on a seam between docked windows, over the desktop, and
+    /// where the pointer last was during it.
     static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
+    static SEAM_LAST: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// Left Ctrl is really held (not the one AltGr sends along).
+    static REAL_LCTRL: Cell<bool> = const { Cell::new(false) };
     /// Which keys are the open surface's, and which StackFan owns until
     /// they're released (see key_gate).
     static ROUTER: RefCell<Router> = const { RefCell::new(Router::new()) };
-    /// Left and right pressed together, then a swipe (see chord.rs).
-    static CHORD: RefCell<Chord> = RefCell::new(Chord::new());
-    /// Held events waiting to be sent again, and any that arrive behind them.
-    static REPLAY: RefCell<Vec<chord::Event>> = const { RefCell::new(Vec::new()) };
-    /// When the replay thread was handed the last batch (clock_ms), until it's sent.
-    static IN_FLIGHT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Left and right pressed together, then a swipe, and the held events on
+    /// their way back out (see chord.rs).
+    static GATE: RefCell<Gate> = RefCell::new(Gate::new());
     static CLOCK: std::time::Instant = std::time::Instant::now();
     /// The high-resolution timer for held presses (null if Windows has none).
     static HOLD_TIMER: Cell<HANDLE> = const { Cell::new(null_mut()) };
@@ -201,7 +202,7 @@ pub fn start(control: HWND) {
                         return;
                     }
                     if msg.hwnd.is_null() && msg.message == WM_CHORD_SENT {
-                        IN_FLIGHT.set(None);
+                        GATE.with_borrow_mut(|g| g.sent());
                         flush_replay();
                         continue;
                     }
@@ -493,9 +494,9 @@ fn check_drawing(now: u32) {
 /// clicked drawings in the recorder.
 unsafe extern "system" fn stroke_tick(_: HWND, _: u32, _: usize, now: u32) {
     // A backstop, should the replay thread's answer get lost.
-    if IN_FLIGHT.get().is_some_and(|t| clock_ms().wrapping_sub(t) > IN_FLIGHT_LIMIT_MS) {
+    if GATE.with_borrow(|g| g.in_flight_since()).is_some_and(|t| clock_ms().wrapping_sub(t) > IN_FLIGHT_LIMIT_MS) {
         log!("desktop swipe: a replay went unanswered");
-        IN_FLIGHT.set(None);
+        GATE.with_borrow_mut(|g| g.sent());
     }
     flush_replay();
     check_drawing(now);
@@ -681,6 +682,10 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
             ALT_MASKED.set(false);
         }
+        // AltGr sends a left Ctrl along with scan code 0x21D; that one isn't pressed.
+        if vk as u16 == VK_LCONTROL && info.scanCode != 0x21D {
+            REAL_LCTRL.set(down);
+        }
         // The Gesture Studio waiting for a key combination gets the next one.
         if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
@@ -720,9 +725,6 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 /// when the event was taken. Events from other programs (and StackFan's own
 /// replays) pass straight on, so automation and remote input are never held.
 fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
-    if info.dwExtraInfo == REPLAYED || (info.flags & LLMHF_INJECTED != 0 && !simulated(info)) {
-        return None;
-    }
     let kind = match msg {
         WM_LBUTTONDOWN => Kind::Down(Button::Left),
         WM_RBUTTONDOWN => Kind::Down(Button::Right),
@@ -734,44 +736,30 @@ fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
     let absolute = kind == Kind::Move && corner::absolute_mouse();
     let (x, y, data, stamp) = (info.pt.x, info.pt.y, info.mouseData, info.time);
     let event = chord::Event { kind, x, y, t: clock_ms(), stamp, data, absolute };
-    // Events behind a replay that hasn't gone out yet go after it, so they keep their place.
-    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| !r.is_empty()) {
-        REPLAY.with_borrow_mut(|r| r.push(event));
-        flush_replay();
-        return Some(1);
-    }
-    let verdict = CHORD.with_borrow_mut(|c| {
-        // Ordinary movement costs nothing here.
-        if c.idle() && !matches!(kind, Kind::Down(_)) {
-            return Verdict::Pass;
-        }
-        let (may_start, scale) = match kind {
-            Kind::Down(b) => (chord_may_start(b), dpi_scale(info.pt.x, info.pt.y)),
+    // StackFan's own replays and other programs' input pass, but the gate
+    // still sees where they leave the cursor.
+    let replayed = info.dwExtraInfo == REPLAYED || (info.flags & LLMHF_INJECTED != 0 && !simulated(info));
+    let out = GATE.with_borrow_mut(|g| {
+        g.on_event(event, replayed, || match kind {
+            Kind::Down(b) => (chord_may_start(b), dpi_scale(x, y)),
             _ => (false, 1.0),
-        };
-        let started = c.idle();
-        let v = c.on_event(event, may_start, scale);
-        if started && let Some(due) = c.deadline() {
-            // A press is held: hand it back if the other button doesn't follow.
-            arm_hold_timer(due.wrapping_sub(event.t));
-        }
-        if v == Verdict::Take && matches!(kind, Kind::Down(_)) && c.in_chord() {
-            // Like any click, a chord starts the loop counts over.
-            reset_detectors();
-            STROKES.with_borrow_mut(|s| s.reset());
-            corner::on_button_down();
-        }
-        v
+        })
     });
-    match verdict {
-        Verdict::Pass => None,
-        Verdict::Take => Some(1),
-        Verdict::Replay(events) => {
-            REPLAY.with_borrow_mut(|r| r.extend(events));
-            flush_replay();
-            Some(1)
-        }
-        Verdict::Switch(side) => {
+    if let Some(ms) = out.arm {
+        // A press is held: hand it back if the other button doesn't follow.
+        arm_hold_timer(ms);
+    }
+    if out.chord_started {
+        // Like any click, a chord starts the loop counts over.
+        reset_detectors();
+        STROKES.with_borrow_mut(|s| s.reset());
+        corner::on_button_down();
+    }
+    flush_replay();
+    match out.hook {
+        Hook::Pass => None,
+        Hook::Take => Some(1),
+        Hook::Switch(side) => {
             log!("desktop swipe: to the {side:?}");
             post(WM_APP_SWITCH_DESKTOP, side as usize, 0);
             Some(1)
@@ -780,11 +768,14 @@ fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
 }
 
 /// Whether a press of `b` may wait for the other button: the gesture is on,
-/// nothing else has the mouse, and Windows doesn't already have the other
+/// `b` is the button that goes first (only right, by default), nothing else
+/// has the mouse, and Windows doesn't already have the other
 /// button down (a drag in progress, say).
 fn chord_may_start(b: Button) -> bool {
     let other = if b == Button::Left { VK_RBUTTON } else { VK_LBUTTON };
-    crate::settings::get().builtin_on(Builtin::DesktopSwipe)
+    let s = crate::settings::get();
+    s.builtin_on(Builtin::DesktopSwipe)
+        && s.swipe_order.holds(b == Button::Left)
         && !RECORDER_OPEN.load(Ordering::SeqCst)
         && !overlay_open()
         && !crate::tiling::view_open()
@@ -818,29 +809,20 @@ unsafe extern "system" fn chord_tick(_: HWND, _: u32, id: usize, _: u32) {
 /// A held press's time may be up. If the timer fired a little early, it
 /// looks again shortly.
 fn chord_due() {
-    let now = clock_ms();
-    let (events, due) = CHORD.with_borrow_mut(|c| (c.tick(now), c.deadline()));
-    if let Some(events) = events {
-        REPLAY.with_borrow_mut(|r| r.extend(events));
-        flush_replay();
-    } else if let Some(due) = due {
-        arm_hold_timer(due.wrapping_sub(now).max(1));
+    let again = GATE.with_borrow_mut(|g| g.tick(clock_ms()));
+    if let Some(ms) = again {
+        arm_hold_timer(ms);
     }
+    flush_replay();
 }
 
 /// Hands the waiting held events to the replay thread, unless it's still
 /// sending the last batch (then they follow when it's done).
 fn flush_replay() {
-    if IN_FLIGHT.get().is_some() || REPLAY.with_borrow(|r| r.is_empty()) {
-        return;
-    }
-    let events = REPLAY.with_borrow_mut(std::mem::take);
+    let Some(events) = GATE.with_borrow_mut(|g| g.take_batch(clock_ms())) else { return };
     let sender = REPLAYER.lock().ok().and_then(|r| r.clone());
-    if let Some(sender) = sender
-        && sender.send(events).is_ok()
-    {
-        IN_FLIGHT.set(Some(clock_ms()));
-    } else {
+    if sender.is_none_or(|s| s.send(events).is_err()) {
+        GATE.with_borrow_mut(|g| g.sent());
         log!("desktop swipe: no replay thread; held events dropped");
     }
 }
@@ -947,22 +929,38 @@ fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
         return None;
     }
     let (x, y) = (info.pt.x, info.pt.y);
+    use crate::tiling_drag::{Button, seam_step};
+    let button = match msg {
+        WM_LBUTTONDOWN => Some(Button::Down),
+        WM_MOUSEMOVE => Some(Button::Move),
+        WM_LBUTTONUP => Some(Button::Up),
+        _ => None,
+    };
+    if let Some(b) = button {
+        let on_seam = b == Button::Down
+            && tiling::enabled()
+            && !RECORDER_OPEN.load(Ordering::SeqCst)
+            && tiling::seam_at(x, y)
+            && desktop_at(x, y);
+        let step = seam_step(SEAM_PRESS.get(), b, on_seam);
+        SEAM_PRESS.set(step.pressed);
+        if step.finish_stale {
+            // Its release never came: the seam stays where it was last dragged.
+            let (lx, ly) = SEAM_LAST.get();
+            tiling::post_cmd(Cmd::SeamUp, tiling::pack(lx, ly));
+        }
+        if step.send.is_some() {
+            SEAM_LAST.set((x, y));
+        }
+        match step.send {
+            Some(Button::Down) => tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y)),
+            Some(Button::Move) => tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y)),
+            Some(Button::Up) => tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y)),
+            None => {}
+        }
+        return step.take.then_some(1);
+    }
     match msg {
-        WM_MOUSEMOVE if SEAM_PRESS.get() => {
-            tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y));
-            None
-        }
-        WM_LBUTTONUP if SEAM_PRESS.replace(false) => {
-            tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y));
-            Some(1)
-        }
-        WM_LBUTTONDOWN
-            if tiling::enabled() && !RECORDER_OPEN.load(Ordering::SeqCst) && tiling::seam_at(x, y) && desktop_at(x, y) =>
-        {
-            SEAM_PRESS.set(true);
-            tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y));
-            Some(1)
-        }
         WM_MOUSEWHEEL if tiling::enabled() && !tiling::view_open() && alt_only() && tiling::arranged_at(x, y) => {
             let delta = (info.mouseData >> 16) as u16 as i16 as i32;
             let sum = WHEEL_SUM.get() + delta;
@@ -981,6 +979,12 @@ fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
         }
         _ => None,
     }
+}
+
+/// Ctrl+Alt is really AltGr: right Alt without a Ctrl that was pressed.
+fn altgr() -> bool {
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    crate::tiling_drag::altgr_alone(held(VK_RMENU), REAL_LCTRL.get(), held(VK_RCONTROL))
 }
 
 /// Alt held, without Ctrl, Shift or Win.
@@ -1021,6 +1025,9 @@ fn tiling_key(vk: u16) -> bool {
         VK_DOWN if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepIn,
         VK_RETURN if tiling::foreground_arranged() => Cmd::Focus,
         VK_BACK if tiling::foreground_arranged() => Cmd::Back,
+        // Works whatever tiling thinks is going on (a stale drag included);
+        // AltGr+R types a character on some layouts and is left alone.
+        0x52 /* R */ if tiling::refresh_applies() && !altgr() => Cmd::Refresh,
         _ => return false,
     };
     tiling::post_cmd(cmd, at);
@@ -1093,7 +1100,7 @@ fn modifier_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0)
 }
 
-/// Tiling is shelved: a default build leaves the input hooks' tiling paths,
+/// A build without the `tiling` feature leaves the input hooks' tiling paths,
 /// and the tiling engine behind them, inert. Hidden test-owned windows only.
 #[cfg(all(test, not(feature = "tiling")))]
 mod shelved_tiling {

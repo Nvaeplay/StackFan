@@ -11,14 +11,16 @@
 //!   anywhere, no button needed.
 //! - The launcher pops out every taskbar app as live previews and a sphere of
 //!   icons. Record a gesture for it in Gesture Studio.
-//! - Window tiling (tiling.rs) is shelved: built only with the `tiling` cargo
-//!   feature, and inert otherwise.
+//! - Window tiling (tiling.rs): the default `tiling` cargo feature; a build
+//!   without it leaves tiling inert.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chord;
 #[cfg(test)]
 mod chord_fixture;
+#[cfg(test)]
+mod chord_sim;
 mod corner;
 mod desktop;
 mod fan;
