@@ -3,6 +3,9 @@
 //! never reparented; a tab strip is StackFan's own window, owned by the
 //! group's active window so it stays just above it in the z-order.
 
+// Test access below serves the fixtures, which need the `tiling` feature.
+#![cfg_attr(all(test, not(feature = "tiling")), allow(dead_code))]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::zeroed;

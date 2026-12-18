@@ -17,6 +17,9 @@
 //! never re-entrantly: moving another app's window waits on that app, and
 //! while it waits Windows may deliver more events.
 
+// Test access below serves the fixtures, which need the `tiling` feature.
+#![cfg_attr(all(test, not(feature = "tiling")), allow(dead_code))]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::{size_of, zeroed};
@@ -113,8 +116,14 @@ static ARRANGED: Mutex<Vec<(isize, Rect)>> = Mutex::new(Vec::new());
 static SEAMS: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
 static LAST_FG: AtomicIsize = AtomicIsize::new(0);
 
+/// Whether this build has tiling at all (the `tiling` cargo feature, off by
+/// default while the feature is shelved). Without it nothing here runs: no
+/// host window, WinEvent hooks, timers, shortcuts or tray entries, and
+/// `tiling.enabled = true` in settings.txt is kept but ignored.
+pub const BUILT: bool = cfg!(feature = "tiling");
+
 pub fn enabled() -> bool {
-    settings::get().tiling
+    BUILT && settings::get().tiling
 }
 
 /// True while a window is being moved or resized by its frame.
@@ -318,6 +327,9 @@ thread_local! {
 
 /// Creates the tiling host and listens for window events. UI thread.
 pub fn init(hinst: HINSTANCE) {
+    if !BUILT {
+        return;
+    }
     HINST.set(hinst);
     overlay::init(hinst);
     unsafe {
@@ -396,6 +408,9 @@ unsafe extern "system" fn win_event(
 
 /// A window event, as the WinEvent hook delivers it (tests call this too).
 pub fn on_win_event(event: u32, hwnd: isize) {
+    if !BUILT {
+        return;
+    }
     let ev = match event {
         EVENT_SYSTEM_MOVESIZESTART if enabled() => Ev::MoveStart(hwnd),
         EVENT_SYSTEM_MOVESIZEEND => Ev::MoveEnd(hwnd),
@@ -419,6 +434,9 @@ pub fn on_win_event(event: u32, hwnd: isize) {
 
 /// Queues an event and handles everything queued, unless already handling.
 pub fn push(ev: Ev) {
+    if !BUILT {
+        return;
+    }
     QUEUE.with_borrow_mut(|q| q.push_back(ev));
     pump();
 }
@@ -432,6 +450,9 @@ pub fn wake() {
 }
 
 pub fn pump() {
+    if !BUILT {
+        return;
+    }
     ENGINE.with(|cell| {
         loop {
             let Ok(mut e) = cell.try_borrow_mut() else { return };

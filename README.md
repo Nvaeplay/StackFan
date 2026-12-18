@@ -164,7 +164,17 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   Every note is also kept in `%LOCALAPPDATA%\StackFan\notes`. Esc closes and
   keeps the draft for next time. Drag it by its title. A click in the corner,
   such as on Show desktop, disarms the corner like the top-right one.
-- **Window tiling (no menu):** drag any window by its title bar as usual and
+- **Window tiling: shelved, off in this release.** A normal build leaves it
+  out completely, even when `settings.txt` says `tiling.enabled = true`: no
+  window hooks, timers, moves or resizes, no seam or tab handling, no overview,
+  no tray entries, and Ctrl+Alt+Space / F / Enter / Backspace / Up / Down and
+  Alt+wheel reach Windows and apps untouched. Title-bar drags, Windows Snap and
+  FancyZones work as if StackFan weren't there. The code is kept: build with
+  `cargo build --release --features tiling` (or add `default = ["tiling"]` to
+  `[features]` in `Cargo.toml`) to bring it back. What follows describes that
+  build.
+
+  Drag any window by its title bar as usual and
   *pause* with the pointer on the edge of another window. That window makes way
   at once and a blue highlight shows the slot yours will take; let go to dock
   it there. Keep moving instead, or press Esc, and everything goes back. Passing
@@ -282,7 +292,7 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
 | Launcher | Six topmost windows: backdrop (takes all input), search line and bar, window previews, icon sphere, focus (a second preview of the grown window, so it shows in front of the sphere), hover ring and tooltip |
 | Rounded previews | A DWM thumbnail in DirectComposition visuals with a rounded, antialiased clip (`src/previews.rs`), from dwmapi's undocumented `DwmpCreateSharedThumbnailVisual` (ordinal 147); square DWM thumbnails if that's unavailable |
-| Tiling | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
+| Tiling (shelved; `--features tiling` only) | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 | Keys | The keyboard hook asks `src/key_gate.rs` whether a key is the open surface's (held keys, recent typing, focus); `src/vim_input.rs` turns it into `src/vim_keys.rs` actions (modes, hints, geometric selection) per surface; `x` goes to `src/window_close.rs` |
 | Closing | One `PostMessage(WM_CLOSE)` (never terminated, never retried), after checking the window's identity (handle, process, thread, start time, session), integrity level, cloaking and virtual desktop. For an elevated window: `ShellExecuteEx` "runas" starts `stackfan.exe --stackfan-close-window <hwnd> <pid> <tid> <created> <deadline>`, which re-checks the same window, posts one WM_CLOSE and exits; it never starts the rest of StackFan |
@@ -319,7 +329,8 @@ the `windows-sys` bindings this project uses don't cover; not done.
 ## Build, test, deploy
 
 ```powershell
-cargo test                         # includes tiling acceptance tests on a hidden desktop
+cargo test --release               # the release suite (timing tests expect --release)
+cargo test --release --features tiling   # plus the shelved tiling's acceptance tests on a hidden desktop
 cargo run                          # debug build; logs also print to the console
 cargo run -- --probe               # log the stack under the cursor and exit
 .\scripts\deploy.ps1               # release build -> %LOCALAPPDATA%\Programs\StackFan
@@ -338,7 +349,7 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
 
 ## Known limits
 
-- Tiling: a split needs room for both windows' minimums, e.g. two Arke
+- Tiling (shelved, see above): a split needs room for both windows' minimums, e.g. two Arke
   windows (720x480 logical px times Arke's interface scale) side by side need
   twice that width plus the gap in physical px; on a 1920x1080 screen at 150%
   neither split fits, and tabs are offered instead. A window already docked in

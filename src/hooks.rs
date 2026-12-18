@@ -943,6 +943,9 @@ fn simulated(_: &MSLLHOOKSTRUCT) -> bool {
 /// Some(result) when the event was taken.
 fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
     use crate::tiling::{self, Cmd};
+    if !tiling::BUILT {
+        return None;
+    }
     let (x, y) = (info.pt.x, info.pt.y);
     match msg {
         WM_MOUSEMOVE if SEAM_PRESS.get() => {
@@ -994,6 +997,9 @@ fn desktop_at(x: i32, y: i32) -> bool {
 /// Tiling's keys. True when the key was taken.
 fn tiling_key(vk: u16) -> bool {
     use crate::tiling::{self, Cmd};
+    if !tiling::BUILT {
+        return false;
+    }
     if vk == VK_ESCAPE {
         tiling::note_escape();
     }
@@ -1085,4 +1091,81 @@ fn modifiers() -> u8 {
 
 fn modifier_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0)
+}
+
+/// Tiling is shelved: a default build leaves the input hooks' tiling paths,
+/// and the tiling engine behind them, inert. Hidden test-owned windows only.
+#[cfg(all(test, not(feature = "tiling")))]
+mod shelved_tiling {
+    use super::*;
+    use crate::tiling;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_MOVESIZESTART, GetWindowRect, IsWindowVisible, WS_OVERLAPPEDWINDOW,
+    };
+
+    fn hidden_window() -> HWND {
+        let class = crate::win::wide("STATIC");
+        let h = unsafe {
+            CreateWindowExW(0, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+        };
+        assert!(!h.is_null());
+        h
+    }
+
+    fn rect(h: HWND) -> (i32, i32, i32, i32) {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(h, &mut r) };
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    #[test]
+    fn tiling_is_off_even_when_settings_turn_it_on() {
+        assert!(!tiling::BUILT);
+        // An existing install's settings.txt keeps its choice, but it's ignored.
+        let on = crate::settings::Settings { tiling: true, ..crate::settings::Settings::default() };
+        assert!(on.tiling);
+        assert!(!tiling::enabled());
+    }
+
+    #[test]
+    fn startup_creates_no_tiling_host_and_titlebar_drags_pass_through() {
+        unsafe { tiling::init(GetModuleHandleW(null())) };
+        assert!(tiling::host_here().is_null(), "no host window, so no WinEvent hooks or timers");
+        let h = hidden_window();
+        let before = rect(h);
+        for ev in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZESTART, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND] {
+            tiling::on_win_event(ev, h as isize);
+        }
+        tiling::float_everything();
+        assert!(!tiling::dragging() && !tiling::is_dragging_here());
+        assert!(!tiling::view_open() && !tiling::view_is_open_here());
+        assert!(tiling::arrangement_slots().is_empty());
+        assert_eq!(rect(h), before, "the window was neither moved nor resized");
+        assert_eq!(unsafe { IsWindowVisible(h) }, 0);
+        unsafe { DestroyWindow(h) };
+    }
+
+    #[test]
+    fn tiling_shortcuts_reach_windows() {
+        // Ctrl+Alt+Space / F / Enter / Backspace / Up / Down, Esc: none taken.
+        for vk in [VK_SPACE, 0x46, VK_RETURN, VK_BACK, VK_UP, VK_DOWN, VK_ESCAPE, 0x52] {
+            assert!(!tiling_key(vk), "vk {vk:#x} was taken");
+        }
+    }
+
+    #[test]
+    fn tiling_mouse_input_passes_through() {
+        let mut info: MSLLHOOKSTRUCT = unsafe { zeroed() };
+        info.pt = POINT { x: 200, y: 200 };
+        info.mouseData = (WHEEL_DELTA as u32) << 16; // Alt+wheel
+        // Even a seam press left over from somewhere goes through.
+        SEAM_PRESS.set(true);
+        for msg in [WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_LBUTTONUP] {
+            assert!(tiling_mouse(msg, &info).is_none(), "msg {msg:#x} was taken");
+        }
+        SEAM_PRESS.set(false);
+        assert_eq!(WHEEL_SUM.get(), 0);
+    }
 }

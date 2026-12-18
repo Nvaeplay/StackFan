@@ -11,8 +11,8 @@
 //!   anywhere, no button needed.
 //! - The launcher pops out every taskbar app as live previews and a sphere of
 //!   icons. Record a gesture for it in Gesture Studio.
-//! - Drag a window by its title bar onto another window's edge and pause: it
-//!   docks there, side by side. See tiling.rs.
+//! - Window tiling (tiling.rs) is shelved: built only with the `tiling` cargo
+//!   feature, and inert otherwise.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -48,7 +48,7 @@ mod swap;
 mod taskbar;
 mod tiling;
 mod tiling_drag;
-#[cfg(test)]
+#[cfg(all(test, feature = "tiling"))]
 mod tiling_fixture;
 mod tiling_model;
 mod tiling_overlay;

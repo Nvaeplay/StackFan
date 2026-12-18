@@ -117,7 +117,9 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, ID_STUDIO, wide(&format!("Gesture Studio… ({count})")).as_ptr());
         AppendMenuW(menu, MF_STRING, ID_RECORD, wide("Record a gesture…").as_ptr());
         AppendMenuW(menu, MF_POPUP, launcher_menu() as usize, wide("Launcher").as_ptr());
-        AppendMenuW(menu, MF_POPUP, tiling_menu() as usize, wide("Window tiling").as_ptr());
+        if crate::tiling::BUILT {
+            AppendMenuW(menu, MF_POPUP, tiling_menu() as usize, wide("Window tiling").as_ptr());
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LOG, wide("Open log folder").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -135,12 +137,12 @@ fn show_menu(hwnd: HWND) {
             ID_QUICK_NOTE => crate::quicknote::open(),
             ID_STUDIO => crate::studio::open(),
             ID_RELOAD => crate::reload(hwnd),
-            ID_TILING => settings::set(settings::Settings { tiling: !settings::get().tiling, ..settings::get() }),
-            ID_TILING_LIVE => {
+            ID_TILING if crate::tiling::BUILT => settings::set(settings::Settings { tiling: !settings::get().tiling, ..settings::get() }),
+            ID_TILING_LIVE if crate::tiling::BUILT => {
                 settings::set(settings::Settings { tiling_live: !settings::get().tiling_live, ..settings::get() })
             }
-            ID_FLOAT_ALL => crate::tiling::float_everything(),
-            ID_TILING_HOW => crate::tiling::show_how_to(hwnd),
+            ID_FLOAT_ALL if crate::tiling::BUILT => crate::tiling::float_everything(),
+            ID_TILING_HOW if crate::tiling::BUILT => crate::tiling::show_how_to(hwnd),
             id if (ID_ZOOM..ID_ZOOM + ZOOM_PRESETS.len()).contains(&id) => {
                 settings::set(settings::Settings { zoom: ZOOM_PRESETS[id - ID_ZOOM].1, ..settings::get() });
             }

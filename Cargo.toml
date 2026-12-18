@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "Draw a circle over a window to fan out the windows stacked beneath it."
 
+[features]
+# Window tiling is shelved: a default build leaves it out entirely (no hooks,
+# host window, timers, shortcuts or tray entries), whatever settings.txt says.
+# `cargo build --features tiling` brings it back. See src/tiling.rs.
+tiling = []
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

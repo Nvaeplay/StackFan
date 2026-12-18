@@ -229,7 +229,7 @@ fn format(s: &Settings) -> String {
         s.contour.id()
     ));
     out.push_str(&format!(
-        "# Tiling: drag a window onto another's edge and pause. Tray menu > Window tiling.
+        "# Tiling (shelved): only builds with the `tiling` feature read these.
          tiling.enabled = {}
 tiling.gap = {}
 tiling.live = {}
