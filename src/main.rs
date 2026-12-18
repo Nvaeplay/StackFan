@@ -19,6 +19,8 @@
 mod chord;
 #[cfg(test)]
 mod chord_fixture;
+#[cfg(test)]
+mod chord_sim;
 mod corner;
 mod desktop;
 mod fan;

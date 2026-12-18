@@ -54,6 +54,38 @@ pub struct Settings {
     /// Windows make way while a drag is paused over them, before the release
     /// (`tiling.live`); off, only the highlight shows.
     pub tiling_live: bool,
+    /// Which press may start the desktop swipe (`desktop-swipe.order`).
+    pub swipe_order: SwipeOrder,
+}
+
+/// Which button goes down first for the desktop swipe. Only that button's
+/// presses are held back to wait for the other, so the other always reaches
+/// its app at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeOrder {
+    /// Right, then left: left presses are never held, so clicks and drags
+    /// with the left button start at once. The default.
+    RightFirst,
+    /// Either button first, as before: every left and right press waits up
+    /// to `chord::CHORD_MS` for the other, which a left drag feels as
+    /// resistance at its start. Only in settings.txt.
+    Either,
+}
+
+impl SwipeOrder {
+    pub const ALL: [SwipeOrder; 2] = [SwipeOrder::RightFirst, SwipeOrder::Either];
+
+    fn id(self) -> &'static str {
+        match self {
+            SwipeOrder::RightFirst => "right-first",
+            SwipeOrder::Either => "either",
+        }
+    }
+
+    /// Whether a press of the left (or else right) button may wait for the other.
+    pub fn holds(self, left: bool) -> bool {
+        !left || self == SwipeOrder::Either
+    }
 }
 
 /// The gestures StackFan always knows, apart from recorded ones.
@@ -87,7 +119,7 @@ impl Builtin {
             Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
             Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
             Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
-            Builtin::DesktopSwipe => "Press left and right together, then swipe sideways",
+            Builtin::DesktopSwipe => "Hold right, press left, then swipe sideways",
         }
     }
 
@@ -131,6 +163,7 @@ impl Default for Settings {
             tiling: true,
             tiling_gap: 6,
             tiling_live: true,
+            swipe_order: SwipeOrder::RightFirst,
         }
     }
 }
@@ -220,6 +253,11 @@ fn format(s: &Settings) -> String {
         out.push_str(&format!("builtin.{} = {}\n", b.id(), s.builtin_on(b)));
     }
     out.push_str(&format!(
+        "# Desktop swipe: right-first holds only right presses; either holds left ones too.\n\
+         desktop-swipe.order = {}\n",
+        s.swipe_order.id()
+    ));
+    out.push_str(&format!(
         "# Launcher: how much bigger than before a rested-on preview grows ({:.2}-{:.2});\n\
          # the glass around previews: slim or lens. Tray menu > Launcher.\n\
          launcher.zoom = {:.2}\nlauncher.contour = {}\n",
@@ -259,6 +297,9 @@ fn parse(text: &str) -> Settings {
             "tiling.enabled" => s.tiling = v != "false",
             "tiling.gap" => s.tiling_gap = v.parse().unwrap_or(s.tiling_gap).clamp(GAP_RANGE.0, GAP_RANGE.1),
             "tiling.live" => s.tiling_live = v != "false",
+            "desktop-swipe.order" => {
+                s.swipe_order = SwipeOrder::ALL.into_iter().find(|o| o.id() == v).unwrap_or(s.swipe_order)
+            }
             "launcher.contour" => s.contour = Contour::ALL.into_iter().find(|c| c.id() == v).unwrap_or(s.contour),
             _ => {
                 if let Some(b) = k.strip_prefix("builtin.").and_then(|id| Builtin::ALL.into_iter().find(|b| b.id() == id)) {
@@ -289,8 +330,25 @@ mod tests {
             tiling: false,
             tiling_gap: 12,
             tiling_live: false,
+            swipe_order: SwipeOrder::Either,
         };
         assert_eq!(parse(&format(&s)), s);
+    }
+
+    /// Files from before the order existed, with the swipe saved on (its old
+    /// default), keep it on but hold only right presses: left drags start at
+    /// once. The saved line is read and written back as it was.
+    #[test]
+    fn a_saved_swipe_keeps_left_presses_instant() {
+        let s = parse("builtin.desktop-swipe = true\nbuiltin.open-loop = false\n");
+        assert!(s.builtin_on(Builtin::DesktopSwipe));
+        assert_eq!(s.swipe_order, SwipeOrder::RightFirst);
+        assert!(!s.swipe_order.holds(true) && s.swipe_order.holds(false));
+        let text = format(&s);
+        assert!(text.contains("builtin.desktop-swipe = true") && text.contains("builtin.open-loop = false"), "{text}");
+        assert_eq!(parse(&text), s);
+        assert!(parse("desktop-swipe.order = either\n").swipe_order.holds(true));
+        assert_eq!(parse("desktop-swipe.order = sideways\n").swipe_order, SwipeOrder::RightFirst);
     }
 
     #[test]
