@@ -21,6 +21,7 @@ mod chord;
 mod chord_fixture;
 mod corner;
 mod desktop;
+mod explorer_shell;
 mod fan;
 mod geom;
 mod gestures;
