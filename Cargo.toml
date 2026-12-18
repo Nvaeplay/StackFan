@@ -5,9 +5,11 @@ edition = "2024"
 description = "Draw a circle over a window to fan out the windows stacked beneath it."
 
 [features]
-# Window tiling is shelved: a default build leaves it out entirely (no hooks,
+# Window tiling is built in again. The drag resistance that shelved it came
+# from the desktop swipe holding left presses (see src/chord_sim.rs).
+# `cargo build --no-default-features` still leaves it out entirely (no hooks,
 # host window, timers, shortcuts or tray entries), whatever settings.txt says.
-# `cargo build --features tiling` brings it back. See src/tiling.rs.
+default = ["tiling"]
 tiling = []
 
 [dependencies]

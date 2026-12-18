@@ -1100,7 +1100,7 @@ fn modifier_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0)
 }
 
-/// Tiling is shelved: a default build leaves the input hooks' tiling paths,
+/// A build without the `tiling` feature leaves the input hooks' tiling paths,
 /// and the tiling engine behind them, inert. Hidden test-owned windows only.
 #[cfg(all(test, not(feature = "tiling")))]
 mod shelved_tiling {

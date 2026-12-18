@@ -57,6 +57,9 @@ pub struct Config {
     pub slop: f32,
     /// Only right presses wait (the left button always passes).
     pub right_first: bool,
+    /// Tiling's mouse path runs after the gate, as in `hooks::mouse_proc`,
+    /// for presses off any seam (a title-bar drag, a click in a window).
+    pub tiling: bool,
 }
 
 /// What reached the app under the cursor.
@@ -92,6 +95,7 @@ const SCREEN: (i32, i32) = (3840, 2160);
 /// Plays `script` (µs, event), starting with the cursor at `start`.
 pub fn play(cfg: Config, start: (i32, i32), script: &[(u64, Phys)]) -> Run {
     let mut gate = Gate::with(cfg.window, cfg.slop);
+    let mut seam = false;
     gate.legacy = cfg.legacy;
     let mut cursor = start;
     let mut ideal = start;
@@ -134,7 +138,23 @@ pub fn play(cfg: Config, start: (i32, i32), script: &[(u64, Phys)]) -> Run {
                     Kind::Down(b) => (cfg.swipe && !other_down(b) && !(cfg.right_first && b == Button::Left), cfg.scale),
                     _ => (false, 1.0),
                 });
+                // Tiling's seam check comes next for whatever the gate passes.
+                let tiling_takes = cfg.tiling && out.hook == Hook::Pass && {
+                    use crate::tiling_drag::{Button as T, seam_step};
+                    let b = match kind {
+                        Kind::Down(Button::Left) => Some(T::Down),
+                        Kind::Up(Button::Left) => Some(T::Up),
+                        Kind::Move => Some(T::Move),
+                        _ => None,
+                    };
+                    b.is_some_and(|b| {
+                        let step = seam_step(seam, b, false);
+                        seam = step.pressed;
+                        step.take
+                    })
+                };
                 match out.hook {
+                    Hook::Pass if tiling_takes => {}
                     Hook::Pass => apply(&e, t, &mut cursor, &mut down, &mut run),
                     Hook::Take => {}
                     Hook::Switch(side) => run.switches.push(side),
@@ -243,7 +263,7 @@ pub fn measure(script: &[(u64, Phys)], run: &Run) -> Measure {
 pub const START: (i32, i32) = (1000, 500);
 
 pub fn cfg(swipe: bool, legacy: bool) -> Config {
-    Config { swipe, scale: 1.0, legacy, timing: TIMING, window: CHORD_MS, slop: crate::chord::HOLD_SLOP, right_first: false }
+    Config { swipe, scale: 1.0, legacy, timing: TIMING, window: CHORD_MS, slop: crate::chord::HOLD_SLOP, right_first: false, tiling: false }
 }
 
 /// The paths compared: the swipe off, #16 as shipped, its queue fixed, shorter
@@ -260,6 +280,8 @@ pub fn variants() -> Vec<(&'static str, Config)> {
         ("either 10ms slop0", Config { window: 10, slop: 0.0, ..on }),
         ("either 5ms slop0", Config { window: 5, slop: 0.0, ..on }),
         ("right-first 50ms", Config { right_first: true, ..on }),
+        ("right-first+tiling", Config { right_first: true, tiling: true, ..on }),
+        ("off+tiling", Config { tiling: true, ..cfg(false, false) }),
     ]
 }
 
@@ -381,6 +403,21 @@ mod tests {
                         // Held at most until the hold ends, plus the replay.
                         assert!(m.press_delay <= CHORD_MS as f32 + 1.0, "{m:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// With tiling back, its mouse path holds nothing either: left drags stay
+    /// native, swipe off or right-first.
+    #[test]
+    fn tiling_restored_keeps_left_drags_native() {
+        for c in [Config { tiling: true, ..cfg(false, false) }, Config { tiling: true, right_first: true, ..cfg(true, false) }] {
+            for wait in [0, 10, 51, 100] {
+                for hz in [125, 1000, 8000] {
+                    let s = drag(L, wait, hz, 2.0, 200);
+                    let m = run(c, &s);
+                    assert_eq!((m.press_delay, m.first_move_delay, m.max_lag, m.end_off, m.order_ok), (0.0, 0.0, 0.0, 0.0, true));
                 }
             }
         }

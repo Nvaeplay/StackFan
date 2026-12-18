@@ -267,7 +267,7 @@ fn format(s: &Settings) -> String {
         s.contour.id()
     ));
     out.push_str(&format!(
-        "# Tiling (shelved): only builds with the `tiling` feature read these.
+        "# Tiling: builds without the `tiling` feature ignore these.
          tiling.enabled = {}
 tiling.gap = {}
 tiling.live = {}

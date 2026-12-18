@@ -122,8 +122,8 @@ static ARRANGED: Mutex<Vec<(isize, Rect)>> = Mutex::new(Vec::new());
 static SEAMS: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
 static LAST_FG: AtomicIsize = AtomicIsize::new(0);
 
-/// Whether this build has tiling at all (the `tiling` cargo feature, off by
-/// default while the feature is shelved). Without it nothing here runs: no
+/// Whether this build has tiling at all (the `tiling` cargo feature, on by
+/// default). Without it nothing here runs: no
 /// host window, WinEvent hooks, timers, shortcuts or tray entries, and
 /// `tiling.enabled = true` in settings.txt is kept but ignored.
 pub const BUILT: bool = cfg!(feature = "tiling");
