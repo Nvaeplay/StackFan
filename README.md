@@ -28,19 +28,27 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   for just over half a second, so one long circling motion can't flip it
   straight back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
   ("Fan gesture"). It starts on each time StackFan starts.
-- **Switch desktops:** press the left and right buttons together (the second
-  within 50 ms of the first), then swipe sideways about 60 px (at 100%
+- **Switch desktops:** hold the right button, press the left one (within
+  50 ms of the right), then swipe sideways about 60 px (at 100%
   scaling; further on a high-DPI monitor). Like a touchpad, the content
   follows your hand: swipe left for the desktop on the right, right for the
   one on the left. One switch per swipe; a mostly vertical or short motion, or
   letting go without swiping, does nothing. While the buttons are held the
   cursor stays put and the app under it gets nothing: no click, no menu, no
-  text selection. To tell a chord from a click, each left or right press
-  reaches its app 50 ms late (at once if the button comes up sooner, or the
-  cursor moves more than 4 px); releases aren't delayed, and double-clicks,
-  drags and right-click menus work as before. Input from other programs and
-  remote tools is never held. Switch it off in Gesture Studio for instant
-  presses. Timings are at the top of `src/chord.rs`.
+  text selection. Left presses are never held: left clicks and drags reach
+  their app at once, as without StackFan. To tell a chord from a right
+  click, each right press reaches its app up to 50 ms late (at once if the
+  button comes up sooner, or the cursor moves more than 4 px); releases
+  aren't delayed, and right-click menus open on release as before. Input from
+  other programs and remote tools is never held. Switch it off in Gesture
+  Studio for instant right presses too. Timings are at the top of
+  `src/chord.rs`.
+  - Pressing left first doesn't swipe by default. `desktop-swipe.order =
+    either` in `settings.txt` lets either button go first, as the first
+    version did, but then every left press waits too: a drag started at once
+    sticks for its first few pixels (it starts fine after a 50 ms pause). A
+    saved `builtin.desktop-swipe = true` from before keeps the swipe on, now
+    right-first; nothing in the file is removed.
 - **Pick a window:** hover to lift a card and see its title; click it.
 - **Close a window:** grab a card and flick it away (or drag it well off its
   spot and let go), or click the X badge on the hovered card's top-right
@@ -164,11 +172,31 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   Every note is also kept in `%LOCALAPPDATA%\StackFan\notes`. Esc closes and
   keeps the draft for next time. Drag it by its title. A click in the corner,
   such as on Show desktop, disarms the corner like the top-right one.
-- **Window tiling (no menu):** drag any window by its title bar as usual and
+- **Window tiling** (on in a normal build; tray > Window tiling turns it
+  off). It was shelved for a while because left drags felt resistance; that
+  came from the desktop swipe holding every left press, which it no longer
+  does, and was there with tiling compiled out too. Tiling's own mouse path
+  holds nothing: it only takes a press on a seam between docked windows over
+  the desktop. `cargo build --release --no-default-features` still leaves it
+  out completely, even when `settings.txt` says `tiling.enabled = true`: no
+  window hooks, timers, moves or resizes, no seam or tab handling, no overview,
+  no tray entries, and Ctrl+Alt+Space / F / R / Enter / Backspace / Up / Down
+  and Alt+wheel reach Windows and apps untouched.
+
+  Drag any window by its title bar as usual and
   *pause* with the pointer on the edge of another window. That window makes way
   at once and a blue highlight shows the slot yours will take; let go to dock
   it there. Keep moving instead, or press Esc, and everything goes back. Passing
-  over windows without pausing is an ordinary drag.
+  over windows without pausing is an ordinary drag. The window under the grab
+  point (the one behind yours, or the neighbour that fills a docked window's
+  place as it leaves) is no target at all, on any edge or its middle, until
+  you move off it and back on, so a pause right after grabbing never splits or
+  tabs with whatever happened to be underneath. From empty desktop, the first
+  window you reach counts at once. A window that fills the whole work area
+  can't be left, so for that one moving into the strip along the work area's
+  edge (24 px; the last pixel stays Windows Snap's) is the way in; any other
+  window has to be left and re-entered. A preview has to be on screen before
+  you let go to count.
   - **Sizes:** before anything is offered, both windows are asked their own
     minimum size (`WM_GETMINMAXINFO`), so the highlight never promises a slot
     a window can't take. If the two don't fit in the target's frame, the pair
@@ -187,7 +215,8 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
     tab off the strip to take that window out.
   - **Resize:** drag the gap between docked windows, or a docked window's own
     border; the neighbours follow live.
-  - **Float again:** drag a docked window away (more than 24 px) and drop it on
+  - **Float again:** drag a docked window away (past Windows' usual drag
+    threshold, a few px; a plain click leaves it docked) and drop it on
     nothing; it gets its own size back. Ctrl+Alt+F, or tray > Window tiling >
     Float all arranged windows, floats every arranged window on that monitor at
     the place it had before docking.
@@ -203,6 +232,22 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
     or wheel steps into a tab group, Esc steps out of a group, then closes; a
     right-click closes. Nothing is selected when it opens. `f`, `x` and `?`
     work as in the fan (see the keys below).
+  - **Refresh:** Ctrl+Alt+R, or tray > Window tiling > Refresh tiling, cancels
+    whatever tiling has pending: a split or tab preview (windows that made way
+    go back), a seam drag, the overview, and any drag state it lost track of.
+    Arrangements already made stay exactly as they are (layouts, sizes, tabs,
+    framing), nothing is docked later because of it, and the next drag starts
+    fresh. A window you're still dragging or resizing is left alone until
+    Windows lets go of it; then, once: back in its slot if it hardly moved
+    (as after a click) or was being resized, floating at its own size if you
+    dragged it away (refreshing before it left its place doesn't dock it
+    again). If Windows never reports the release, this happens half a second
+    after the move ends; grabbing another window, or the window closing,
+    settles or forgets it too. Ctrl+Alt+R is only taken while something is
+    arranged or pending, so apps get it otherwise, and AltGr+R (a character
+    on some layouts) is never taken. A drag whose end Windows never reports is
+    also dropped by itself after half a second. A press on a seam whose
+    release got lost ends with the next click, which reaches its app whole.
   - Shift while dragging leaves the drag to FancyZones. Only normal, resizable
     app windows take part (Explorer, Arke and the like); the desktop, taskbar,
     dialogs, tool windows and other virtual desktops are left alone. Nothing is
@@ -276,13 +321,13 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
 | Piece | API |
 |---|---|
 | Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan or launcher is open; each built-in gesture checks its switch in `settings.txt` (`builtin.*`) |
-| Desktop swipe | `src/chord.rs` decides, as pure state: a left or right press is swallowed and held up to `CHORD_MS`; the other button in time makes a chord, otherwise the held events (with any moves of up to 4 px) are sent again with `SendInput`, in order, with their original time stamps and a marker so the hook passes them. Replays leave the hook callback first (SendInput inside it stalls the hook until Windows' timeout); the hold uses a high-resolution waitable timer. `src/chord_fixture.rs` checks clicks, double-clicks, drags, menus and swipes end to end in Windows Sandbox |
+| Desktop swipe | `src/chord.rs` decides, as pure state: a press of the first button (right by default, `desktop-swipe.order`) is swallowed and held up to `CHORD_MS`; the other button in time makes a chord, otherwise the held events (with any moves of up to 4 px) are sent again with `SendInput`, in order, with their original time stamps and a marker so the hook passes them. Replays leave the hook callback first (SendInput inside it stalls the hook until Windows' timeout); the hold uses a high-resolution waitable timer. `chord::Gate` is the hook's whole routing (hold, queue behind a pending replay, where each queued move lands); `src/chord_sim.rs` drives it with a modelled Windows cursor and replay thread to compare drags, clicks and chords by timing and button order (simulated times only: `cargo test --release chord_sim::tests::report -- --ignored --nocapture`). `src/chord_fixture.rs` checks clicks, double-clicks, drags, menus and swipes end to end in Windows Sandbox |
 | Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |
 | Launcher | Six topmost windows: backdrop (takes all input), search line and bar, window previews, icon sphere, focus (a second preview of the grown window, so it shows in front of the sphere), hover ring and tooltip |
 | Rounded previews | A DWM thumbnail in DirectComposition visuals with a rounded, antialiased clip (`src/previews.rs`), from dwmapi's undocumented `DwmpCreateSharedThumbnailVisual` (ordinal 147); square DWM thumbnails if that's unavailable |
-| Tiling | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
+| Tiling (the default `tiling` feature) | `SetWinEventHook` (move/size start and end, destroy, minimize, foreground, location) on the UI thread; a 15 ms timer during a drag; `WM_NCHITTEST` tells a border resize from a title-bar move; windows placed with `SetWindowPos` by visible frame (`src/tiling.rs`). The split tree is `src/tiling_model.rs`, the pause logic `src/tiling_drag.rs`, the highlight and tab strips `src/tiling_overlay.rs`, the overview `src/tiling_view.rs` (DWM thumbnails). Minimum sizes are learned from windows that refuse to shrink; a drop that can't fit puts everything back |
 | Swap | `SetWindowPos` matching the visible frame (invisible borders accounted for), then `SetForegroundWindow` |
 | Keys | The keyboard hook asks `src/key_gate.rs` whether a key is the open surface's (held keys, recent typing, focus); `src/vim_input.rs` turns it into `src/vim_keys.rs` actions (modes, hints, geometric selection) per surface; `x` goes to `src/window_close.rs` |
 | Closing | One `PostMessage(WM_CLOSE)` (never terminated, never retried), after checking the window's identity (handle, process, thread, start time, session), integrity level, cloaking and virtual desktop. For an elevated window: `ShellExecuteEx` "runas" starts `stackfan.exe --stackfan-close-window <hwnd> <pid> <tid> <created> <deadline>`, which re-checks the same window, posts one WM_CLOSE and exits; it never starts the rest of StackFan |
@@ -319,7 +364,8 @@ the `windows-sys` bindings this project uses don't cover; not done.
 ## Build, test, deploy
 
 ```powershell
-cargo test                         # includes tiling acceptance tests on a hidden desktop
+cargo test --release               # the release suite (timing tests expect --release)
+cargo test --release --no-default-features   # the build without tiling
 cargo run                          # debug build; logs also print to the console
 cargo run -- --probe               # log the stack under the cursor and exit
 .\scripts\deploy.ps1               # release build -> %LOCALAPPDATA%\Programs\StackFan
@@ -347,6 +393,10 @@ runtime; `deploy.ps1` stamps the same file into the installed exe with
   are, floating. A monitor or DPI change doesn't re-lay out an arrangement (drag
   a window or step in/out to refresh it). Apps that move their window with their
   own drag loop instead of Windows' (rare) can't be docked by dragging.
+  With "Show window contents while dragging" off, Windows drags an outline and
+  moves the window only on release; tiling follows the pointer, so previews and
+  docking work the same, but the window itself jumps on release (the log says
+  when a drag is an outline).
   Ctrl+Alt+Up/Down are rotate-screen keys on some older Intel graphics drivers;
   StackFan only takes them while an arranged window has the focus.
 

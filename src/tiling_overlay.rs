@@ -3,6 +3,9 @@
 //! never reparented; a tab strip is StackFan's own window, owned by the
 //! group's active window so it stays just above it in the z-order.
 
+// Test access below serves the fixtures, which need the `tiling` feature.
+#![cfg_attr(all(test, not(feature = "tiling")), allow(dead_code))]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::zeroed;
@@ -133,6 +136,17 @@ fn show_mark(r: Rect, kind: Mark) {
         SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(h, null(), 0);
     }
+}
+
+/// Forgets a press on a tab strip (refresh). The capture is released only
+/// when one of our strips holds it; anyone else's is left alone.
+pub fn cancel_press() {
+    let Some(p) = PRESS.take() else { return };
+    let held = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
+    if !held.is_null() && held == p.strip {
+        unsafe { ReleaseCapture() };
+    }
+    ACTIONS.with_borrow_mut(|a| a.clear());
 }
 
 pub fn hide_highlight() {

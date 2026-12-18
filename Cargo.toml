@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2024"
 description = "Draw a circle over a window to fan out the windows stacked beneath it."
 
+[features]
+# Window tiling is built in again. The drag resistance that shelved it came
+# from the desktop swipe holding left presses (see src/chord_sim.rs).
+# `cargo build --no-default-features` still leaves it out entirely (no hooks,
+# host window, timers, shortcuts or tray entries), whatever settings.txt says.
+default = ["tiling"]
+tiling = []
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
