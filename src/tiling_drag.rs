@@ -121,53 +121,121 @@ impl<T: PartialEq + Clone> Dwell<T> {
     }
 }
 
-/// Drop targets have to be entered on purpose. Whatever is under the pointer
-/// when targeting starts (the window behind the grab point, or the
-/// neighbour that just filled the dragged window's old slot) is ignored
-/// until the pointer has been on something else, so a pause right after
-/// grabbing never docks onto what happened to be underneath.
+/// Drop targets have to be entered on purpose. The window under the grab
+/// point once a drag is under way (the one behind it, or the neighbour that
+/// just filled the dragged window's old slot) is no target at all, on any
+/// edge, its middle or the arrangement's outer edge over it, until the
+/// pointer has left it and come back. Empty desktop there protects nothing,
+/// so a first target reached from empty desktop counts at once. Only a
+/// window that fills the whole work area (maximized, or sized to it) can't
+/// be left; for that one alone, moving into the band along the work area's
+/// edge (having been outside it) counts as entering on purpose, since that
+/// is where deliberate edge docking happens. Any other window has to be
+/// left and re-entered. `K` is the window
+/// under the pointer, judged by where it is, whatever else holds targets
+/// back (Shift, the screen edge).
 #[derive(Debug)]
-pub struct FreshEntry<T> {
-    state: Entry<T>,
+pub struct FreshEntry<K> {
+    state: Entry<K>,
 }
 
 #[derive(Debug)]
-enum Entry<T> {
+enum Entry<K> {
     /// Targeting hasn't started.
     Unset,
-    /// This target was under the pointer when it started.
-    Ignoring(T, Kind),
+    /// This window was under the grab point. `left_band`: the pointer has
+    /// been outside the work area's edge band since; `fills`: the window
+    /// covers the whole work area, so it can't be left.
+    Ignoring { k: K, left_band: bool, fills: bool },
     /// Every target counts.
     Free,
 }
 
-impl<T: PartialEq + Clone> Default for FreshEntry<T> {
+impl<K: PartialEq + Clone> Default for FreshEntry<K> {
     fn default() -> Self {
         FreshEntry { state: Entry::Unset }
     }
 }
 
-impl<T: PartialEq + Clone> FreshEntry<T> {
-    /// The target that counts, given the one under the pointer.
-    pub fn filter(&mut self, target: Option<(T, Kind)>) -> Option<(T, Kind)> {
-        match &self.state {
+impl<K: PartialEq + Clone> FreshEntry<K> {
+    pub fn is_seeded(&self) -> bool {
+        !matches!(self.state, Entry::Unset)
+    }
+
+    /// Targeting starts with `under` beneath the grab point. `in_band`: the
+    /// grab point is in the work area's edge band; `fills`: `under` covers
+    /// the whole work area.
+    pub fn seed(&mut self, under: Option<&K>, in_band: bool, fills: bool) {
+        self.state = match under {
+            Some(k) => Entry::Ignoring { k: k.clone(), left_band: !in_band, fills },
+            None => Entry::Free,
+        };
+    }
+
+    /// Whether targets on the window `under` the pointer count, the pointer
+    /// being `in_band` or not. Unseeded, this seeds it.
+    pub fn allows(&mut self, under: Option<&K>, in_band: bool) -> bool {
+        match &mut self.state {
             Entry::Unset => {
-                self.state = match &target {
-                    Some((t, k)) => Entry::Ignoring(t.clone(), *k),
-                    None => Entry::Free,
-                };
-                if matches!(self.state, Entry::Free) { target } else { None }
+                self.seed(under, in_band, false);
+                under.is_none()
             }
-            Entry::Ignoring(t, k) => {
-                if target.as_ref().is_some_and(|(t2, k2)| t2 == t && k2 == k) {
-                    return None;
+            Entry::Ignoring { k, left_band, fills } => {
+                let entered_band = *fills && in_band && *left_band;
+                if !in_band {
+                    *left_band = true;
+                }
+                if under == Some(&*k) && !entered_band {
+                    return false;
                 }
                 self.state = Entry::Free;
-                target
+                true
             }
-            Entry::Free => target,
+            Entry::Free => true,
         }
     }
+}
+
+/// Which button event a low-level mouse hook saw, for `seam_step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Down,
+    Move,
+    Up,
+}
+
+/// What the hook does with one left-button event while seams can be dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeamStep {
+    /// The hook owns a seam press after this event.
+    pub pressed: bool,
+    /// The event is swallowed.
+    pub take: bool,
+    /// A press the hook still owned never saw its release (it was lost):
+    /// the seam drag ends where it last was.
+    pub finish_stale: bool,
+    /// What to tell tiling.
+    pub send: Option<Button>,
+}
+
+/// A press on a seam is the hook's: it swallows the press and its release,
+/// a matched pair, and passes the moves on. Any new press means the old
+/// release was lost, so ownership never outlives one press and never eats
+/// the release of a click that went to an app.
+pub fn seam_step(pressed: bool, b: Button, on_seam: bool) -> SeamStep {
+    match b {
+        Button::Down if on_seam => SeamStep { pressed: true, take: true, finish_stale: pressed, send: Some(Button::Down) },
+        Button::Down => SeamStep { pressed: false, take: false, finish_stale: pressed, send: None },
+        Button::Move => SeamStep { pressed, take: false, finish_stale: false, send: pressed.then_some(Button::Move) },
+        Button::Up => SeamStep { pressed: false, take: pressed, finish_stale: false, send: pressed.then_some(Button::Up) },
+    }
+}
+
+/// AltGr (right Alt on many layouts) reaches apps as Ctrl+Alt, with a Ctrl
+/// that was never pressed. AltGr+key types a character there, so it's no
+/// Ctrl+Alt shortcut: right Alt held without a Ctrl that was really pressed.
+pub fn altgr_alone(right_alt: bool, real_left_ctrl: bool, right_ctrl: bool) -> bool {
+    right_alt && !real_left_ctrl && !right_ctrl
 }
 
 /// Notices a drag whose end event never came: Windows says the window's
@@ -296,26 +364,92 @@ mod tests {
     }
 
     #[test]
-    fn what_was_underneath_at_the_start_needs_a_fresh_entry() {
+    fn the_window_underneath_at_the_start_needs_a_fresh_entry() {
         let mut f = FreshEntry::default();
-        // Under the pointer when targeting starts: ignored, however long.
-        assert_eq!(f.filter(Some((1, Kind::Edge))), None);
-        assert_eq!(f.filter(Some((1, Kind::Edge))), None);
-        // The middle of the same window is another target: it counts.
-        assert_eq!(f.filter(Some((1, Kind::Center))), Some((1, Kind::Center)));
-        // Back on the first target after leaving it: now it counts too.
-        assert_eq!(f.filter(Some((1, Kind::Edge))), Some((1, Kind::Edge)));
+        // Under the pointer when targeting starts: nothing on it counts,
+        // whichever edge, middle or outer band the pointer is over.
+        assert!(!f.allows(Some(&1), false));
+        assert!(!f.allows(Some(&1), false));
+        // Off it (another window), then back: it counts.
+        assert!(f.allows(Some(&2), false));
+        assert!(f.allows(Some(&1), false));
 
-        // Nothing underneath at the start: everything counts at once.
+        // Empty desktop at the start: the first window reached counts at once.
         let mut f = FreshEntry::default();
-        assert_eq!(f.filter(None), None);
-        assert_eq!(f.filter(Some((2, Kind::Edge))), Some((2, Kind::Edge)));
+        assert!(f.allows(None, false));
+        assert!(f.allows(Some(&2), false));
+        let mut f = FreshEntry::default();
+        f.seed(None, false, false);
+        assert!(f.allows(Some(&2), false));
 
-        // Leaving to nothing frees it as well.
+        // Seeded from the grab point, whatever the pointer is over by now.
         let mut f = FreshEntry::default();
-        assert_eq!(f.filter(Some((3, Kind::Edge))), None);
-        assert_eq!(f.filter(None), None);
-        assert_eq!(f.filter(Some((3, Kind::Edge))), Some((3, Kind::Edge)));
+        f.seed(Some(&4), false, false);
+        assert!(f.allows(Some(&5), false), "already off the grab point's window");
+        let mut f = FreshEntry::default();
+        f.seed(Some(&4), false, false);
+        assert!(!f.allows(Some(&4), false));
+
+        // Leaving to empty desktop frees it as well.
+        let mut f = FreshEntry::default();
+        assert!(!f.allows(Some(&3), false));
+        assert!(f.allows(None, false));
+        assert!(f.allows(Some(&3), false));
+    }
+
+    #[test]
+    fn a_window_that_fills_the_screen_is_entered_at_the_screen_edge_band() {
+        // Grabbed away from the edge band, then moved into it: deliberate.
+        let mut f = FreshEntry::default();
+        f.seed(Some(&1), false, true);
+        assert!(!f.allows(Some(&1), false));
+        assert!(f.allows(Some(&1), true));
+        // Grabbed inside the band (a title bar at the top of the screen):
+        // staying in it is no entry; out of it and back in is.
+        let mut f = FreshEntry::default();
+        f.seed(Some(&1), true, true);
+        assert!(!f.allows(Some(&1), true));
+        assert!(!f.allows(Some(&1), false));
+        assert!(f.allows(Some(&1), true));
+        // A window that doesn't fill the work area can be left, so its edge
+        // band is no way in: only leaving and coming back is.
+        let mut f = FreshEntry::default();
+        f.seed(Some(&1), false, false);
+        assert!(!f.allows(Some(&1), true));
+        assert!(!f.allows(Some(&1), false));
+        assert!(!f.allows(Some(&1), true));
+        assert!(f.allows(Some(&2), false));
+        assert!(f.allows(Some(&1), true));
+    }
+
+    #[test]
+    fn a_seam_press_owns_exactly_its_own_release() {
+        // Press on a seam, move, release: the pair is taken, moves pass on.
+        let s = seam_step(false, Button::Down, true);
+        assert_eq!(s, SeamStep { pressed: true, take: true, finish_stale: false, send: Some(Button::Down) });
+        let s = seam_step(s.pressed, Button::Move, false);
+        assert_eq!((s.pressed, s.take, s.send), (true, false, Some(Button::Move)));
+        let s = seam_step(s.pressed, Button::Up, false);
+        assert_eq!((s.pressed, s.take, s.send), (false, true, Some(Button::Up)));
+        // An ordinary click passes untouched.
+        assert_eq!(seam_step(false, Button::Down, false), SeamStep { pressed: false, take: false, finish_stale: false, send: None });
+        assert_eq!(seam_step(false, Button::Up, false), SeamStep { pressed: false, take: false, finish_stale: false, send: None });
+        // The seam release was lost: the next click on an app ends the stale
+        // seam drag and keeps its own press and release.
+        let s = seam_step(true, Button::Down, false);
+        assert_eq!(s, SeamStep { pressed: false, take: false, finish_stale: true, send: None });
+        assert!(!seam_step(s.pressed, Button::Up, false).take);
+        // Lost, then a new seam press: the old one ends, the new one is owned.
+        let s = seam_step(true, Button::Down, true);
+        assert_eq!((s.pressed, s.take, s.finish_stale), (true, true, true));
+    }
+
+    #[test]
+    fn altgr_is_not_ctrl_alt() {
+        assert!(altgr_alone(true, false, false));
+        assert!(!altgr_alone(true, true, false), "left Ctrl really held with right Alt");
+        assert!(!altgr_alone(true, false, true));
+        assert!(!altgr_alone(false, false, false), "left Alt");
     }
 
     #[test]

@@ -142,8 +142,12 @@ thread_local! {
     static ALT_MASKED: Cell<bool> = const { Cell::new(false) };
     /// Wheel movement toward the next tiling step (high-resolution wheels send less than a notch).
     static WHEEL_SUM: Cell<i32> = const { Cell::new(0) };
-    /// A press on a seam between docked windows, over the desktop.
+    /// A press on a seam between docked windows, over the desktop, and
+    /// where the pointer last was during it.
     static SEAM_PRESS: Cell<bool> = const { Cell::new(false) };
+    static SEAM_LAST: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// Left Ctrl is really held (not the one AltGr sends along).
+    static REAL_LCTRL: Cell<bool> = const { Cell::new(false) };
     /// Which keys are the open surface's, and which StackFan owns until
     /// they're released (see key_gate).
     static ROUTER: RefCell<Router> = const { RefCell::new(Router::new()) };
@@ -681,6 +685,10 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if !down && matches!(vk as u16, VK_MENU | VK_LMENU | VK_RMENU) {
             ALT_MASKED.set(false);
         }
+        // AltGr sends a left Ctrl along with scan code 0x21D; that one isn't pressed.
+        if vk as u16 == VK_LCONTROL && info.scanCode != 0x21D {
+            REAL_LCTRL.set(down);
+        }
         // The Gesture Studio waiting for a key combination gets the next one.
         if down && CAPTURE_KEYS.load(Ordering::SeqCst) && (vk as u16 == VK_ESCAPE || !is_modifier(vk as u16)) {
             let mods = if vk as u16 == VK_ESCAPE { 0 } else { modifiers() };
@@ -944,22 +952,38 @@ fn simulated(_: &MSLLHOOKSTRUCT) -> bool {
 fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
     use crate::tiling::{self, Cmd};
     let (x, y) = (info.pt.x, info.pt.y);
+    use crate::tiling_drag::{Button, seam_step};
+    let button = match msg {
+        WM_LBUTTONDOWN => Some(Button::Down),
+        WM_MOUSEMOVE => Some(Button::Move),
+        WM_LBUTTONUP => Some(Button::Up),
+        _ => None,
+    };
+    if let Some(b) = button {
+        let on_seam = b == Button::Down
+            && tiling::enabled()
+            && !RECORDER_OPEN.load(Ordering::SeqCst)
+            && tiling::seam_at(x, y)
+            && desktop_at(x, y);
+        let step = seam_step(SEAM_PRESS.get(), b, on_seam);
+        SEAM_PRESS.set(step.pressed);
+        if step.finish_stale {
+            // Its release never came: the seam stays where it was last dragged.
+            let (lx, ly) = SEAM_LAST.get();
+            tiling::post_cmd(Cmd::SeamUp, tiling::pack(lx, ly));
+        }
+        if step.send.is_some() {
+            SEAM_LAST.set((x, y));
+        }
+        match step.send {
+            Some(Button::Down) => tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y)),
+            Some(Button::Move) => tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y)),
+            Some(Button::Up) => tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y)),
+            None => {}
+        }
+        return step.take.then_some(1);
+    }
     match msg {
-        WM_MOUSEMOVE if SEAM_PRESS.get() => {
-            tiling::post_cmd(Cmd::SeamMove, tiling::pack(x, y));
-            None
-        }
-        WM_LBUTTONUP if SEAM_PRESS.replace(false) => {
-            tiling::post_cmd(Cmd::SeamUp, tiling::pack(x, y));
-            Some(1)
-        }
-        WM_LBUTTONDOWN
-            if tiling::enabled() && !RECORDER_OPEN.load(Ordering::SeqCst) && tiling::seam_at(x, y) && desktop_at(x, y) =>
-        {
-            SEAM_PRESS.set(true);
-            tiling::post_cmd(Cmd::SeamDown, tiling::pack(x, y));
-            Some(1)
-        }
         WM_MOUSEWHEEL if tiling::enabled() && !tiling::view_open() && alt_only() && tiling::arranged_at(x, y) => {
             let delta = (info.mouseData >> 16) as u16 as i16 as i32;
             let sum = WHEEL_SUM.get() + delta;
@@ -978,6 +1002,12 @@ fn tiling_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
         }
         _ => None,
     }
+}
+
+/// Ctrl+Alt is really AltGr: right Alt without a Ctrl that was pressed.
+fn altgr() -> bool {
+    let held = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    crate::tiling_drag::altgr_alone(held(VK_RMENU), REAL_LCTRL.get(), held(VK_RCONTROL))
 }
 
 /// Alt held, without Ctrl, Shift or Win.
@@ -1015,8 +1045,9 @@ fn tiling_key(vk: u16) -> bool {
         VK_DOWN if tiling::foreground_arranged() || tiling::view_open() => Cmd::KeyStepIn,
         VK_RETURN if tiling::foreground_arranged() => Cmd::Focus,
         VK_BACK if tiling::foreground_arranged() => Cmd::Back,
-        // Works whatever tiling thinks is going on (a stale drag included).
-        0x52 /* R */ if tiling::refresh_applies() => Cmd::Refresh,
+        // Works whatever tiling thinks is going on (a stale drag included);
+        // AltGr+R types a character on some layouts and is left alone.
+        0x52 /* R */ if tiling::refresh_applies() && !altgr() => Cmd::Refresh,
         _ => return false,
     };
     tiling::post_cmd(cmd, at);

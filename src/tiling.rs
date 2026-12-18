@@ -55,6 +55,9 @@ const WM_TILING_WAKE: u32 = WM_APP + 0x50;
 /// Posted by the input-hook thread: wparam is a `Cmd`, lparam the point (or key).
 pub const WM_TILING_CMD: u32 = WM_APP + 0x51;
 const DRAG_TIMER: usize = 1;
+/// While a drag tiling stopped following is still under way (see `Settle`).
+const SETTLE_TIMER: usize = 2;
+const SETTLE_TICK_MS: u32 = 100;
 const DRAG_TICK_MS: u32 = 15;
 /// No window is made smaller than this by tiling.
 const FLOOR: (i32, i32) = (220, 140);
@@ -249,9 +252,9 @@ struct Drag {
     under_way: bool,
     /// It left its arrangement.
     pulled: bool,
-    /// What was under the pointer when targeting started is ignored until
-    /// the pointer has been elsewhere.
-    entry: FreshEntry<Drop>,
+    /// The window under the pointer when targeting started is no target
+    /// until the pointer has left it.
+    entry: FreshEntry<isize>,
     /// Drops the drag if its end event never comes.
     watchdog: Watchdog,
     /// The arrangement as it was, for Esc.
@@ -292,6 +295,22 @@ pub enum Hint {
     Nothing,
 }
 
+/// A docked window whose drag tiling stopped following (Ctrl+Alt+R, or a
+/// new drag) while Windows was still moving or sizing it. Nothing touches it
+/// while it moves; once Windows lets go of it (its end event, or its move
+/// loop over for a while without one) it is settled once: back in its slot
+/// if it barely moved, floating at its own size if it was dragged away, its
+/// committed slot if it was being resized.
+struct Settle {
+    hwnd: isize,
+    from: Option<u64>,
+    pulled: bool,
+    resize: bool,
+    /// Its committed slot, while it's still a member.
+    slot: Option<Rect>,
+    watchdog: Watchdog,
+}
+
 struct SeamDrag {
     arr: u64,
     seam: u32,
@@ -324,6 +343,7 @@ struct Engine {
     /// The window whose move/size end is being handled: its move loop is over
     /// even if Windows hasn't said so yet.
     ending: isize,
+    settle: Option<Settle>,
 }
 
 thread_local! {
@@ -515,7 +535,7 @@ pub fn pump() {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER if wparam == DRAG_TIMER => push(Ev::Tick),
+        WM_TIMER if wparam == DRAG_TIMER || wparam == SETTLE_TIMER => push(Ev::Tick),
         WM_TILING_WAKE => pump(),
         WM_TILING_CMD => {
             if let Some(cmd) = Cmd::from(wparam) {
@@ -623,6 +643,24 @@ fn at_screen_edge(pt: (i32, i32)) -> bool {
     pt.0 <= mon.left || pt.0 >= mon.right - 1 || pt.1 <= mon.top || pt.1 >= mon.bottom - 1
 }
 
+/// Within the outer band along the work area's edge (where an arrangement's
+/// outer edge docks), but not on the very screen edge (Windows Snap's).
+fn in_edge_band(pt: (i32, i32)) -> bool {
+    let (_, work) = monitor_of_point(pt);
+    let band = crate::tiling_model::OUTER_BAND;
+    contains(&work, pt)
+        && (pt.0 < work.left + band || pt.0 >= work.right - band || pt.1 < work.top + band || pt.1 >= work.bottom - band)
+}
+
+/// `h` covers its monitor's whole work area (maximized, or sized to it):
+/// there is nowhere beside it to move to.
+fn fills_work_area(h: isize) -> bool {
+    let Some(f) = frame(h) else { return false };
+    let work = work_area_of(h);
+    let slop = 2;
+    f.left <= work.left + slop && f.top <= work.top + slop && f.right >= work.right - slop && f.bottom >= work.bottom - slop
+}
+
 /// Where the cursor is on a window: a resize border or not.
 fn on_resize_border(h: isize, pt: (i32, i32)) -> Option<bool> {
     let mut hit: usize = 0;
@@ -728,7 +766,10 @@ impl Engine {
     fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::MoveStart(h) => self.drag_start(h),
-            Ev::Tick => self.drag_update(),
+            Ev::Tick => {
+                self.drag_update();
+                self.settle_tick();
+            }
             Ev::MoveEnd(h) => self.drag_end(h),
             Ev::Destroy(h) => self.forget(h, "closed"),
             Ev::Minimize(h) => self.forget(h, "minimized"),
@@ -763,6 +804,19 @@ impl Engine {
         // never came), and is dropped without committing anything.
         if self.drag.is_some() {
             self.abandon_drag("a new drag started");
+        }
+        if let Some(s) = self.settle.take() {
+            unsafe { KillTimer(HOST_HWND.get(), SETTLE_TIMER) };
+            if s.hwnd == h {
+                // Grabbed again before its end came: this drag takes over,
+                // and nothing moves it now.
+                if s.pulled {
+                    stack::forget_place(h as HWND);
+                }
+            } else {
+                // Only one move loop runs at a time: the other one is over.
+                self.settle_now(s, None);
+            }
         }
         let member = self.arr_of(h);
         if member.is_none() && !eligible(h) {
@@ -852,18 +906,32 @@ impl Engine {
         if d.from.is_some() && !d.pulled {
             self.pull_out();
         }
+        // What lies under the grab point once the drag is under way (after a
+        // docked window left, the neighbour that filled its slot) is the
+        // window that needs a fresh entry.
+        let d = self.drag.as_mut().unwrap();
+        if !d.entry.is_seeded() {
+            let start = d.start_pt;
+            let first = window_beneath(start, h);
+            let fills = first.is_some_and(fills_work_area);
+            self.drag.as_mut().unwrap().entry.seed(first.as_ref(), in_edge_band(start), fills);
+        }
         let escaped = DRAG_ESCAPED.load(Ordering::SeqCst);
+        // The window under the pointer, by where it is: Shift or the screen
+        // edge hold targets back, but leaving a window still counts.
+        let under = window_beneath(pt, h);
+        let d = self.drag.as_mut().unwrap();
+        let fresh = d.entry.allows(under.as_ref(), in_edge_band(pt));
         let d = self.drag.as_ref().unwrap();
         let in_zone = d.zone.is_some_and(|z| contains(&z.inflate(ZONE_SLOP), pt));
-        let target = if escaped || shift_down() || at_screen_edge(pt) {
+        let target = if escaped || shift_down() || at_screen_edge(pt) || !fresh {
             None
         } else if in_zone {
             d.dwell.armed().map(|t| (*t, if matches!(t, Drop::InArr(_, Target::Group { .. }) | Drop::Pair(_, Target::Group { .. })) { Kind::Center } else { Kind::Edge }))
         } else {
-            self.drop_at(pt, h)
+            under.and_then(|w| self.drop_at(pt, w))
         };
         let d = self.drag.as_mut().unwrap();
-        let target = d.entry.filter(target);
         let change = d.dwell.update(target, pt, now());
         // A refused target's red mark goes once the pointer leaves it.
         if d.refused.is_some_and(|(r, _)| target.is_none_or(|(t, _)| t != r)) {
@@ -877,9 +945,8 @@ impl Engine {
         }
     }
 
-    /// The drop target at `pt` for dragged window `dragged`.
-    fn drop_at(&self, pt: (i32, i32), dragged: isize) -> Option<(Drop, Kind)> {
-        let under = window_beneath(pt, dragged)?;
+    /// The drop target at `pt` on window `under` (the one beneath the dragged window).
+    fn drop_at(&self, pt: (i32, i32), under: isize) -> Option<(Drop, Kind)> {
         let kind = |t: &Target| if matches!(t, Target::Group { .. }) { Kind::Center } else { Kind::Edge };
         if let Some(i) = self.arr_of(under) {
             let a = &self.arrs[i];
@@ -1194,6 +1261,11 @@ impl Engine {
         d.pulled = true;
         let (h, from) = (d.hwnd, d.from);
         let Some(i) = from.and_then(|id| self.arr_index(id)) else { return };
+        self.leave(i, h);
+    }
+
+    /// `h` leaves arrangement `i`; the rest close the gap.
+    fn leave(&mut self, i: usize, h: isize) {
         let a = &mut self.arrs[i];
         a.layout.remove(h);
         a.members.remove(&h);
@@ -1211,8 +1283,16 @@ impl Engine {
     fn drag_end(&mut self, h: isize) {
         let h = unsafe { GetAncestor(h as HWND, GA_ROOT) } as isize;
         // An end for a drag no longer tracked (refreshed, superseded or
-        // stale) changes nothing.
+        // stale) commits nothing. If it is the end of a window left to the
+        // user mid-drag, that window is settled now that Windows let go.
         if self.drag.as_ref().is_none_or(|d| d.hwnd != h) {
+            if self.settle.as_ref().is_some_and(|s| s.hwnd == h) {
+                let s = self.settle.take().unwrap();
+                unsafe { KillTimer(HOST_HWND.get(), SETTLE_TIMER) };
+                self.ending = h;
+                self.settle_now(s, Some(cursor()));
+                self.ending = 0;
+            }
             return;
         }
         self.ending = h;
@@ -1287,16 +1367,11 @@ impl Engine {
     /// arrangement stays out (the rest already closed up); a border drag's
     /// live seam goes back to where it was committed.
     fn abandon_drag(&mut self, why: &str) {
-        unsafe { KillTimer(HOST_HWND.get(), DRAG_TIMER) };
-        DRAGGING.store(false, Ordering::SeqCst);
-        DRAG_ESCAPED.store(false, Ordering::SeqCst);
-        overlay::hide_highlight();
-        let Some(mut d) = self.drag.take() else { return };
-        for (w, r) in std::mem::take(&mut d.moved) {
-            self.put_back(w, r);
-        }
+        let Some(d) = self.drop_drag() else { return };
+        let h = d.hwnd;
+        let moving = in_move_loop(h) && unsafe { IsWindow(h as HWND) } != 0;
         if d.resize == Some(true) {
-            if let Some(snap) = d.snapshot {
+            if let Some(snap) = d.snapshot.clone() {
                 let id = snap.id;
                 match self.arr_index(id) {
                     Some(i) => self.arrs[i] = snap,
@@ -1304,17 +1379,89 @@ impl Engine {
                 }
                 let i = self.arr_index(id).unwrap();
                 // Never pull a window out from under the user's pointer.
-                if in_move_loop(d.hwnd) {
-                    self.place_live(i, Some(d.hwnd));
+                self.place_live(i, Some(h));
+            }
+        }
+        log!("tiling: stopped following \"{}\": {why}", win::title(h as HWND));
+        // A docked window (or one just pulled out) is settled once Windows
+        // lets go of it; a floating one needs nothing.
+        if d.from.is_some() {
+            let slot = d.from.and_then(|id| self.arr_index(id)).and_then(|i| self.arrs[i].slots.get(&h)).map(|s| s.0);
+            let s = Settle { hwnd: h, from: d.from, pulled: d.pulled, resize: d.resize == Some(true), slot, watchdog: Watchdog::default() };
+            if moving {
+                self.settle = Some(s);
+                unsafe { SetTimer(HOST_HWND.get(), SETTLE_TIMER, SETTLE_TICK_MS, None) };
+                return;
+            }
+            self.settle_now(s, None);
+        }
+        self.prune();
+    }
+
+    /// Stops following the drag: its timer, the highlight, and windows that
+    /// made way for it (back where they were).
+    fn drop_drag(&mut self) -> Option<Drag> {
+        unsafe { KillTimer(HOST_HWND.get(), DRAG_TIMER) };
+        DRAGGING.store(false, Ordering::SeqCst);
+        DRAG_ESCAPED.store(false, Ordering::SeqCst);
+        overlay::hide_highlight();
+        let mut d = self.drag.take()?;
+        for (w, r) in std::mem::take(&mut d.moved) {
+            self.put_back(w, r);
+        }
+        self.forget_noted();
+        self.was_zoomed.clear();
+        Some(d)
+    }
+
+    /// Watches a window left to the user mid-drag: closed, or its move loop
+    /// over for a while with no end event, it is settled (or forgotten) now.
+    fn settle_tick(&mut self) {
+        let Some(s) = self.settle.as_mut() else { return };
+        let h = s.hwnd;
+        let gone = unsafe { IsWindow(h as HWND) } == 0;
+        if !gone && !s.watchdog.update(in_move_loop(h), now()) {
+            return;
+        }
+        let s = self.settle.take().unwrap();
+        unsafe { KillTimer(HOST_HWND.get(), SETTLE_TIMER) };
+        if gone {
+            return self.forget(h, "closed");
+        }
+        log!("tiling: \"{}\" was let go without an end event", win::title(h as HWND));
+        self.settle_now(s, None);
+    }
+
+    /// Settles a window Windows has let go of (see `Settle`). `pt` is where
+    /// the pointer let go, if known; otherwise the window keeps its top-left.
+    fn settle_now(&mut self, s: Settle, pt: Option<(i32, i32)>) {
+        let h = s.hwnd;
+        if unsafe { IsWindow(h as HWND) } == 0 {
+            return self.forget(h, "closed");
+        }
+        let Some(f) = frame(h) else { return };
+        let pt = pt.unwrap_or((f.left, f.top + 8));
+        let member = s.from.and_then(|id| self.arr_index(id)).filter(|&i| self.arrs[i].members.contains_key(&h));
+        match member {
+            _ if s.pulled => self.float_out(h, pt),
+            Some(i) if s.resize => {
+                self.relayout(i, None, Vec::new());
+            }
+            Some(i) => {
+                // Dragged on after the refresh: it leaves, as any drag would.
+                let away = s.slot.is_some_and(|r| (f.left - r.left).abs().max((f.top - r.top).abs()) >= drag_threshold());
+                if away {
+                    self.leave(i, h);
+                    self.float_out(h, pt);
                 } else {
                     self.relayout(i, None, Vec::new());
                 }
             }
+            None => {}
         }
-        self.forget_noted();
-        self.was_zoomed.clear();
         self.prune();
-        log!("tiling: stopped following \"{}\": {why}", win::title(d.hwnd as HWND));
+        self.update_strips();
+        self.publish();
     }
 
     /// Ctrl+Alt+R: whatever is pending is cancelled and stale state
@@ -1327,6 +1474,10 @@ impl Engine {
         if self.drag.is_some() {
             self.abandon_drag("refresh");
             what.push("drag");
+        } else if self.settle.as_ref().is_some_and(|s| !in_move_loop(s.hwnd)) {
+            let s = self.settle.take().unwrap();
+            unsafe { KillTimer(HOST_HWND.get(), SETTLE_TIMER) };
+            self.settle_now(s, None);
         }
         if let Some(s) = self.seam.take() {
             // Seams are moved by StackFan itself, never by a move loop.
@@ -1777,9 +1928,12 @@ impl Engine {
 
     fn forget(&mut self, h: isize, why: &str) {
         if self.drag.as_ref().is_some_and(|d| d.hwnd == h) {
-            self.drag = None;
-            DRAGGING.store(false, Ordering::SeqCst);
-            overlay::hide_highlight();
+            // What made way goes back; nothing more is followed for it.
+            self.drop_drag();
+        }
+        if self.settle.as_ref().is_some_and(|s| s.hwnd == h) {
+            self.settle = None;
+            unsafe { KillTimer(HOST_HWND.get(), SETTLE_TIMER) };
         }
         self.mins.remove(&h);
         self.measured.remove(&h);
@@ -2191,9 +2345,12 @@ Ctrl+Alt+Down / Up: step in / out around the focused window. Ctrl+Alt+Enter: the
 and back. Ctrl+Alt+Backspace: back to the previous view.\n\
 Ctrl+Alt+F (or the tray menu): every arranged window on this monitor floats again, at its own place.\n\n\
 Ctrl+Alt+R (or the tray menu): refresh tiling. A pending split or tab preview is cancelled, windows that \
-made way go back, and the next drag starts fresh; every arrangement already made stays as it is. Use it if \
-a drag ever feels stuck or a preview won't go away.\n\n\
-A window behind the one you grab is never a target until you move onto it on purpose.\n\
+made way go back, and the next drag starts fresh; every arrangement already made stays as it is. A window \
+you're still dragging is left alone until you let go: then it goes back to its place if it hardly moved, or \
+floats at its own size if you dragged it away. Use it if a drag ever feels stuck or a preview won't go away.\n\n\
+The window behind the one you grab is no target (no edge, not its middle) until you move off it and back \
+on. A window that fills the screen can't be left: there, moving to the strip along the screen's edge is the \
+way in.\n\
 Shift while dragging leaves the drag to FancyZones; the very edge of the screen is left to Windows Snap.";
 
 pub fn show_how_to(owner: HWND) {
@@ -2270,6 +2427,7 @@ pub fn reset_here() {
         e.drag = None;
         e.seam = None;
         e.view = None;
+        e.settle = None;
     });
     overlay::retain_strips(&[]);
     overlay::hide_highlight();
