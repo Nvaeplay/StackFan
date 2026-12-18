@@ -201,7 +201,9 @@ impl Drag {
 enum Phase {
     Opening,
     Open,
-    Closing { from: Vec<RectF>, lid_from: f32, backdrop_from: f32, selected: Option<usize> },
+    /// `pick` is how the selected card's window comes forward, fixed when the
+    /// closing starts so the animation and `finish` agree on it.
+    Closing { from: Vec<RectF>, lid_from: f32, backdrop_from: f32, selected: Option<usize>, pick: stack::Pick },
 }
 
 struct Fan {
@@ -569,7 +571,10 @@ fn finish(layers: Layers, selected: Option<usize>) {
         match selected {
             Some(i) => {
                 let card = &fan.cards[i];
-                let pick = PICK.get();
+                let pick = match fan.phase {
+                    Phase::Closing { pick, .. } => pick,
+                    _ => PICK.get(),
+                };
                 stack::bring_forward(card.info.hwnd, fan.target, pick);
                 // Allowed because the click on a card made this process the foreground one.
                 let focused = SetForegroundWindow(card.info.hwnd) != 0;
@@ -656,9 +661,10 @@ impl Fan {
                     changed |= (c.base, c.opacity) != before;
                 }
             }
-            Phase::Closing { from, lid_from, backdrop_from, selected } => {
+            Phase::Closing { from, lid_from, backdrop_from, selected, pick } => {
                 let dur = if selected.is_some() { SELECT_MS } else { CANCEL_MS };
-                let p = ease_in_out_cubic(clamp01(el / dur));
+                let t = clamp01(el / dur);
+                let p = ease_in_out_cubic(t);
                 let lid_to = if selected.is_some() { 0.0 } else { 255.0 };
                 self.lid_opacity = lerp(*lid_from, lid_to, p);
                 self.backdrop_alpha = lerp(*backdrop_from, 0.0, p);
@@ -668,7 +674,7 @@ impl Fan {
                         continue;
                     }
                     let chosen = *selected == Some(i);
-                    c.base = RectF::lerp(from[i], if chosen { self.anchor } else { c.home }, p);
+                    c.base = closing_rect(from[i], c.home, self.anchor, chosen, *pick, t);
                     c.opacity = if chosen { 255.0 } else { 255.0 * (1.0 - p) };
                 }
                 if el >= dur {
@@ -727,8 +733,9 @@ impl Fan {
         self.hovered = None;
         self.badge_hot = false;
         self.drag = None;
+        let pick = PICK.get();
         self.phase =
-            Phase::Closing { from, lid_from: self.lid_opacity, backdrop_from: self.backdrop_alpha, selected };
+            Phase::Closing { from, lid_from: self.lid_opacity, backdrop_from: self.backdrop_alpha, selected, pick };
         self.phase_start = Instant::now();
         // Hand the mouse back to circle detection right away instead of after the
         // closing animation, so a new circle can follow immediately.
@@ -1039,6 +1046,19 @@ impl Fan {
     }
 }
 
+/// Where a card ends its closing animation: the chosen card lands where its
+/// window will be once it comes forward, which is its own frame unless Shift
+/// made it take the circled window's place; the others go back home.
+fn closing_goal(home: RectF, anchor: RectF, chosen: bool, pick: stack::Pick) -> RectF {
+    if chosen && pick == stack::Pick::TakePlace { anchor } else { home }
+}
+
+/// A card's rect `t` (linear, 0 to 1) of the way through the closing animation,
+/// starting from `from` (as drawn when it started).
+fn closing_rect(from: RectF, home: RectF, anchor: RectF, chosen: bool, pick: stack::Pick, t: f32) -> RectF {
+    RectF::lerp(from, closing_goal(home, anchor, chosen, pick), ease_in_out_cubic(clamp01(t)))
+}
+
 /// The source window's visible frame relative to its window rect, which is
 /// what DWM thumbnails measure their source rectangle against.
 pub(crate) fn source_crop(hwnd: HWND) -> RECT {
@@ -1293,6 +1313,86 @@ mod tests {
         // Restacking registers every thumbnail again under new handles.
         let mut t = thumbs(3);
         assert_eq!(push_changed(&mut t, resting, |_, _| true), 4);
+    }
+
+    /// Every rect DWM gets for a card through a whole closing animation, one
+    /// per timer tick, starting from `from` as drawn when it started.
+    fn closing_frames(from: RectF, home: RectF, anchor: RectF, chosen: bool, pick: stack::Pick) -> Vec<Rect> {
+        let src = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        let ticks = (SELECT_MS / FRAME_MS as f32).ceil() as usize;
+        (0..=ticks)
+            .map(|k| {
+                let t = k as f32 * FRAME_MS as f32 / SELECT_MS;
+                ThumbProps::new(closing_rect(from, home, anchor, chosen, pick, t), src, 255.0).dest
+            })
+            .collect()
+    }
+
+    fn rf(x: f32, y: f32, w: f32, h: f32) -> RectF {
+        RectF { x, y, w, h }
+    }
+
+    /// Picked cards of windows smaller and bigger than the circled one, and at
+    /// negative overlay coordinates (a window sticking off the monitor's
+    /// top-left): (fan card as drawn, its window's own frame, the circled window).
+    fn pick_cases() -> Vec<(RectF, RectF, RectF)> {
+        vec![
+            (rf(500.0, 320.0, 320.0, 204.0).scale_about_center(1.0 + LIFT_GROW), rf(230.0, 200.0, 550.0, 350.0), rf(100.0, 75.0, 900.0, 600.0)),
+            (rf(380.0, 360.0, 260.0, 165.0), rf(60.0, 40.0, 1100.0, 700.0), rf(400.0, 300.0, 420.0, 260.0)),
+            (rf(150.0, 120.0, 300.0, 214.0), rf(-260.0, -90.0, 700.0, 500.0), rf(-60.0, -48.0, 1200.0, 800.0)),
+        ]
+    }
+
+    /// A normal pick's card goes from where it was drawn straight to its own
+    /// window's frame: never the circled window's size or place, not even for
+    /// one frame, and never bigger than the larger of the two ends.
+    #[test]
+    fn a_normal_pick_lands_on_its_own_frame_without_borrowing_the_circled_ones() {
+        for (from, home, anchor) in pick_cases() {
+            let frames = closing_frames(from, home, anchor, true, stack::Pick::KeepSize);
+            let (lo_w, hi_w) = (from.w.min(home.w), from.w.max(home.w));
+            let (lo_h, hi_h) = (from.h.min(home.h), from.h.max(home.h));
+            let hull = from.to_rect().union(&home.to_rect());
+            for (k, f) in frames.iter().enumerate() {
+                assert!((f.width() as f32) >= lo_w - 1.0 && (f.width() as f32) <= hi_w + 1.0, "frame {k}: {f:?} width outside {lo_w}..{hi_w}");
+                assert!((f.height() as f32) >= lo_h - 1.0 && (f.height() as f32) <= hi_h + 1.0, "frame {k}: {f:?} height outside {lo_h}..{hi_h}");
+                let h = hull.inflate(1);
+                assert!(f.left >= h.left && f.top >= h.top && f.right <= h.right && f.bottom <= h.bottom, "frame {k}: {f:?} leaves {hull:?}");
+                if anchor.to_rect() != home.to_rect() {
+                    assert_ne!(*f, anchor.to_rect(), "frame {k} shows the circled window's frame");
+                }
+            }
+            // Sizes only ever move one way, from the card toward its own frame.
+            for w in frames.windows(2) {
+                let toward = |a: i32, b: i32, goal: f32| ((b - a) as f32) * (goal - a as f32) >= -1.0;
+                assert!(toward(w[0].width(), w[1].width(), home.w) && toward(w[0].height(), w[1].height(), home.h), "{:?} -> {:?}", w[0], w[1]);
+            }
+            assert_eq!(frames.last(), Some(&home.to_rect()));
+        }
+    }
+
+    /// Shift-click is the one pick that takes the circled window's place.
+    #[test]
+    fn a_shift_pick_lands_on_the_circled_windows_frame() {
+        for (from, home, anchor) in pick_cases() {
+            let frames = closing_frames(from, home, anchor, true, stack::Pick::TakePlace);
+            assert_eq!(frames.first(), Some(&from.to_rect()));
+            assert_eq!(frames.last(), Some(&anchor.to_rect()));
+        }
+    }
+
+    /// Cards not picked go back to their windows whatever the pick, and the
+    /// first frame of a closing is the card as it was last drawn.
+    #[test]
+    fn unpicked_cards_go_home_and_closing_starts_where_the_card_was() {
+        for pick in [stack::Pick::KeepSize, stack::Pick::TakePlace] {
+            for (from, home, anchor) in pick_cases() {
+                let frames = closing_frames(from, home, anchor, false, pick);
+                assert_eq!(frames.first(), Some(&from.to_rect()));
+                assert_eq!(frames.last(), Some(&home.to_rect()));
+                assert_eq!(closing_frames(from, home, anchor, true, pick).first(), Some(&from.to_rect()));
+            }
+        }
     }
 
     #[test]
