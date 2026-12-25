@@ -97,8 +97,9 @@ pub enum Builtin {
     CloseShake,
     /// Three counter-clockwise loops turn the fan gesture on or off.
     ToggleLoops,
-    /// Left and right pressed together, then a sideways swipe, switch
-    /// virtual desktops (see chord.rs).
+    /// Left and right pressed together, then a swipe: sideways switches
+    /// virtual desktops, up opens the tiling overview, down closes the
+    /// focused window (see chord.rs). The id stays `desktop-swipe`.
     DesktopSwipe,
 }
 
@@ -110,7 +111,7 @@ impl Builtin {
             Builtin::OpenLoop => "Open the fan",
             Builtin::CloseShake => "Close",
             Builtin::ToggleLoops => "Fan gesture on/off",
-            Builtin::DesktopSwipe => "Switch desktops",
+            Builtin::DesktopSwipe => "Two-button swipe",
         }
     }
 
@@ -119,7 +120,7 @@ impl Builtin {
             Builtin::OpenLoop => "Two quick clockwise loops in a row over a window",
             Builtin::CloseShake => "Shake left-right while the fan or launcher is open",
             Builtin::ToggleLoops => "Three counter-clockwise loops in a row",
-            Builtin::DesktopSwipe => "Hold right, press left, then swipe sideways",
+            Builtin::DesktopSwipe => "Hold right, press left, swipe: \u{2190}\u{2192} desktops, \u{2191} overview, \u{2193} close",
         }
     }
 
@@ -253,7 +254,8 @@ fn format(s: &Settings) -> String {
         out.push_str(&format!("builtin.{} = {}\n", b.id(), s.builtin_on(b)));
     }
     out.push_str(&format!(
-        "# Desktop swipe: right-first holds only right presses; either holds left ones too.\n\
+        "# Two-button swipe (sideways desktops, up overview, down close): right-first\n\
+         # holds only right presses; either holds left ones too.\n\
          desktop-swipe.order = {}\n",
         s.swipe_order.id()
     ));

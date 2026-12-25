@@ -107,11 +107,18 @@ pub const WM_APP_RECORD_KEY: u32 = WM_APP + 12;
 /// Posted by the hook thread: left and right pressed together and swiped;
 /// switch to the desktop on the side in wparam (a chord::Side).
 pub const WM_APP_SWITCH_DESKTOP: u32 = WM_APP + 14;
+/// Posted by the hook thread: left and right pressed together and swiped
+/// down; close the window in lparam if it still has focus (wparam: the
+/// cursor, packed as tiling::pack).
+pub const WM_APP_CHORD_CLOSE: u32 = WM_APP + 15;
 /// Posted once after startup: load the launcher's icons in advance.
 const WM_APP_WARM: u32 = WM_APP + 8;
 
 thread_local! {
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The desktop chord's swipe down, apart from x's closer so neither's
+    /// cooldown holds up the other.
+    static CHORD_CLOSER: std::cell::RefCell<Option<window_close::Closer>> = const { std::cell::RefCell::new(None) };
 }
 
 fn main() {
@@ -330,6 +337,7 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let vk = if wparam == chord::Side::Left as usize { VK_LEFT } else { VK_RIGHT };
             gestures::send_combo(vk, gestures::MOD_CTRL | gestures::MOD_WIN);
         }
+        WM_APP_CHORD_CLOSE => close_focused(wparam, lparam),
         WM_DESTROY => {
             tray::remove(hwnd);
             unsafe { PostQuitMessage(0) };
@@ -339,4 +347,23 @@ unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     0
+}
+
+/// A chord swiped down: one ordinary WM_CLOSE to the window that had focus
+/// then (`lparam`), only if it still has focus and may be closed. An
+/// elevated window is refused, never asked about; the app may still ask to
+/// save or refuse. Says why when nothing was closed, at the cursor (`wparam`).
+fn close_focused(wparam: WPARAM, lparam: LPARAM) {
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    let outcome = CHORD_CLOSER.with_borrow_mut(|c| {
+        // Nothing is ever launched from here, so nothing reports back.
+        c.get_or_insert_with(|| window_close::Closer::new(null_mut(), 0)).close_focused(lparam, now)
+    });
+    log!("desktop swipe: close {outcome:?}");
+    if !matches!(outcome, window_close::Outcome::Closing { .. })
+        && let Some(text) = outcome.status()
+    {
+        let (x, y) = win::point_from_lparam(wparam as isize);
+        osd::show(&text, false, x, y);
+    }
 }
