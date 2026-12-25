@@ -26,14 +26,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_DOWN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLMHF_INJECTED, MSG,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, LLMHF_INJECTED, MSG,
     MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WHEEL_DELTA, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
-use crate::chord::{self, Button, Gate, Hook, Kind};
+use crate::chord::{self, Button, Dispatch, Gate, Hook, Kind};
 use crate::gesture::{CircleDetector, Config, LoopCounter, ShakeConfig, ShakeDetector};
 use crate::recognizer::{P, SegmentConfig, Segmenter};
 use crate::settings::{Builtin, Mode, Trigger};
@@ -41,7 +41,7 @@ use crate::key_gate::{Decision, Focus, Opening, Router};
 use crate::vim_keys::Surface;
 use crate::{
     WM_APP_CANCEL, WM_APP_GESTURE, WM_APP_GESTURE_DONE, WM_APP_RECORD_KEY, WM_APP_RECORD_STROKE,
-    WM_APP_SWITCH_DESKTOP, WM_APP_TOGGLE_FAN, WM_APP_VIM_KEY, WM_APP_VIM_LOST, corner, log, vim_input,
+    WM_APP_CHORD_CLOSE, WM_APP_SWITCH_DESKTOP, WM_APP_TOGGLE_FAN, WM_APP_VIM_KEY, WM_APP_VIM_LOST, corner, log, vim_input,
 };
 
 /// The control window that receives gesture and cancel messages.
@@ -760,8 +760,25 @@ fn chord_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<LRESULT> {
         Hook::Pass => None,
         Hook::Take => Some(1),
         Hook::Switch(side) => {
-            log!("desktop swipe: to the {side:?}");
-            post(WM_APP_SWITCH_DESKTOP, side as usize, 0);
+            // Only posts: the action runs on the UI thread, never in here.
+            match chord::dispatch(side, crate::tiling::enabled()) {
+                Dispatch::Desktop(side) => {
+                    log!("desktop swipe: to the {side:?}");
+                    post(WM_APP_SWITCH_DESKTOP, side as usize, 0);
+                }
+                Dispatch::Overview => {
+                    log!("desktop swipe: up, the overview");
+                    crate::tiling::post_cmd(crate::tiling::Cmd::OpenOverview, crate::tiling::pack(x, y));
+                }
+                Dispatch::CloseFocused => {
+                    // Focus as it is now, while the chord holds every click
+                    // back; the UI thread closes it only if it still has focus.
+                    let fg = unsafe { GetForegroundWindow() } as isize;
+                    log!("desktop swipe: down, close the focused window");
+                    post(WM_APP_CHORD_CLOSE, crate::tiling::pack(x, y) as WPARAM, fg);
+                }
+                Dispatch::Nothing => log!("desktop swipe: up, but tiling is off"),
+            }
             Some(1)
         }
     }

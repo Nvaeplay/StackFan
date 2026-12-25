@@ -456,6 +456,44 @@ mod tests {
         assert_eq!(r.got.len(), 4);
     }
 
+    /// Up and down, right first (the default), at each scale: one action,
+    /// nothing reaches the app, the cursor stays put; a diagonal does
+    /// nothing; left first is still two ordinary presses, with no action.
+    #[test]
+    fn up_and_down_swipes_act_once_and_diagonals_do_nothing() {
+        let c = Config { right_first: true, ..cfg(true, false) };
+        let swipe = |c: Config, a, b, step: (i32, i32), n: u64| {
+            let mut s = pair(a, b, 20);
+            s.extend((1..=n).map(|i| (1_020_000 + i * 1000, Phys::Move(step.0, step.1))));
+            s.sort_by_key(|e| e.0);
+            play(c, START, &s)
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let c = Config { scale, ..c };
+            // 6 px steps, enough for 2x (120 px) in 25 steps.
+            for (step, want) in [((0, -6), Side::Up), ((1, 6), Side::Down), ((-6, 1), Side::Right), ((6, 0), Side::Left)] {
+                let r = swipe(c, R, L, step, 25);
+                assert_eq!((r.switches.as_slice(), r.got.len()), ([want].as_slice(), 0), "{scale} {step:?}");
+                assert_eq!(r.cursor, START);
+            }
+            // Too short at this scale: 54 px.
+            let r = swipe(c, R, L, (0, -6), 9);
+            assert!(r.switches.is_empty() && r.got.is_empty(), "{scale}");
+            for step in [(5, 5), (-5, 5), (4, -6), (-6, -4)] {
+                let r = swipe(c, R, L, step, 40);
+                assert!(r.switches.is_empty() && r.got.is_empty(), "{scale} {step:?}");
+            }
+            // Left first: native presses, the moves reach the app, nothing acts.
+            let r = swipe(c, L, R, (0, 6), 25);
+            assert!(r.switches.is_empty());
+            assert_eq!(r.got.iter().filter(|g| matches!(g.kind, Kind::Down(_))).count(), 2);
+            assert_eq!(r.got[0], Got { t_us: 1_000_000, kind: Kind::Down(L), at: START });
+        }
+        // Either order: left first swipes up too.
+        let r = swipe(cfg(true, false), L, R, (0, -6), 25);
+        assert_eq!((r.switches.as_slice(), r.got.len()), ([Side::Up].as_slice(), 0));
+    }
+
     #[test]
     fn the_wheel_ends_a_hold_in_order() {
         let s = [(1_000_000, Phys::Down(L)), (1_005_000, Phys::Wheel), (1_030_000, Phys::Up(L))];

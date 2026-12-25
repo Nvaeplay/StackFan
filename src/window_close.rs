@@ -26,6 +26,11 @@
 //! in time means the press closes nothing ("Windows didn't answer"); a late
 //! answer finds no one waiting and is dropped. The worker only reads.
 //!
+//! The desktop chord's swipe down (`Closer::close_focused`) uses the same
+//! checks and the same single WM_CLOSE on the window that has focus, but has
+//! no second press: an elevated window is refused, never armed, so it never
+//! asks for permission.
+//!
 //! The state machine is generic over `Platform` so tests drive it with a
 //! synthetic privilege layer and a simulated clock; `Win32` is the real one.
 
@@ -60,7 +65,7 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindow, GetWindowLongPtrW,
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SW_HIDE, WM_CLOSE, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -162,6 +167,8 @@ pub enum Why {
     Chatter,
     /// Windows (the virtual desktop manager) didn't answer in time.
     NoAnswer,
+    /// Runs as administrator, and only x x may ask for that (not a swipe).
+    Elevated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +223,7 @@ impl Outcome {
                 Why::System => "That window belongs to Windows itself".into(),
                 Why::OtherSession | Why::OtherDesktop => "That window is on another desktop".into(),
                 Why::NoAnswer => "Windows didn't answer in time; nothing closed".into(),
+                Why::Elevated => "That window runs as administrator; nothing closed".into(),
                 _ => "That window can't be closed from here".into(),
             },
         })
@@ -281,6 +289,10 @@ pub trait Platform {
     fn launch_helper(&mut self, ticket: u32, req: HelperRequest) -> bool;
     /// System time, FILETIME ticks.
     fn now_filetime(&self) -> u64;
+    /// The window that has focus now (0 for none).
+    fn foreground(&self) -> isize {
+        0
+    }
     /// A press (or the helper's run) starts: its checks share one time budget.
     fn begin_press(&self) {}
     fn end_press(&self) {}
@@ -351,6 +363,57 @@ impl<P: Platform> Closer<P> {
         let out = self.press(hwnd, now);
         self.platform.end_press();
         out
+    }
+
+    /// One close of the window that had focus when a gesture was made
+    /// (`hwnd`, read then). It must still have focus, pass every check,
+    /// and not be elevated: there is no second press, so nothing asks for
+    /// permission. Only ever one WM_CLOSE, after a last look that it's still
+    /// the same window and still has focus. Same time budget as `close_key`.
+    pub fn close_focused(&mut self, hwnd: isize, now: u32) -> Outcome {
+        self.platform.begin_press();
+        let out = self.focused(hwnd, now);
+        self.platform.end_press();
+        out
+    }
+
+    fn focused(&mut self, hwnd: isize, now: u32) -> Outcome {
+        self.expire(now);
+        match self.state {
+            State::Idle => {}
+            State::Guard { .. } => return Outcome::Ignored(Why::Cooldown),
+            State::Pending { .. } => return Outcome::Ignored(Why::Pending),
+            // Not reached from a gesture; an x armed meanwhile is spoiled.
+            State::Armed { .. } => {
+                self.cancel(now);
+                return Outcome::Rejected(Why::TargetChanged);
+            }
+        }
+        if hwnd == 0 {
+            return Outcome::Rejected(Why::NoWindow);
+        }
+        if self.platform.foreground() != hwnd {
+            return Outcome::Rejected(Why::TargetChanged);
+        }
+        let target = match self.platform.inspect(hwnd) {
+            Ok(t) if t.privilege == Privilege::Normal => t,
+            Ok(_) => return Outcome::Rejected(Why::Elevated),
+            Err(why) => return Outcome::Rejected(why),
+        };
+        self.state = State::Guard { until: now.wrapping_add(DOUBLE_MS) };
+        match self.platform.inspect(hwnd) {
+            Ok(t) if t.id == target.id && t.privilege == Privilege::Normal => {}
+            Ok(_) | Err(Why::Gone) => return Outcome::Rejected(Why::Stale),
+            Err(why) => return Outcome::Rejected(why),
+        }
+        if self.platform.foreground() != hwnd {
+            return Outcome::Rejected(Why::TargetChanged);
+        }
+        if self.platform.post_close(hwnd) {
+            Outcome::Closing { hwnd, title: target.title }
+        } else {
+            Outcome::Failed { title: target.title, why: Failure::PostFailed }
+        }
     }
 
     fn press(&mut self, hwnd: isize, now: u32) -> Outcome {
@@ -865,6 +928,10 @@ impl Platform for Win32 {
         self.fake_elevation || self.own_integrity >= INTEGRITY_HIGH
     }
 
+    fn foreground(&self) -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
+
     fn post_close(&self, hwnd: isize) -> bool {
         // Closest possible to the post: a window moved to another virtual
         // desktop (cloaked) since the last full check gets nothing. DWM only:
@@ -977,6 +1044,11 @@ mod tests {
         /// The last-instant check inside `post_close` refuses (the window
         /// moved after the final `inspect`).
         refuse_post: std::cell::Cell<bool>,
+        /// The focused window, and (n, hwnd): from the n-th `foreground`
+        /// call on (1-based), focus is on `hwnd`.
+        focus: std::cell::Cell<isize>,
+        focus_script: RefCell<Vec<(u32, isize)>>,
+        foregrounds: std::cell::Cell<u32>,
     }
 
     impl Fake {
@@ -1029,6 +1101,14 @@ mod tests {
         fn now_filetime(&self) -> u64 {
             self.clock_ft
         }
+        fn foreground(&self) -> isize {
+            let n = self.foregrounds.get() + 1;
+            self.foregrounds.set(n);
+            if let Some(&(_, h)) = self.focus_script.borrow().iter().find(|(at, _)| *at == n) {
+                self.focus.set(h);
+            }
+            self.focus.get()
+        }
     }
 
     const N: isize = 10; // a normal window
@@ -1055,6 +1135,91 @@ mod tests {
 
     fn ticket(c: &Closer<Fake>) -> u32 {
         c.platform.launches.borrow().last().unwrap().0
+    }
+
+    fn focus(c: &Closer<Fake>, hwnd: isize) {
+        c.platform.focus.set(hwnd);
+    }
+
+    #[test]
+    fn swipe_down_closes_the_focused_window_once() {
+        let mut c = machine();
+        focus(&c, N);
+        assert!(matches!(c.close_focused(N, 1000), Outcome::Closing { hwnd: N, .. }));
+        assert_eq!(posts(&c), vec![N]);
+        // The next window takes focus; a second swipe within the guard does nothing.
+        focus(&c, N2);
+        assert_eq!(c.close_focused(N2, 1300), Outcome::Ignored(Why::Cooldown));
+        assert_eq!(posts(&c), vec![N]);
+        assert!(matches!(c.close_focused(N2, 1000 + DOUBLE_MS + 1), Outcome::Closing { hwnd: N2, .. }));
+        assert_eq!(posts(&c), vec![N, N2]);
+        assert!(!c.busy() && launches(&c) == 0);
+    }
+
+    #[test]
+    fn swipe_down_never_closes_another_window_than_the_focused_one() {
+        // Focus moved between the swipe and its turn on the UI thread.
+        let mut c = machine();
+        focus(&c, N2);
+        assert_eq!(c.close_focused(N, 1000), Outcome::Rejected(Why::TargetChanged));
+        // Focus moves during the checks, before the post.
+        let mut c = machine();
+        focus(&c, N);
+        c.platform.focus_script.borrow_mut().push((2, N2));
+        assert_eq!(c.close_focused(N, 1000), Outcome::Rejected(Why::TargetChanged));
+        // No focused window at all.
+        let mut c = machine();
+        assert_eq!(c.close_focused(0, 1000), Outcome::Rejected(Why::NoWindow));
+        assert!(posts(&c).is_empty());
+    }
+
+    #[test]
+    fn swipe_down_refuses_elevated_and_ineligible_windows_without_asking() {
+        let mut c = machine();
+        focus(&c, E);
+        let out = c.close_focused(E, 1000);
+        assert_eq!(out, Outcome::Rejected(Why::Elevated));
+        assert_eq!(out.status().unwrap(), "That window runs as administrator; nothing closed");
+        // Again: still refused, never armed into a permission prompt.
+        assert_eq!(c.close_focused(E, 1200), Outcome::Rejected(Why::Elevated));
+        assert!(!c.busy() && launches(&c) == 0 && posts(&c).is_empty());
+        // Elevated StackFan: still refused.
+        let mut c = machine();
+        c.platform.elevated = true;
+        focus(&c, E);
+        assert_eq!(c.close_focused(E, 1000), Outcome::Rejected(Why::Elevated));
+        for why in [Why::Own, Why::Shell, Why::System, Why::NotAppWindow, Why::Hidden, Why::OtherDesktop] {
+            let mut c = machine();
+            c.platform.set(N, Err(why));
+            focus(&c, N);
+            assert_eq!(c.close_focused(N, 1000), Outcome::Rejected(why));
+            assert!(posts(&c).is_empty() && launches(&c) == 0);
+        }
+    }
+
+    #[test]
+    fn swipe_down_on_a_stale_or_refused_window_closes_nothing() {
+        // The app restarted under the same handle between the checks.
+        let mut c = machine();
+        focus(&c, N);
+        let mut t = c.platform.inspect(N).unwrap();
+        t.id.created += 1;
+        c.platform.at_inspect(2, N, Ok(t));
+        assert_eq!(c.close_focused(N, 1000), Outcome::Rejected(Why::Stale));
+        // Gone before the post.
+        let mut c = machine();
+        focus(&c, N);
+        c.platform.at_inspect(2, N, Err(Why::Gone));
+        assert_eq!(c.close_focused(N, 1000), Outcome::Rejected(Why::Stale));
+        assert!(posts(&c).is_empty());
+        // Windows refuses the post: reported, not retried.
+        let mut c = machine();
+        focus(&c, N);
+        c.platform.refuse_post.set(true);
+        assert!(matches!(c.close_focused(N, 1000), Outcome::Failed { why: Failure::PostFailed, .. }));
+        c.platform.refuse_post.set(false);
+        assert_eq!(c.close_focused(N, 1100), Outcome::Ignored(Why::Cooldown));
+        assert!(posts(&c).is_empty());
     }
 
     #[test]
