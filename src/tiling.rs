@@ -98,12 +98,15 @@ pub enum Cmd {
     /// Ctrl+Alt+R (or the tray menu): cancel whatever tiling has pending and
     /// forget stale drag state, keeping every committed arrangement.
     Refresh = 13,
+    /// Left and right pressed together, then a swipe up: the overview of
+    /// this monitor, if it isn't open already (never closes it).
+    OpenOverview = 14,
 }
 
 impl Cmd {
     fn from(v: usize) -> Option<Cmd> {
         use Cmd::*;
-        [StepIn, StepOut, Overview, Focus, Back, FloatAll, ViewKey, SeamDown, SeamMove, SeamUp, KeyStepOut, KeyStepIn, Refresh]
+        [StepIn, StepOut, Overview, Focus, Back, FloatAll, ViewKey, SeamDown, SeamMove, SeamUp, KeyStepOut, KeyStepIn, Refresh, OpenOverview]
             .into_iter()
             .find(|c| *c as usize == v)
     }
@@ -2059,6 +2062,7 @@ impl Engine {
                 }
                 return;
             }
+            Cmd::OpenOverview => return self.open_view(pt),
             Cmd::FloatAll => return self.float_all(pt),
             // In the overview, Ctrl+Alt+Down steps into the group under the
             // pointer (its tabs side by side) and Ctrl+Alt+Up back out.

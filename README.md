@@ -28,12 +28,27 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
   for just over half a second, so one long circling motion can't flip it
   straight back. A clockwise loop or a mouse click starts the count over. Also in the tray menu
   ("Fan gesture"). It starts on each time StackFan starts.
-- **Switch desktops:** hold the right button, press the left one (within
-  50 ms of the right), then swipe sideways about 60 px (at 100%
-  scaling; further on a high-DPI monitor). Like a touchpad, the content
-  follows your hand: swipe left for the desktop on the right, right for the
-  one on the left. One switch per swipe; a mostly vertical or short motion, or
-  letting go without swiping, does nothing. While the buttons are held the
+- **Two-button swipe (switch desktops, overview, close):** hold the right
+  button, press the left one (within 50 ms of the right), then swipe about
+  60 px (at 100% scaling; further on a high-DPI monitor) in one of four
+  directions:
+  - **Left or right** switches desktops. Like a touchpad, the content follows
+    your hand: swipe left for the desktop on the right, right for the one on
+    the left.
+  - **Up** opens the tiling overview (the Ctrl+Alt+Space view) on the
+    monitor under the cursor. With tiling off, or built without it, it does
+    nothing; while the overview is open the chord doesn't start.
+  - **Down** closes the focused window, the one on top of the stack (not the
+    one under the cursor): one normal close request, as from its own X
+    button, so the app may still ask to save or refuse. Nothing is closed if
+    focus moved before StackFan got to it, or if the focused window is the
+    desktop, the taskbar, StackFan's own, a system window, or runs as
+    administrator (a swipe never asks Windows for permission; x x in the fan
+    or launcher does). A short note at the cursor says why.
+
+  One action per chord, for the first direction that qualifies; a diagonal
+  (further than about 27 degrees from both level and vertical), a short
+  motion, or letting go without swiping, does nothing. While the buttons are held the
   cursor stays put and the app under it gets nothing: no click, no menu, no
   text selection. Left presses are never held: left clicks and drags reach
   their app at once, as without StackFan. To tell a chord from a right
@@ -321,7 +336,7 @@ Studio; their actions are fixed. Everything else, the launcher included, is a ge
 | Piece | API |
 |---|---|
 | Gesture | `WH_MOUSE_LL` hook on its own thread; `src/gesture.rs` sums the cursor's heading changes and fires after about 0.9 of a turn, if the path also sweeps steadily around its own center (ellipses up to 3:1 and hand wobble are fine); `ShakeDetector` counts quick level left-right strokes while the fan or launcher is open; each built-in gesture checks its switch in `settings.txt` (`builtin.*`) |
-| Desktop swipe | `src/chord.rs` decides, as pure state: a press of the first button (right by default, `desktop-swipe.order`) is swallowed and held up to `CHORD_MS`; the other button in time makes a chord, otherwise the held events (with any moves of up to 4 px) are sent again with `SendInput`, in order, with their original time stamps and a marker so the hook passes them. Replays leave the hook callback first (SendInput inside it stalls the hook until Windows' timeout); the hold uses a high-resolution waitable timer. `chord::Gate` is the hook's whole routing (hold, queue behind a pending replay, where each queued move lands); `src/chord_sim.rs` drives it with a modelled Windows cursor and replay thread to compare drags, clicks and chords by timing and button order (simulated times only: `cargo test --release chord_sim::tests::report -- --ignored --nocapture`). `src/chord_fixture.rs` checks clicks, double-clicks, drags, menus and swipes end to end in Windows Sandbox |
+| Two-button swipe | `src/chord.rs` decides, as pure state (`swipe` and `dispatch`: sideways, up or down, the same distance and ratio on both axes): a press of the first button (right by default, `desktop-swipe.order`) is swallowed and held up to `CHORD_MS`; the other button in time makes a chord, otherwise the held events (with any moves of up to 4 px) are sent again with `SendInput`, in order, with their original time stamps and a marker so the hook passes them. Replays leave the hook callback first (SendInput inside it stalls the hook until Windows' timeout); the hold uses a high-resolution waitable timer. `chord::Gate` is the hook's whole routing (hold, queue behind a pending replay, where each queued move lands); `src/chord_sim.rs` drives it with a modelled Windows cursor and replay thread to compare drags, clicks and chords by timing and button order (simulated times only: `cargo test --release chord_sim::tests::report -- --ignored --nocapture`). `src/chord_fixture.rs` checks clicks, double-clicks, drags, menus and swipes end to end in Windows Sandbox. The hook only posts: up goes to tiling's host as `Cmd::OpenOverview`, down to the control window with the window that had focus, which `window_close::Closer::close_focused` checks again (still focused, same identity, eligible, not elevated) before its one WM_CLOSE |
 | Window stack | `EnumWindows` (z-order), `DWMWA_EXTENDED_FRAME_BOUNDS`, `DWMWA_CLOAKED`, Alt+Tab-style filtering |
 | Cards | DWM thumbnails (`DwmRegisterThumbnail`): live, GPU-composited, nothing injected into other apps |
 | Overlay | Three layered topmost windows: dim backdrop, color-keyed card host, click-through outline layer |

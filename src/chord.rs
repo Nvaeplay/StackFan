@@ -1,5 +1,7 @@
-//! Pressing the left and right mouse buttons together, then swiping sideways,
-//! switches virtual desktops. This is the decision, as pure state: no Win32.
+//! Pressing the left and right mouse buttons together, then swiping, acts in
+//! one of four directions: sideways switches virtual desktops, up opens the
+//! tiling overview and down closes the focused window. This is the decision,
+//! as pure state: no Win32.
 //!
 //! Only a press of the button that goes first is held back (right, by
 //! default: `settings::SwipeOrder`), for a moment in case the other one
@@ -7,8 +9,9 @@
 //! reaches its app through SendInput instead of natively, which feels like
 //! resistance; no window is short enough to avoid that (see chord_sim.rs),
 //! so left presses, which start most drags, aren't held unless asked for. If it does, the two presses are a chord: nothing reaches the app
-//! under the cursor until both buttons are up, and one sideways swipe switches
-//! desktops once, the content following the hand like on a touchpad. If it
+//! under the cursor until both buttons are up, and one swipe acts once:
+//! sideways switches desktops, the content following the hand like on a
+//! touchpad; up or down asks for the overview or a close (see `Side`). If it
 //! doesn't (the time runs out, the button comes back up, the cursor moves off,
 //! or another button or the wheel is used), the held events are handed back to
 //! be sent again in order, with their own times, so clicks, double-clicks,
@@ -30,10 +33,11 @@ pub const CHORD_MS: u32 = 50;
 /// A held press that moves further than this (px at 96 DPI) is a drag: it
 /// goes out at once. Windows' own drag threshold (SM_CXDRAG).
 pub const HOLD_SLOP: f32 = 4.0;
-/// Sideways travel that makes a swipe (px at 96 DPI).
+/// Travel along an axis that makes a swipe (px at 96 DPI), sideways or up and down.
 pub const SWIPE_MIN: f32 = 60.0;
-/// A swipe's sideways travel must be at least this many times its vertical
-/// travel: within about 27 degrees of level.
+/// A swipe's travel along its axis must be at least this many times its
+/// travel across it: within about 27 degrees of level (or of vertical).
+/// Anything between, a diagonal, does nothing.
 pub const SWIPE_RATIO: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,13 +78,17 @@ pub struct Event {
     pub absolute: bool,
 }
 
-/// Which desktop to switch to.
+/// What a swipe asks for. The values travel in a message's wparam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     /// The desktop to the left (Ctrl+Win+Left): a swipe to the right.
     Left,
     /// The desktop to the right (Ctrl+Win+Right): a swipe to the left.
     Right,
+    /// The tiling overview (Ctrl+Alt+Space): a swipe up.
+    Up,
+    /// Close the focused window: a swipe down.
+    Down,
 }
 
 /// What to do with an event.
@@ -92,7 +100,7 @@ pub enum Verdict {
     Take,
     /// Swallow it, and send these again in order (it included, last).
     Replay(Vec<Event>),
-    /// Swallow it and switch desktops.
+    /// Swallow it and act on the swipe (switch desktops, overview, close).
     Switch(Side),
 }
 
@@ -116,7 +124,7 @@ enum State {
         /// Which buttons are still down.
         down: [bool; 2],
         min: f32,
-        /// It switched desktops already; the rest of the swipe does nothing.
+        /// It acted already; the rest of the swipe does nothing.
         done: bool,
     },
 }
@@ -276,13 +284,42 @@ fn reach(to: (f32, f32), at: (i32, i32), e: &Event) -> (f32, f32) {
     }
 }
 
-/// Whether travel `(dx, dy)` is a swipe, and which desktop it asks for.
-/// Natural direction: swiping left brings the desktop on the right.
+/// Whether travel `(dx, dy)` is a swipe, and what it asks for. Both axes
+/// use the same distance and ratio, so a diagonal is neither. Natural
+/// direction sideways: swiping left brings the desktop on the right.
 pub fn swipe((dx, dy): (f32, f32), min: f32) -> Option<Side> {
-    if dx.abs() < min || dx.abs() < SWIPE_RATIO * dy.abs() {
-        return None;
+    if dx.abs() >= min && dx.abs() >= SWIPE_RATIO * dy.abs() {
+        Some(if dx < 0.0 { Side::Right } else { Side::Left })
+    } else if dy.abs() >= min && dy.abs() >= SWIPE_RATIO * dx.abs() {
+        // Screen y grows downwards.
+        Some(if dy < 0.0 { Side::Up } else { Side::Down })
+    } else {
+        None
     }
-    Some(if dx < 0.0 { Side::Right } else { Side::Left })
+}
+
+/// Where a swipe's action goes, decided off the hook's own state so tests
+/// see the routing. Nothing here runs the action: the hook only posts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// The control window presses Ctrl+Win+Left or Right.
+    Desktop(Side),
+    /// Tiling's host window opens the overview (as Ctrl+Alt+Space would).
+    Overview,
+    /// The control window closes the window that has focus now: `Closer::close_focused`.
+    CloseFocused,
+    /// Tiling isn't on: a swipe up does nothing.
+    Nothing,
+}
+
+/// What a swipe does. `overview`: tiling is built and turned on.
+pub fn dispatch(side: Side, overview: bool) -> Dispatch {
+    match side {
+        Side::Left | Side::Right => Dispatch::Desktop(side),
+        Side::Up if overview => Dispatch::Overview,
+        Side::Up => Dispatch::Nothing,
+        Side::Down => Dispatch::CloseFocused,
+    }
 }
 
 /// What the hook does with an event, from `Gate::on_event`.
@@ -290,7 +327,7 @@ pub fn swipe((dx, dy): (f32, f32), min: f32) -> Option<Side> {
 pub enum Hook {
     Pass,
     Take,
-    /// Take it and switch desktops.
+    /// Take it and act on the swipe.
     Switch(Side),
 }
 
@@ -609,17 +646,65 @@ mod tests {
     }
 
     #[test]
-    fn mostly_vertical_or_short_motion_does_nothing() {
+    fn diagonal_or_short_motion_does_nothing() {
         let mut c = chord();
-        // 120 px down and 50 px sideways: too steep.
-        let v = feed(&mut c, &(1..=10).map(|i| step(5, 12, 20 + i * 8)).collect::<Vec<_>>());
+        // 120 px down and 80 px sideways: neither level nor vertical enough.
+        let v = feed(&mut c, &(1..=10).map(|i| step(8, 12, 20 + i * 8)).collect::<Vec<_>>());
         assert!(v.iter().all(|v| *v == Verdict::Take));
+        // The same diagonal the other way round, and up.
+        for (dx, dy) in [(12, 8), (-12, -8), (8, -12), (-8, 12)] {
+            let mut c = chord();
+            let v = feed(&mut c, &(1..=15).map(|i| step(dx, dy, 20 + i * 8)).collect::<Vec<_>>());
+            assert!(v.iter().all(|v| *v == Verdict::Take), "({dx}, {dy}): {v:?}");
+        }
         let mut c = chord();
         // Not far enough.
         let v = feed(&mut c, &[step(-25, 0, 30), step(-25, 0, 38), ev(Kind::Up(L), 100, 100, 50)]);
         assert!(v.iter().all(|v| *v == Verdict::Take));
         assert_eq!(c.on_event(ev(Kind::Up(R), 100, 100, 60), true, 1.0), Verdict::Take);
         assert!(c.idle());
+    }
+
+    #[test]
+    fn swiping_up_asks_for_the_overview_once() {
+        let mut c = chord();
+        let v = feed(&mut c, &(1..=20).map(|i| step(1, -10, 20 + i * 8)).collect::<Vec<_>>());
+        assert_eq!(v.iter().filter(|v| matches!(v, Verdict::Switch(_))).count(), 1);
+        // The sixth 10 px step, like sideways.
+        assert_eq!(v[5], Verdict::Switch(Side::Up));
+        assert_eq!(c.on_event(ev(Kind::Up(R), 100, 100, 400), true, 1.0), Verdict::Take);
+        assert_eq!(c.on_event(ev(Kind::Up(L), 100, 100, 410), true, 1.0), Verdict::Take);
+        assert!(c.idle());
+    }
+
+    #[test]
+    fn swiping_down_asks_for_a_close_once() {
+        let mut c = chord();
+        let v = feed(&mut c, &(1..=20).map(|i| step(-1, 10, 20 + i * 8)).collect::<Vec<_>>());
+        let acts: Vec<_> = v.iter().filter(|v| matches!(v, Verdict::Switch(_))).collect();
+        assert_eq!(acts, [&Verdict::Switch(Side::Down)]);
+        assert_eq!(v[5], Verdict::Switch(Side::Down));
+    }
+
+    #[test]
+    fn one_action_per_chord_even_when_the_hand_turns() {
+        // Down first, then back up and sideways: only the first counts.
+        let mut c = chord();
+        let mut steps: Vec<_> = (1..=7).map(|i| step(0, 10 * i, 20 + i as u32 * 8)).collect();
+        steps.extend((1..=20).map(|i| step(-10 * i, 70 - 10 * i, 100 + i as u32 * 8)));
+        let v = feed(&mut c, &steps);
+        let acts: Vec<_> = v.iter().filter(|v| matches!(v, Verdict::Switch(_))).collect();
+        assert_eq!(acts, [&Verdict::Switch(Side::Down)]);
+    }
+
+    #[test]
+    fn each_direction_goes_to_its_own_action() {
+        assert_eq!(dispatch(Side::Left, true), Dispatch::Desktop(Side::Left));
+        assert_eq!(dispatch(Side::Right, false), Dispatch::Desktop(Side::Right));
+        assert_eq!(dispatch(Side::Up, true), Dispatch::Overview);
+        assert_eq!(dispatch(Side::Up, false), Dispatch::Nothing);
+        assert_eq!(dispatch(Side::Down, false), Dispatch::CloseFocused);
+        assert_eq!(dispatch(Side::Down, true), Dispatch::CloseFocused);
     }
 
     #[test]
@@ -630,6 +715,19 @@ mod tests {
         // The ratio's edge counts.
         assert_eq!(swipe((100.0, 50.0), SWIPE_MIN), Some(Side::Left));
         assert_eq!(swipe((100.0, 51.0), SWIPE_MIN), None);
+        // Up and down use the same distance and ratio.
+        assert_eq!(swipe((0.0, -SWIPE_MIN), SWIPE_MIN), Some(Side::Up));
+        assert_eq!(swipe((0.0, SWIPE_MIN), SWIPE_MIN), Some(Side::Down));
+        assert_eq!(swipe((0.0, SWIPE_MIN), SWIPE_MIN * 1.5), None);
+        assert_eq!(swipe((0.0, -SWIPE_MIN * 1.5), SWIPE_MIN * 1.5), Some(Side::Up));
+        assert_eq!(swipe((50.0, 100.0), SWIPE_MIN), Some(Side::Down));
+        assert_eq!(swipe((51.0, 100.0), SWIPE_MIN), None);
+        assert_eq!(swipe((-50.0, -100.0), SWIPE_MIN), Some(Side::Up));
+        // Just short on either axis, at 150%.
+        assert_eq!(swipe((0.0, -SWIPE_MIN * 1.5 + 1.0), SWIPE_MIN * 1.5), None);
+        // A perfect diagonal is never a swipe, however long.
+        assert_eq!(swipe((500.0, 500.0), SWIPE_MIN), None);
+        assert_eq!(swipe((-500.0, 500.0), SWIPE_MIN), None);
     }
 
     #[test]
