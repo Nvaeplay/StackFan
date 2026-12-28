@@ -35,6 +35,8 @@ mod launcher;
 mod log;
 mod osd;
 mod pin_motion;
+#[cfg(test)]
+mod pick_fixture;
 mod previews;
 mod quicknote;
 mod recognizer;
